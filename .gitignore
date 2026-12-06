@@ -1,0 +1,25 @@
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# Secrets & local keys (never commit API keys)
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Runtime scratch outputs & native CUDA build artifacts
+outputs/
+src/cuda/build/
+*.mp4
+*.mov
+*.log
+
+# OS metadata
+.DS_Store
+Thumbs.db

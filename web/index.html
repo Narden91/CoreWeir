@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no" />
+    <title>CoreWeir — Cross-Layer AI Control</title>
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@stlite/browser@1.13.0/build/stlite.css" />
+    <style>
+      #loading { font-family: system-ui, sans-serif; color: #0B1F44; text-align: center; margin-top: 18vh; }
+      #loading p { color: #5B6B7B; }
+    </style>
+  </head>
+  <body>
+    <div id="root">
+      <div id="loading">
+        <h2>CoreWeir</h2>
+        <p>Loading Python in your browser (first visit downloads ~40 MB, about 20–60 s)…</p>
+      </div>
+    </div>
+    <script type="module">
+      // Streamlit runs client-side via Pyodide (stlite); GitHub Pages only serves these static files.
+      import { mount } from "https://cdn.jsdelivr.net/npm/@stlite/browser@1.13.0/build/stlite.js";
+      const files = ["src/__init__.py", "src/routing.py", "src/coreweir.py", "src/coreweir_app.py"];
+      mount(
+        {
+          requirements: ["numpy", "pandas", "scipy", "scikit-learn", "networkx", "plotly"],
+          entrypoint: "src/coreweir_app.py",
+          files: Object.fromEntries(files.map((f) => [f, { url: `./${f}` }])),
+          streamlitConfig: {
+            "theme.primaryColor": "#005D7B",
+            "theme.backgroundColor": "#FFFFFF",
+            "theme.secondaryBackgroundColor": "#F3F6F7",
+            "theme.textColor": "#111111",
+            "theme.font": "sans serif",
+          },
+        },
+        document.getElementById("root"),
+      );
+    </script>
+  </body>
+</html>
