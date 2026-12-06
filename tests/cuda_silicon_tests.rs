@@ -1,21 +1,35 @@
+#![cfg(all(feature = "cuda", feature = "nvml"))]
 //! Black-box GPU acceptance and regression tests for CoreWeir on RTX 5080 (`sm_120`):
 //! NVML telemetry + dual energy window + wraparound guard, `CUgreenCtx` SM partitioning
-//! via `%smid`, CUDA kernel & non-square cuBLAS FP16 GEMM accuracy vs CPU reference,
-//! `GreenContextPool`, and `AdaptiveSiliconController` closed-loop policy transitions.
+//! via `%smid` (2-way, 3-way, and 4-way), CUDA kernel & non-square cuBLAS FP16 GEMM accuracy
+//! vs CPU reference, `GreenContextPool`, `AdaptiveSiliconController`, `CudaStreamPriorityBackend`,
+//! `RooflineEtaController`, and live `L1` `NodeSupervisor` telemetry integration.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+use coreweir::backend::{
+    CudaGreenContextBackend, CudaStreamPriorityBackend, GpuPartitionBackend, GpuVendor,
+    PartitionCapability, SimWorkloadKind,
+};
 use coreweir::bench::{run_benchmark, BenchConfig, BenchRegime};
 use coreweir::controller::{AdaptiveConfig, AdaptiveSiliconController, GreenContextPool};
 use coreweir::error::CoreWeirError;
+use coreweir::hierarchy::{
+    ClusterCoordinator, ClusterTelemetrySummary, LiveGpuWindow, NodeSupervisor, SitePolicy,
+};
+use coreweir::impact::SiteAssumptions;
 use coreweir::nvml::{compute_energy_window, GpuSnapshot, NvmlMonitor, PowerSampler};
+use coreweir::roofline::{RooflineConfig, RooflineEtaController, RooflineObservation};
 use coreweir::silicon::{
     evaluate_split_safety, evaluate_split_safety_default, CublasGemm, CudaBuffer, CudaEvent,
-    CudaStream, SiliconController,
+    CudaPod, CudaStream, SiliconController, StreamRef,
 };
+use coreweir::soh::fit_default_risk_model;
+use coreweir::telemetry::{NvmlTelemetryProvider, TelemetryProvider};
 
 extern "C" {
     fn cw_launch_stream_triad(
@@ -30,6 +44,7 @@ extern "C" {
 }
 
 fn assert_send_sync<T: Send + Sync>() {}
+fn assert_cuda_pod<T: CudaPod>() {}
 
 /// Converts `f32` to IEEE-754 binary16 bit pattern (round-to-nearest-even for normal values).
 fn f32_to_f16_bits(val: f32) -> u16 {
@@ -150,18 +165,18 @@ fn nvml_send_sync_snapshot_dual_energy_window_condvar_and_wrap_guard() {
     // Dual energy window (>= 1.1 s active CUDA GEMM load so hw_energy_j & trap_energy_j > 0)
     let _ctrl = SiliconController::new(0).unwrap();
     let stream = CudaStream::new().unwrap();
-    let gemm = CublasGemm::new(32 * 1024 * 1024).unwrap();
+    let mut gemm = CublasGemm::new(32 * 1024 * 1024).unwrap();
     let mut d_a = CudaBuffer::alloc_f16(2048 * 2048).unwrap();
     let mut d_b = CudaBuffer::alloc_f16(2048 * 2048).unwrap();
-    let d_c = CudaBuffer::alloc_f16(2048 * 2048).unwrap();
-    d_a.fill_f16(stream.raw(), 2048 * 2048, 11, 0.02).unwrap();
-    d_b.fill_f16(stream.raw(), 2048 * 2048, 22, 0.02).unwrap();
+    let mut d_c = CudaBuffer::alloc_f16(2048 * 2048).unwrap();
+    d_a.fill_f16(stream.stream_ref(), 2048 * 2048, 11, 0.02).unwrap();
+    d_b.fill_f16(stream.stream_ref(), 2048 * 2048, 22, 0.02).unwrap();
     stream.synchronize().unwrap();
 
     let sampler = PowerSampler::start(Arc::clone(&mon), 1500, 10).unwrap();
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_millis(1150) {
-        gemm.gemm_f16(stream.raw(), 2048, 2048, 2048, &d_a, &d_b, &d_c)
+        gemm.gemm_f16(stream.stream_ref(), 2048, 2048, 2048, &d_a, &d_b, &mut d_c)
             .unwrap();
     }
     stream.synchronize().unwrap();
@@ -261,10 +276,10 @@ fn green_context_splits_probe_smids_disjointness_and_no_migration() {
 
         // probe_sm_ids fails on any -1 SM migration or incomplete slot (R3-CUDA-03)
         let u_smids = ctrl
-            .probe_sm_ids(split.urgent_stream(), 256, 3_000_000)
+            .probe_sm_ids(split.urgent_stream_ref().unwrap(), 256, 3_000_000)
             .expect("urgent SMID probe");
         let b_smids = ctrl
-            .probe_sm_ids(split.background_stream(), 256, 3_000_000)
+            .probe_sm_ids(split.background_stream_ref().unwrap(), 256, 3_000_000)
             .expect("background SMID probe");
 
         assert!(
@@ -277,6 +292,10 @@ fn green_context_splits_probe_smids_disjointness_and_no_migration() {
         assert_eq!(b_smids.len(), split.background_sms() as usize);
 
         split.close().expect("synchronized green split close");
+        assert_eq!(split.urgent_stream(), 0, "close() must zero urgent handle");
+        assert_eq!(split.background_stream(), 0, "close() must zero background handle");
+        assert!(split.urgent_stream_ref().is_err());
+        assert!(split.background_stream_ref().is_err());
     }
 
     // Invalid SM split request rejected by safety check
@@ -287,8 +306,14 @@ fn green_context_splits_probe_smids_disjointness_and_no_migration() {
 #[test]
 fn cuda_kernels_and_nonsquare_cublas_gemm_match_cpu_reference() {
     let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert_cuda_pod::<f32>();
+    assert_cuda_pod::<u16>();
+    assert_cuda_pod::<i32>();
+    assert_cuda_pod::<[f32; 4]>();
+
     let ctrl = SiliconController::new(0).unwrap();
     let stream = CudaStream::new().unwrap();
+    let sref = stream.stream_ref();
 
     // 1. kernel_stream_triad_vec4 accuracy + invalid arg & unaligned pointer rejection
     let n_vec4: i32 = 1024;
@@ -307,7 +332,7 @@ fn cuda_kernels_and_nonsquare_cublas_gemm_match_cpu_reference() {
     d_a.copy_from_slice_h2d(&h_a).unwrap();
     d_b.copy_from_slice_h2d(&h_b).unwrap();
 
-    ctrl.launch_stream_triad(stream.raw(), &d_a, &d_b, &mut d_c, alpha, n_vec4, 32)
+    ctrl.launch_stream_triad(sref, &d_a, &d_b, &mut d_c, alpha, n_vec4, 32)
         .unwrap();
     stream.synchronize().unwrap();
 
@@ -324,11 +349,11 @@ fn cuda_kernels_and_nonsquare_cublas_gemm_match_cpu_reference() {
 
     // Invalid dimension and unaligned pointer checks (R3-CUDA-04)
     assert!(matches!(
-        ctrl.launch_stream_triad(stream.raw(), &d_a, &d_b, &mut d_c, alpha, 0, 32),
+        ctrl.launch_stream_triad(sref, &d_a, &d_b, &mut d_c, alpha, 0, 32),
         Err(CoreWeirError::Cuda { code: -4, .. })
     ));
     assert!(matches!(
-        ctrl.launch_stream_triad(stream.raw(), &d_a, &d_b, &mut d_c, alpha, n_vec4, 0),
+        ctrl.launch_stream_triad(sref, &d_a, &d_b, &mut d_c, alpha, n_vec4, 0),
         Err(CoreWeirError::Cuda { code: -1, .. })
     ));
     let unaligned_rc = unsafe {
@@ -356,7 +381,7 @@ fn cuda_kernels_and_nonsquare_cublas_gemm_match_cpu_reference() {
 
     for fma_steps in [0_i32, 8_i32] {
         ctrl.launch_urgent_reduce(
-            stream.raw(),
+            sref,
             &d_in,
             &mut d_out,
             n_red as i32,
@@ -411,59 +436,61 @@ fn cuda_kernels_and_nonsquare_cublas_gemm_match_cpu_reference() {
 
     let mut d_ga = CudaBuffer::alloc_f16(m * k).unwrap();
     let mut d_gb = CudaBuffer::alloc_f16(k * n).unwrap();
-    let d_gc_u = CudaBuffer::alloc_f16(m * n).unwrap();
-    let d_gc_b = CudaBuffer::alloc_f16(m * n).unwrap();
+    let mut d_gc_u = CudaBuffer::alloc_f16(m * n).unwrap();
+    let mut d_gc_b = CudaBuffer::alloc_f16(m * n).unwrap();
     d_ga.copy_from_slice_h2d(&h_a_bits).unwrap();
     d_gb.copy_from_slice_h2d(&h_b_bits).unwrap();
 
     let mut split = ctrl.create_split(16, false, true, None, true).unwrap();
-    let gemm_u = CublasGemm::new(32 * 1024 * 1024).unwrap();
-    let gemm_b = CublasGemm::new(32 * 1024 * 1024).unwrap();
+    let u_ref = split.urgent_stream_ref().unwrap();
+    let b_ref = split.background_stream_ref().unwrap();
+    let mut gemm_u = CublasGemm::new(32 * 1024 * 1024).unwrap();
+    let mut gemm_b = CublasGemm::new(32 * 1024 * 1024).unwrap();
 
     let ev_start = CudaEvent::new(true).unwrap();
     let ev_end = CudaEvent::new(true).unwrap();
     // Warm up once so cold cuBLAS kernel loading doesn't dominate event timing.
     gemm_u
         .gemm_f16(
-            split.urgent_stream(),
+            u_ref,
             m as i32,
             n as i32,
             k as i32,
             &d_ga,
             &d_gb,
-            &d_gc_u,
+            &mut d_gc_u,
         )
         .unwrap();
-    ctrl.stream_synchronize(split.urgent_stream()).unwrap();
+    ctrl.stream_synchronize(u_ref).unwrap();
 
-    ev_start.record(split.urgent_stream()).unwrap();
+    ev_start.record(u_ref).unwrap();
     gemm_u
         .gemm_f16(
-            split.urgent_stream(),
+            u_ref,
             m as i32,
             n as i32,
             k as i32,
             &d_ga,
             &d_gb,
-            &d_gc_u,
+            &mut d_gc_u,
         )
         .unwrap();
-    ev_end.record(split.urgent_stream()).unwrap();
+    ev_end.record(u_ref).unwrap();
 
     gemm_b
         .gemm_f16(
-            split.background_stream(),
+            b_ref,
             m as i32,
             n as i32,
             k as i32,
             &d_ga,
             &d_gb,
-            &d_gc_b,
+            &mut d_gc_b,
         )
         .unwrap();
 
     ev_end.synchronize().unwrap();
-    ctrl.stream_synchronize(split.background_stream()).unwrap();
+    ctrl.stream_synchronize(b_ref).unwrap();
     let gemm_ms = ev_start.elapsed_ms(&ev_end).unwrap();
     assert!(gemm_ms > 0.0 && gemm_ms < 500.0, "gemm_ms={gemm_ms}");
 
@@ -490,19 +517,19 @@ fn cuda_kernels_and_nonsquare_cublas_gemm_match_cpu_reference() {
 
     // Invalid dimension & buffer bounds rejection on CublasGemm
     assert!(matches!(
-        gemm_u.gemm_f16(split.urgent_stream(), 0, n as i32, k as i32, &d_ga, &d_gb, &d_gc_u),
+        gemm_u.gemm_f16(u_ref, 0, n as i32, k as i32, &d_ga, &d_gb, &mut d_gc_u),
         Err(CoreWeirError::Cuda { code: -1, .. })
     ));
-    let small_c = CudaBuffer::alloc_f16(4).unwrap();
+    let mut small_c = CudaBuffer::alloc_f16(4).unwrap();
     assert!(matches!(
         gemm_u.gemm_f16(
-            split.urgent_stream(),
+            u_ref,
             m as i32,
             n as i32,
             k as i32,
             &d_ga,
             &d_gb,
-            &small_c
+            &mut small_c
         ),
         Err(CoreWeirError::Cuda { code: -4, .. })
     ));
@@ -615,6 +642,9 @@ fn green_context_pool_and_adaptive_controller_transitions() {
     assert_eq!(mem_ctrl.active_idx(), 0);
 
     pool.close().unwrap();
+    assert!(pool.is_empty(), "close() must clear pool pairs");
+    assert!(pool.labels().is_empty(), "close() must clear pool labels");
+    assert!(pool.stream_refs(0).is_err());
     pool.close().unwrap();
 }
 
@@ -635,4 +665,362 @@ fn benchmark_rejects_invalid_warmup_s_without_panicking() {
             "run_benchmark must return CoreWeirError::Cuda(-1) for warmup_s={bad_warmup}"
         );
     }
+}
+
+#[test]
+fn nway_green_context_3way_and_4way_smid_disjointness() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ctrl = SiliconController::new(0).expect("init RTX 5080 device 0");
+    let total_sms = ctrl.sm_info().total_sms;
+
+    for spec in [&[8, 8, 44][..], &[8, 8, 16, 28][..]] {
+        let mut split = ctrl
+            .create_nway_split(spec, false, true, None, true)
+            .unwrap_or_else(|e| panic!("create_nway_split({spec:?}) failed: {e}"));
+        assert_eq!(split.partition_count(), spec.len());
+        assert_eq!(split.sm_counts(), spec);
+        assert_eq!(split.sm_counts().iter().sum::<i32>(), total_sms);
+
+        let sets = ctrl
+            .probe_nway_sm_ids(&split, 256, 3_000_000)
+            .unwrap_or_else(|e| panic!("probe_nway_sm_ids({spec:?}) failed: {e}"));
+        assert_eq!(sets.len(), spec.len());
+
+        let mut union = BTreeSet::new();
+        for (i, set_i) in sets.iter().enumerate() {
+            assert_eq!(
+                set_i.len(),
+                spec[i] as usize,
+                "partition {i} of {spec:?} observed {} distinct SMs (expected {})",
+                set_i.len(),
+                spec[i]
+            );
+            for (j, set_j) in sets.iter().enumerate().skip(i + 1) {
+                assert!(
+                    set_i.is_disjoint(set_j),
+                    "partitions {i} and {j} of {spec:?} overlapped: {set_i:?} vs {set_j:?}"
+                );
+            }
+            union.extend(set_i.iter().copied());
+        }
+        assert_eq!(
+            union.len(),
+            total_sms as usize,
+            "union of {spec:?} SMs covered {} of {total_sms}",
+            union.len()
+        );
+
+        split.close().expect("close nway split");
+        assert!(
+            split.streams().iter().all(|&h| h == 0),
+            "close() must zero all N-way stream handles"
+        );
+        assert!(split.stream_ref(0).is_err());
+        split.close().expect("idempotent second close");
+    }
+}
+
+#[test]
+fn cuda_stream_priority_backend_switches_and_executes() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ctrl = SiliconController::new(0).expect("init RTX 5080 device 0");
+    let mut backend =
+        CudaStreamPriorityBackend::new(0).expect("init CudaStreamPriorityBackend");
+
+    let caps = backend.capabilities();
+    assert_eq!(caps.partition_capability, PartitionCapability::StreamPriority);
+    assert_eq!(caps.vendor, GpuVendor::Nvidia);
+    assert!(!caps.is_simulated);
+    assert!(!backend.is_hardware_isolated());
+    assert_eq!(backend.profiles().len(), 4);
+    assert_eq!(backend.profiles()[0].label, "unpartitioned");
+
+    for idx in [1, 2, 3, 0, 1] {
+        let sw_ms = backend.select_profile(idx).expect("select_profile");
+        assert_eq!(backend.active_index(), idx);
+        assert!((0.0..5.0).contains(&sw_ms), "unexpected switch cost {sw_ms} ms");
+    }
+    assert!(backend.select_profile(backend.profiles().len()).is_err());
+
+    let (u_ref, b_ref) = backend.active_stream_refs().expect("active_stream_refs");
+    assert!(backend.active_profile().is_partitioned);
+    assert_ne!(backend.active_profile().urgent_stream, 0);
+    assert_ne!(backend.active_profile().background_stream, 0);
+
+    let n_u = 16_384_i32;
+    let u_blocks = 16_i32;
+    let mut d_in = CudaBuffer::alloc_f32(n_u as usize).unwrap();
+    let mut d_out = CudaBuffer::alloc_f32(u_blocks as usize).unwrap();
+    let bg_n = 64 * 256_i32;
+    let mut d_bg = CudaBuffer::alloc_f32(bg_n as usize).unwrap();
+    d_in.fill_f32(u_ref, n_u, 1337).unwrap();
+    ctrl.stream_synchronize(u_ref).unwrap();
+
+    let ev_start = CudaEvent::new(true).unwrap();
+    let ev_end = CudaEvent::new(true).unwrap();
+    ctrl.launch_fma_compute(b_ref, &mut d_bg, bg_n, 2000, 64)
+        .unwrap();
+    ev_start.record(u_ref).unwrap();
+    ctrl.launch_urgent_reduce(u_ref, &d_in, &mut d_out, n_u, 64, u_blocks)
+        .unwrap();
+    ev_end.record(u_ref).unwrap();
+
+    ev_end.synchronize().unwrap();
+    ctrl.stream_synchronize(b_ref).unwrap();
+    let elapsed_ms = ev_start.elapsed_ms(&ev_end).unwrap();
+    assert!(elapsed_ms > 0.0 && elapsed_ms < 500.0, "elapsed_ms={elapsed_ms}");
+
+    let mut host_out = vec![0.0_f32; u_blocks as usize];
+    d_out.copy_to_slice_d2h(&mut host_out).unwrap();
+    let sum: f64 = host_out.iter().map(|&v| f64::from(v)).sum();
+    assert!(sum.is_finite(), "non-finite reduction sum: {sum}");
+}
+
+#[test]
+fn live_roofline_controller_drives_cuda_green_context_backend() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ctrl = SiliconController::new(0).expect("init RTX 5080 device 0");
+    let mut backend =
+        CudaGreenContextBackend::new(&ctrl, &[8, 16, 24]).expect("init CudaGreenContextBackend");
+    let telemetry = NvmlTelemetryProvider::discover().expect("discover NVML telemetry");
+
+    assert!(!telemetry.is_simulated());
+    assert_eq!(telemetry.backend_name(), "nvml");
+    assert!(telemetry.device_count() >= 1);
+    assert!(backend.is_hardware_isolated());
+
+    let u_blocks = 32_i32;
+    let u_n = u_blocks * 256 * 4;
+    let bg_blocks = 240_i32;
+    let bg_n = bg_blocks * 256;
+    let mut d_in = CudaBuffer::alloc_f32(u_n as usize).unwrap();
+    let mut d_out = CudaBuffer::alloc_f32(u_blocks as usize).unwrap();
+    let mut d_bg = CudaBuffer::alloc_f32(bg_n as usize).unwrap();
+    d_in.fill_f32(backend.pool().urgent_stream_ref(0).unwrap(), u_n, 2026)
+        .unwrap();
+    ctrl.device_synchronize().unwrap();
+
+    // Warm up profile 0 and profile 1 before timing with CUDA events.
+    for idx in 0..2.min(backend.profiles().len()) {
+        let u_ref = backend.pool().urgent_stream_ref(idx).unwrap();
+        for _ in 0..4 {
+            ctrl.launch_urgent_reduce(u_ref, &d_in, &mut d_out, u_n, 256, u_blocks)
+                .unwrap();
+        }
+        ctrl.stream_synchronize(u_ref).unwrap();
+    }
+
+    let ev_start = CudaEvent::new(true).unwrap();
+    let ev_end = CudaEvent::new(true).unwrap();
+
+    let mut sample_window = |u_stream: StreamRef<'_>, b_stream: StreamRef<'_>, n_ops: usize| -> (Vec<f64>, f64) {
+        let t0 = Instant::now();
+        ctrl.launch_fma_compute(b_stream, &mut d_bg, bg_n, 4_000, bg_blocks)
+            .unwrap();
+        let mut lats = Vec::with_capacity(n_ops);
+        for _ in 0..n_ops {
+            ev_start.record(u_stream).unwrap();
+            ctrl.launch_urgent_reduce(u_stream, &d_in, &mut d_out, u_n, 256, u_blocks)
+                .unwrap();
+            ev_end.record(u_stream).unwrap();
+            ev_end.synchronize().unwrap();
+            lats.push(f64::from(ev_start.elapsed_ms(&ev_end).unwrap()));
+        }
+        ctrl.stream_synchronize(b_stream).unwrap();
+        (lats, t0.elapsed().as_secs_f64().max(1e-3))
+    };
+
+    let r_cfg = RooflineConfig {
+        confirm_steps: 1,
+        cooldown_steps: 0,
+        min_thermal_headroom_c: 2.0,
+        ..RooflineConfig::default()
+    };
+    let mut roofline = RooflineEtaController::new(25.0, r_cfg).unwrap();
+
+    // Step 1: generous SLA keeps unpartitioned profile and records positive eta_CW.
+    let (lats1, dur1) = {
+        let (u0, b0) = backend.pool().stream_refs(backend.active_index()).unwrap();
+        sample_window(u0, b0, 24)
+    };
+    let snap1 = telemetry.snapshot(0).expect("live NVML snapshot 1");
+    let energy1 = (snap1.power_w.unwrap_or(45.0).max(1.0) * dur1).max(1e-4);
+    let obs1 = RooflineObservation {
+        latencies_ms: &lats1,
+        urgent_ops_completed: lats1.len() as u64,
+        bg_progress: 1.0,
+        energy_j: energy1,
+        duration_s: dur1,
+        snapshot: &snap1,
+    };
+    let dec1 = roofline
+        .observe_and_control(&mut backend, &obs1)
+        .expect("observe_and_control step 1")
+        .clone();
+    assert!(dec1.observed_p95_ms > 0.0 && dec1.observed_p95_ms.is_finite());
+    assert!(dec1.p95_kcycles > 0.0 && dec1.p95_kcycles.is_finite());
+    assert!(dec1.eta_cw > 0.0, "expected positive eta_cw, got {}", dec1.eta_cw);
+    assert_eq!(backend.active_index(), 0);
+
+    // Step 2: tighten SLA strictly below measured unpartitioned p95 -> controller steps up to Green Context.
+    let tight_sla = (dec1.observed_p95_ms * 0.4).max(1e-4);
+    roofline.set_sla_ms(tight_sla).unwrap();
+    let (lats2, dur2) = {
+        let (u0, b0) = backend.pool().stream_refs(backend.active_index()).unwrap();
+        sample_window(u0, b0, 24)
+    };
+    let snap2 = telemetry.snapshot(0).expect("live NVML snapshot 2");
+    let energy2 = (snap2.power_w.unwrap_or(45.0).max(1.0) * dur2).max(1e-4);
+    let obs2 = RooflineObservation {
+        latencies_ms: &lats2,
+        urgent_ops_completed: lats2.len() as u64,
+        bg_progress: 1.0,
+        energy_j: energy2,
+        duration_s: dur2,
+        snapshot: &snap2,
+    };
+    let dec2 = roofline
+        .observe_and_control(&mut backend, &obs2)
+        .expect("observe_and_control step 2")
+        .clone();
+
+    let thermally_safe = !snap2.is_thermal_throttled()
+        && snap2.thermal_headroom_c().is_none_or(|h| h >= 2.0);
+    if thermally_safe && dec2.observed_p95_ms > tight_sla {
+        assert_eq!(dec2.action, "step_up", "unexpected decision: {dec2:?}");
+        assert!(backend.active_index() > 0);
+        assert!(backend.active_profile().is_partitioned);
+    }
+
+    // Step 3: verify active Green Context streams execute cleanly after controller switch.
+    let (lats3, _dur3) = {
+        let (u_next, b_next) = backend.pool().stream_refs(backend.active_index()).unwrap();
+        sample_window(u_next, b_next, 12)
+    };
+    assert!(lats3.iter().all(|&v| v > 0.0 && v.is_finite()));
+    assert_eq!(roofline.history().len(), 2);
+
+    backend.pool_mut().close().expect("close pool");
+}
+
+#[test]
+fn live_l1_node_supervisor_with_rtx5080_telemetry() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ctrl = SiliconController::new(0).expect("init RTX 5080 device 0");
+    let backend =
+        CudaGreenContextBackend::new(&ctrl, &[8, 16, 24]).expect("init CudaGreenContextBackend");
+    let telemetry = NvmlTelemetryProvider::discover().expect("discover NVML telemetry");
+    let risk_model = fit_default_risk_model().expect("fit_default_risk_model");
+
+    let u_blocks = 16_i32;
+    let u_n = u_blocks * 256 * 4;
+    let mut d_in = CudaBuffer::alloc_f32(u_n as usize).unwrap();
+    let mut d_out = CudaBuffer::alloc_f32(u_blocks as usize).unwrap();
+    let (lats, dur_s) = {
+        let u_stream = backend.pool().urgent_stream_ref(0).unwrap();
+        d_in.fill_f32(u_stream, u_n, 4242).unwrap();
+        for _ in 0..4 {
+            ctrl.launch_urgent_reduce(u_stream, &d_in, &mut d_out, u_n, 128, u_blocks)
+                .unwrap();
+        }
+        ctrl.stream_synchronize(u_stream).unwrap();
+
+        let ev_start = CudaEvent::new(true).unwrap();
+        let ev_end = CudaEvent::new(true).unwrap();
+        let t0 = Instant::now();
+        let mut lats = Vec::with_capacity(20);
+        for _ in 0..20 {
+            ev_start.record(u_stream).unwrap();
+            ctrl.launch_urgent_reduce(u_stream, &d_in, &mut d_out, u_n, 128, u_blocks)
+                .unwrap();
+            ev_end.record(u_stream).unwrap();
+            ev_end.synchronize().unwrap();
+            lats.push(f64::from(ev_start.elapsed_ms(&ev_end).unwrap()));
+        }
+        (lats, t0.elapsed().as_secs_f64().max(0.01))
+    };
+
+    let mut supervisor = NodeSupervisor::new(
+        0,
+        0,
+        vec![Box::new(backend)],
+        25.0,
+        RooflineConfig::default(),
+    )
+    .expect("create NodeSupervisor");
+
+    let win = LiveGpuWindow {
+        latencies_ms: lats.clone(),
+        urgent_ops_completed: lats.len() as u64,
+        bg_progress: 12.0,
+        energy_j: None,
+        duration_s: dur_s,
+    };
+    let rep1 = supervisor
+        .step_live(&telemetry, &[win.clone()], &risk_model)
+        .expect("step_live 1");
+
+    assert!(!rep1.is_simulated, "live NVML step_live must report is_simulated == false");
+    assert_eq!(rep1.summary.node_id, 0);
+    assert_eq!(rep1.summary.gpu_ids, vec![0]);
+    assert_eq!(rep1.summary.snapshots.len(), 1);
+    assert_eq!(rep1.l0_decisions.len(), 1);
+    assert!((0.0..=100.0).contains(&rep1.summary.soh_scores[0]));
+    assert!((0.0..=1.0).contains(&rep1.summary.sla_compliance[0]));
+    let weight_sum: f64 = rep1.summary.dispatch_weights.iter().sum();
+    assert!((weight_sum - 1.0).abs() < 1e-12, "weight_sum={weight_sum}");
+    assert!(rep1.summary.energy_j > 0.0);
+    assert!(rep1.summary.node_eta_cw > 0.0);
+
+    // Real hardware backends must reject step_simulated so sim physics never drives live silicon.
+    assert!(matches!(
+        supervisor.step_simulated(SimWorkloadKind::ComputeBound, 0.25, &risk_model, 7),
+        Err(CoreWeirError::Hierarchy(_))
+    ));
+
+    // Couple L3 -> L2 -> L1 downward verified ClusterDirective built from live NVML snapshot.
+    let assumptions = SiteAssumptions::default();
+    let site_policy = SitePolicy::new(assumptions);
+    let cluster_summary = ClusterTelemetrySummary {
+        total_useful_ops: rep1.summary.useful_ops,
+        total_energy_j: rep1.summary.energy_j,
+        cluster_eta_cw: rep1.summary.node_eta_cw,
+        mean_sla_compliance: rep1.summary.sla_compliance[0],
+        active_gpus: 1,
+        degraded_gpus: rep1.summary.degraded_gpus,
+        mean_soh: rep1.summary.soh_scores[0],
+        twin_rejections: 0,
+        unsafe_plans_executed: 0,
+    };
+    let site_budget = site_policy.compute_budget(&cluster_summary, false);
+    let mut coordinator =
+        ClusterCoordinator::new(risk_model.clone(), 4.5, 150.0, 0.35).expect("coordinator");
+    let fleet = coordinator
+        .build_live_fleet(&[(0, rep1.summary.snapshots[0].clone(), 0.05)])
+        .expect("build_live_fleet");
+    let directive = coordinator
+        .compute_directive(&fleet, &site_budget, assumptions.gpus, false, 1)
+        .expect("compute_directive");
+    assert!(directive.verified_by_twin);
+
+    // Reject any unverified directive before applying the Safety-Twin-approved one.
+    let mut tampered = directive.clone();
+    tampered.verified_by_twin = false;
+    assert!(matches!(
+        supervisor.apply_directive(&tampered),
+        Err(CoreWeirError::SafetyTwin(_))
+    ));
+
+    supervisor
+        .apply_directive(&directive)
+        .expect("apply verified ClusterDirective");
+    let rep2 = supervisor
+        .step_live(&telemetry, &[win], &risk_model)
+        .expect("step_live 2 after directive");
+    assert!(
+        (rep2.l0_decisions[0].sla_ms - directive.per_gpu_sla_ms).abs() < 1e-12,
+        "L0 SLA {} did not reflect directive SLA {}",
+        rep2.l0_decisions[0].sla_ms,
+        directive.per_gpu_sla_ms
+    );
 }

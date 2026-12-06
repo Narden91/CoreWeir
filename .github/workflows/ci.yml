@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check-and-test:
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: "-D warnings"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Check --no-default-features build
+        run: cargo check --no-default-features --all-targets
+
+      - name: Run unit tests (--no-default-features)
+        run: cargo test --no-default-features --lib
+
+      - name: Run default zero-CUDA test suite
+        run: cargo test --all-targets
+
+      - name: Run NVML feature test suite (compile all + run GPU-independent tests)
+        run: cargo test --features nvml --all-targets -- --skip nvml_live_device_metadata_and_bounds_check --skip nvml_telemetry_provider_and_discovery_live
+
+      - name: Run Clippy lints (default)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Clippy lints (nvml feature)
+        run: cargo clippy --features nvml --all-targets -- -D warnings
+
+      - name: CLI smoke check — doctor
+        run: cargo run -- doctor
+
+      - name: CLI smoke check — plan
+        run: cargo run -- plan
+
+      - name: CLI smoke check — hierarchy
+        run: cargo run -- hierarchy --steps 20
+
+      - name: Example smoke check — hierarchical_control
+        run: cargo run --example hierarchical_control

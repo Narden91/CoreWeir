@@ -1,28 +1,38 @@
 /*
- * CoreWeir — C FFI ABI for Blackwell (sm_120) CUDA Green Contexts & Kernels.
+ * CoreWeir — Public C FFI ABI for Multi-Arch CUDA Green Contexts, Stream Priorities & Kernels.
+ *
+ * Toolchain & Driver Requirements:
+ *   - CUDA 12.4+ : Hardware SM Green Context partitioning (2-way and iterative N-way),
+ *                  stream priorities, events, memory management, and compute/GEMM kernels.
+ *   - CUDA 13.1+ : Single-call structured N-way cuDevSmResourceSplit and
+ *                  CU_WORKQUEUE_SCOPE_GREEN_CTX_BALANCED workqueue isolation.
  *
  * Status code domains (strictly non-overlapping, returned as int32_t):
- *   0                   : CW_OK (success)
- *   < 0                 : CoreWeir validation / contract errors
- *                           -1 = CW_ERR_INVALID_ARG (null pointer, invalid device/dim/value)
- *                           -2 = CW_ERR_UNALIGNED_PTR (pointer fails required alignment)
- *                           -3 = CW_ERR_INVALID_SPLIT (invalid SM split or zero remainder)
- *                           -4 = CW_ERR_BUFFER_TOO_SMALL (caller output buffer too small)
- *   10000 + CUresult    : CUDA Driver API error
- *   20000 + cudaError_t : CUDA Runtime API error
+ *   0                      : CW_OK (success)
+ *   < 0                    : CoreWeir validation / contract errors
+ *                              -1 = CW_ERR_INVALID_ARG (null pointer, invalid device/dim/value)
+ *                              -2 = CW_ERR_UNALIGNED_PTR (pointer fails required alignment)
+ *                              -3 = CW_ERR_INVALID_SPLIT (invalid SM split or insufficient remainder)
+ *                              -4 = CW_ERR_BUFFER_TOO_SMALL (caller output buffer too small)
+ *                              -5 = CW_ERR_UNSUPPORTED (feature unsupported on device/driver)
+ *   10000 + CUresult       : CUDA Driver API error
+ *   20000 + cudaError_t    : CUDA Runtime API error
  *   30000 + cublasStatus_t : cuBLAS API error
  *
- * Hardware Isolation Boundaries (NVIDIA RTX 5080 Laptop GPU, sm_120):
+ * Hardware Isolation Boundaries (e.g., NVIDIA RTX 5080 Laptop GPU, sm_120):
  *   1. SM & Workqueue Isolation Only:
  *      cuGreenCtxCreate partitions SMs (minimum 8 SMs, 8-SM co-scheduling alignment on
- *      60 total SMs, leaving 52/44/36 remainder SMs) and, when supported, configures
- *      CU_WORKQUEUE_SCOPE_GREEN_CTX_BALANCED. It does NOT partition the shared 48 MB L2
- *      cache, GDDR7 memory controllers, or PCIe bus. Memory-bandwidth-bound workloads
- *      (e.g., 384 MB streaming triad >> 48 MB L2) experience shared L2/GDDR7 contention.
+ *      60 total SMs, leaving 52/44/36 remainder SMs) and, on CUDA 13.1+ when supported,
+ *      configures CU_WORKQUEUE_SCOPE_GREEN_CTX_BALANCED. It does NOT partition the shared
+ *      L2 cache, GDDR/HBM memory controllers, or PCIe/NVLink bus. Memory-bandwidth-bound
+ *      workloads experience shared L2/DRAM contention.
  *   2. Co-scheduled Remainder Caveat:
- *      cuDevSmResourceSplitByCount guarantees structured co-scheduling for urgent_res,
- *      while bg_res (remainder) is unstructured (52/44/36 SMs are not multiples of 8)
- *      and may observe wave quantization on fixed-grid launches.
+ *      Structured co-scheduling applies to explicitly carved partitions, while the final
+ *      remainder partition may have an unstructured SM count (not a multiple of alignment)
+ *      and observe wave quantization on fixed grids.
+ *   3. Tier-2 Stream Priority Fallback:
+ *      On GPUs or drivers without Green Context support, cw_stream_create_with_priority
+ *      provides hardware work-distributor priority scheduling without spatial SM isolation.
  */
 
 #ifndef COREWEIR_CUDA_H
@@ -34,26 +44,31 @@
 extern "C" {
 #endif
 
-#if defined(_WIN32) && !defined(CW_STATIC_LIB)
-#  ifdef CW_BUILD_DLL
-#    define CW_EXPORT __declspec(dllexport)
-#  else
-#    define CW_EXPORT __declspec(dllexport)
-#  endif
+/* Static library is the default linkage; define CW_BUILD_DLL or CW_IMPORT_DLL for shared builds. */
+#if defined(_WIN32) && defined(CW_BUILD_DLL)
+#  define CW_EXPORT __declspec(dllexport)
+#elif defined(_WIN32) && defined(CW_IMPORT_DLL)
+#  define CW_EXPORT __declspec(dllimport)
+#elif defined(__GNUC__) && (defined(CW_BUILD_DLL) || defined(CW_IMPORT_DLL))
+#  define CW_EXPORT __attribute__((visibility("default")))
 #else
 #  define CW_EXPORT
 #endif
 
 /* Status codes and domain bases */
-#define CW_OK                   0
-#define CW_ERR_INVALID_ARG     -1
-#define CW_ERR_UNALIGNED_PTR   -2
-#define CW_ERR_INVALID_SPLIT   -3
+#define CW_OK                    0
+#define CW_ERR_INVALID_ARG      -1
+#define CW_ERR_UNALIGNED_PTR    -2
+#define CW_ERR_INVALID_SPLIT    -3
 #define CW_ERR_BUFFER_TOO_SMALL -4
+#define CW_ERR_UNSUPPORTED      -5
 
-#define CW_ERR_DRIVER_BASE     10000
-#define CW_ERR_RUNTIME_BASE    20000
-#define CW_ERR_CUBLAS_BASE     30000
+#define CW_ERR_DRIVER_BASE      10000
+#define CW_ERR_RUNTIME_BASE     20000
+#define CW_ERR_CUBLAS_BASE      30000
+
+/* Maximum disjoint SM partitions supported by cw_create_green_n_split */
+#define CW_MAX_GREEN_PARTITIONS 8
 
 /* ------------------------------------------------------------------------- */
 /* Status formatting                                                         */
@@ -65,11 +80,25 @@ extern "C" {
 CW_EXPORT int32_t cw_error_string(int32_t code, char* buf, int32_t cap);
 
 /* ------------------------------------------------------------------------- */
-/* Device & Green Context management                                         */
+/* Multi-GPU Discovery, Capabilities & Green Context Management              */
 /* ------------------------------------------------------------------------- */
+
+/* Queries visible CUDA device count (writes 0 and returns CW_OK if no GPU is present). */
+CW_EXPORT int32_t cw_device_count(int32_t* out_count);
+
+/* Queries whether dev_a can directly access peer memory on dev_b (writes 0 or 1). */
+CW_EXPORT int32_t cw_can_access_peer(int32_t dev_a, int32_t dev_b, int32_t* out_can_access);
 
 CW_EXPORT int32_t cw_init_device(int32_t device_index);
 
+/* Lightweight thread-local active CUDA device switch (cudaSetDevice) for multi-GPU callers. */
+CW_EXPORT int32_t cw_set_device(int32_t device_index);
+
+/* Queries the calling host thread's active CUDA device ordinal. */
+CW_EXPORT int32_t cw_current_device(int32_t* out_device_index);
+
+/* Queries SM count, Green Context alignment constraints (0 on unsupported GPUs),
+ * L2 cache size, total VRAM, compute capability, and device name. */
 CW_EXPORT int32_t cw_query_sm_info(
     int32_t device_index,
     int32_t* out_total_sms,
@@ -81,6 +110,18 @@ CW_EXPORT int32_t cw_query_sm_info(
     int32_t* out_cc_minor,
     char* out_name,
     int32_t name_cap
+);
+
+/* Empirically probes Green Context support, balanced workqueue support, stream
+ * priority range [greatest, least], and PCI bus ID string on device_index. */
+CW_EXPORT int32_t cw_query_capabilities(
+    int32_t device_index,
+    int32_t* out_supports_green_ctx,
+    int32_t* out_supports_balanced_wq,
+    int32_t* out_prio_least,
+    int32_t* out_prio_greatest,
+    char* out_pci_bus_id,
+    int32_t pci_cap
 );
 
 CW_EXPORT int32_t cw_create_green_split(
@@ -103,9 +144,43 @@ CW_EXPORT int32_t cw_destroy_green_split(
     uint64_t stream_bg
 );
 
+/* Creates k (2 <= num_partitions <= CW_MAX_GREEN_PARTITIONS) disjoint hardware
+ * Green Context SM partitions by carving num_partitions - 1 structured slices
+ * and assigning the remaining SMs (>= min_sms_per_partition[num_partitions - 1])
+ * to the final partition. Cleans up all partial handles on any failure. */
+CW_EXPORT int32_t cw_create_green_n_split(
+    int32_t device_index,
+    const int32_t* min_sms_per_partition,
+    int32_t num_partitions,
+    int32_t ignore_coscheduling,
+    int32_t enable_balanced_wq,
+    int32_t* out_actual_sms,
+    uint64_t* out_gctxs,
+    uint64_t* out_streams
+);
+
+/* Synchronizes all non-zero streams before destroying streams and Green Contexts. */
+CW_EXPORT int32_t cw_destroy_green_n_split(
+    int32_t num_partitions,
+    const uint64_t* gctxs,
+    const uint64_t* streams
+);
+
 /* ------------------------------------------------------------------------- */
-/* Streams, Events, Memory                                                   */
+/* Streams (Standard & Tier-2 Priority Fallback), Events, Memory             */
 /* ------------------------------------------------------------------------- */
+
+CW_EXPORT int32_t cw_stream_priority_range(
+    int32_t device_index,
+    int32_t* out_least,
+    int32_t* out_greatest
+);
+
+CW_EXPORT int32_t cw_stream_create_with_priority(
+    int32_t device_index,
+    int32_t priority,
+    uint64_t* out_stream
+);
 
 CW_EXPORT int32_t cw_stream_create(uint64_t* out_stream);
 CW_EXPORT int32_t cw_stream_destroy(uint64_t stream);
@@ -183,7 +258,8 @@ CW_EXPORT int32_t cw_launch_urgent_reduce(
     int32_t num_blocks
 );
 
-/* Allocates a dedicated cuBLAS handle and pre-allocated device workspace. */
+/* Allocates a dedicated cuBLAS context and pre-allocated device workspace.
+ * Re-binds the pre-allocated workspace after every cublasSetStream call. */
 CW_EXPORT int32_t cw_cublas_create(
     uint64_t workspace_bytes,
     uint64_t* out_handle,

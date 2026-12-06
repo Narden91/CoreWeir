@@ -1,18 +1,9 @@
-// CoreWeir — Native CUDA C++ library for Blackwell (sm_120) SM control.
+// CoreWeir — Native Multi-Arch CUDA C++ library for Hardware Green Contexts,
+// Stream Priority scheduling, SM migration probes, and cuBLAS FP16 GEMM.
 //
-// Compiles directly against CUDA 13.1 <cuda.h>, <cuda_runtime.h>, and <cublas_v2.h>
-// so CUdevResource / CUgreenCtx ABI matches the driver byte-for-byte.
-//
-// Hardware Isolation Limits (RTX 5080 Laptop GPU, sm_120):
-//   - CUgreenCtx partitions SMs (minimum 8 SMs, 8-SM co-scheduled alignment on
-//     60 total SMs, leaving 52/44/36 remainder SMs) and optionally configures
-//     CU_WORKQUEUE_SCOPE_GREEN_CTX_BALANCED workqueues.
-//   - Green Contexts do NOT partition the shared 48 MB L2 cache, GDDR7 memory
-//     controllers, or PCIe bus. Memory-bandwidth-bound kernels saturate shared
-//     memory channels regardless of SM slicing.
-//   - cuDevSmResourceSplitByCount guarantees structured co-scheduling for urgent_res
-//     only; the remainder partition (bg_res) is unstructured and experiences wave
-//     quantization on fixed-grid background launches.
+// Compiles against CUDA 12.4+ (SM Green Contexts) and CUDA 13.1+ (atomic
+// cuDevSmResourceSplit + CU_WORKQUEUE_SCOPE_GREEN_CTX_BALANCED workqueues)
+// across Ampere (sm_80/86), Ada (sm_89), Hopper (sm_90), and Blackwell (sm_120).
 
 #include "coreweir_cuda.h"
 
@@ -26,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <new>
 
 namespace {
 
@@ -60,6 +52,34 @@ inline int32_t copy_cstr_bounded(const char* src, char* dst, int32_t cap) {
     return CW_OK;
 }
 
+// Wraps a cuBLAS handle alongside its pre-allocated device workspace so
+// cw_cublas_gemm_f16 can re-bind the workspace after every cublasSetStream()
+// call (cublasSetStream resets the handle workspace to cuBLAS's default pool).
+struct CwCublasContext {
+    cublasHandle_t handle;
+    void* workspace;
+    size_t workspace_bytes;
+    int32_t device_index;
+};
+
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 13010)
+inline CUresult query_workqueue_template(CUdevice dev, CUdevResource* out_wq) {
+    std::memset(out_wq, 0, sizeof(*out_wq));
+    CUcontext primary_ctx = nullptr;
+    CUresult r_wq = cuCtxGetCurrent(&primary_ctx);
+    if (r_wq == CUDA_SUCCESS && primary_ctx != nullptr) {
+        r_wq = cuCtxGetDevResource(primary_ctx, out_wq, CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG);
+    } else {
+        r_wq = CUDA_ERROR_INVALID_CONTEXT;
+    }
+    if (r_wq != CUDA_SUCCESS) {
+        std::memset(out_wq, 0, sizeof(*out_wq));
+        r_wq = cuDeviceGetDevResource(dev, out_wq, CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG);
+    }
+    return r_wq;
+}
+#endif
+
 __device__ __forceinline__ float splitmix_uniform_signed(uint64_t seed, uint32_t index) {
     // Mix seed and element index via SplitMix64 for uncorrelated zero-mean streams.
     uint64_t z = seed ^ (static_cast<uint64_t>(index) * 0x9E3779B97F4A7C15ULL + 0xBF58476D1CE4E5B9ULL);
@@ -75,31 +95,43 @@ __device__ __forceinline__ float splitmix_uniform_signed(uint64_t seed, uint32_t
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// Device kernels
+// Device kernels (64-bit grid-stride indexing prevents int32 overflow)
 // ---------------------------------------------------------------------------
 
 __global__ void kernel_fill_i32(int32_t* __restrict__ out, int32_t val, int32_t count) {
-    const int32_t idx = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
-    const int32_t stride = static_cast<int32_t>(blockDim.x * gridDim.x);
-    for (int32_t i = idx; i < count; i += stride) {
+    const int64_t idx =
+        static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+        static_cast<int64_t>(threadIdx.x);
+    const int64_t stride =
+        static_cast<int64_t>(blockDim.x) * static_cast<int64_t>(gridDim.x);
+    const int64_t n64 = static_cast<int64_t>(count);
+    for (int64_t i = idx; i < n64; i += stride) {
         out[i] = val;
     }
 }
 
 __global__ __launch_bounds__(256)
 void kernel_fill_f32(float* __restrict__ out, int32_t n, uint64_t seed) {
-    const int32_t idx = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
-    const int32_t stride = static_cast<int32_t>(blockDim.x * gridDim.x);
-    for (int32_t i = idx; i < n; i += stride) {
+    const int64_t idx =
+        static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+        static_cast<int64_t>(threadIdx.x);
+    const int64_t stride =
+        static_cast<int64_t>(blockDim.x) * static_cast<int64_t>(gridDim.x);
+    const int64_t n64 = static_cast<int64_t>(n);
+    for (int64_t i = idx; i < n64; i += stride) {
         out[i] = 0.5f * splitmix_uniform_signed(seed, static_cast<uint32_t>(i));
     }
 }
 
 __global__ __launch_bounds__(256)
 void kernel_fill_f16(__half* __restrict__ out, int32_t n, uint64_t seed, float half_range) {
-    const int32_t idx = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
-    const int32_t stride = static_cast<int32_t>(blockDim.x * gridDim.x);
-    for (int32_t i = idx; i < n; i += stride) {
+    const int64_t idx =
+        static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+        static_cast<int64_t>(threadIdx.x);
+    const int64_t stride =
+        static_cast<int64_t>(blockDim.x) * static_cast<int64_t>(gridDim.x);
+    const int64_t n64 = static_cast<int64_t>(n);
+    for (int64_t i = idx; i < n64; i += stride) {
         const float v = half_range * splitmix_uniform_signed(seed, static_cast<uint32_t>(i));
         out[i] = __float2half(v);
     }
@@ -126,13 +158,17 @@ __global__ void kernel_probe_smids(int32_t* __restrict__ smids, unsigned long lo
 // pipeline latency while issuing negligible global memory traffic.
 __global__ __launch_bounds__(256)
 void kernel_fma_compute(float* __restrict__ out, int32_t n, int32_t iters) {
-    const int32_t idx = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
-    const int32_t stride = static_cast<int32_t>(blockDim.x * gridDim.x);
+    const int64_t idx =
+        static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+        static_cast<int64_t>(threadIdx.x);
+    const int64_t stride =
+        static_cast<int64_t>(blockDim.x) * static_cast<int64_t>(gridDim.x);
+    const int64_t n64 = static_cast<int64_t>(n);
     const float a = 1.000001f;
     const float b = 0.000001f;
 
-    for (int32_t i = idx; i < n; i += stride) {
-        float x0 = static_cast<float>(i & 255) * 0.001f + 0.1f;
+    for (int64_t i = idx; i < n64; i += stride) {
+        float x0 = static_cast<float>(i & 255LL) * 0.001f + 0.1f;
         float x1 = x0 + 0.25f;
         float x2 = x0 + 0.50f;
         float x3 = x0 + 0.75f;
@@ -157,9 +193,13 @@ void kernel_stream_triad_vec4(
     float alpha,
     int32_t n_vec4
 ) {
-    const int32_t idx = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
-    const int32_t stride = static_cast<int32_t>(blockDim.x * gridDim.x);
-    for (int32_t i = idx; i < n_vec4; i += stride) {
+    const int64_t idx =
+        static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+        static_cast<int64_t>(threadIdx.x);
+    const int64_t stride =
+        static_cast<int64_t>(blockDim.x) * static_cast<int64_t>(gridDim.x);
+    const int64_t n64 = static_cast<int64_t>(n_vec4);
+    for (int64_t i = idx; i < n64; i += stride) {
         const float4 va = __ldg(&a[i]);
         const float4 vb = __ldg(&b[i]);
         float4 vc;
@@ -179,10 +219,14 @@ void kernel_urgent_reduce(
     int32_t n,
     int32_t fma_steps
 ) {
-    const int32_t idx = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
-    const int32_t stride = static_cast<int32_t>(blockDim.x * gridDim.x);
+    const int64_t idx =
+        static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+        static_cast<int64_t>(threadIdx.x);
+    const int64_t stride =
+        static_cast<int64_t>(blockDim.x) * static_cast<int64_t>(gridDim.x);
+    const int64_t n64 = static_cast<int64_t>(n);
     float acc = 0.0f;
-    for (int32_t i = idx; i < n; i += stride) {
+    for (int64_t i = idx; i < n64; i += stride) {
         float v = __ldg(&in[i]);
         #pragma unroll 4
         for (int32_t k = 0; k < fma_steps; ++k) {
@@ -236,9 +280,11 @@ CW_EXPORT int32_t cw_error_string(int32_t code, char* buf, int32_t cap) {
     } else if (code == CW_ERR_UNALIGNED_PTR) {
         std::snprintf(msg, sizeof(msg), "CW_ERR_UNALIGNED_PTR: device pointer does not meet required alignment");
     } else if (code == CW_ERR_INVALID_SPLIT) {
-        std::snprintf(msg, sizeof(msg), "CW_ERR_INVALID_SPLIT: invalid SM split or zero background remainder");
+        std::snprintf(msg, sizeof(msg), "CW_ERR_INVALID_SPLIT: invalid SM split or insufficient partition remainder");
     } else if (code == CW_ERR_BUFFER_TOO_SMALL) {
         std::snprintf(msg, sizeof(msg), "CW_ERR_BUFFER_TOO_SMALL: output buffer capacity is insufficient");
+    } else if (code == CW_ERR_UNSUPPORTED) {
+        std::snprintf(msg, sizeof(msg), "CW_ERR_UNSUPPORTED: requested capability or feature is not supported on this device/driver");
     } else if (code < 0) {
         std::snprintf(msg, sizeof(msg), "CoreWeir error %d", code);
     } else if (code >= CW_ERR_DRIVER_BASE && code < CW_ERR_RUNTIME_BASE) {
@@ -281,6 +327,71 @@ CW_EXPORT int32_t cw_error_string(int32_t code, char* buf, int32_t cap) {
     return copy_cstr_bounded(msg, buf, cap);
 }
 
+CW_EXPORT int32_t cw_device_count(int32_t* out_count) {
+    if (out_count == nullptr) {
+        return CW_ERR_INVALID_ARG;
+    }
+    *out_count = 0;
+
+    const CUresult r_init = cuInit(0);
+    if (r_init == CUDA_ERROR_NO_DEVICE) {
+        *out_count = 0;
+        return CW_OK;
+    }
+    if (r_init != CUDA_SUCCESS) {
+        return wrap_driver(r_init);
+    }
+
+    int count = 0;
+    const CUresult r_cnt = cuDeviceGetCount(&count);
+    if (r_cnt == CUDA_ERROR_NO_DEVICE) {
+        *out_count = 0;
+        return CW_OK;
+    }
+    if (r_cnt != CUDA_SUCCESS) {
+        return wrap_driver(r_cnt);
+    }
+
+    *out_count = static_cast<int32_t>(std::max(0, count));
+    return CW_OK;
+}
+
+CW_EXPORT int32_t cw_can_access_peer(int32_t dev_a, int32_t dev_b, int32_t* out_can_access) {
+    if (dev_a < 0 || dev_b < 0 || out_can_access == nullptr) {
+        return CW_ERR_INVALID_ARG;
+    }
+    *out_can_access = 0;
+
+    const CUresult r_init = cuInit(0);
+    if (r_init != CUDA_SUCCESS) {
+        return wrap_driver(r_init);
+    }
+
+    CUdevice cu_a = 0;
+    CUdevice cu_b = 0;
+    CUresult r = cuDeviceGet(&cu_a, dev_a);
+    if (r != CUDA_SUCCESS) {
+        return wrap_driver(r);
+    }
+    r = cuDeviceGet(&cu_b, dev_b);
+    if (r != CUDA_SUCCESS) {
+        return wrap_driver(r);
+    }
+
+    if (dev_a == dev_b) {
+        *out_can_access = 0;
+        return CW_OK;
+    }
+
+    int can_access = 0;
+    r = cuDeviceCanAccessPeer(&can_access, cu_a, cu_b);
+    if (r != CUDA_SUCCESS) {
+        return wrap_driver(r);
+    }
+    *out_can_access = (can_access != 0) ? 1 : 0;
+    return CW_OK;
+}
+
 CW_EXPORT int32_t cw_init_device(int32_t device_index) {
     if (device_index < 0) {
         return CW_ERR_INVALID_ARG;
@@ -298,6 +409,27 @@ CW_EXPORT int32_t cw_init_device(int32_t device_index) {
     if (rt_ctx != cudaSuccess) {
         return wrap_runtime(rt_ctx);
     }
+    return CW_OK;
+}
+
+CW_EXPORT int32_t cw_set_device(int32_t device_index) {
+    if (device_index < 0) {
+        return CW_ERR_INVALID_ARG;
+    }
+    return wrap_runtime(cudaSetDevice(device_index));
+}
+
+CW_EXPORT int32_t cw_current_device(int32_t* out_device_index) {
+    if (out_device_index == nullptr) {
+        return CW_ERR_INVALID_ARG;
+    }
+    int dev = 0;
+    const cudaError_t err = cudaGetDevice(&dev);
+    if (err != cudaSuccess) {
+        *out_device_index = 0;
+        return wrap_runtime(err);
+    }
+    *out_device_index = static_cast<int32_t>(dev);
     return CW_OK;
 }
 
@@ -338,13 +470,6 @@ CW_EXPORT int32_t cw_query_sm_info(
         return wrap_driver(r_dev);
     }
 
-    CUdevResource sm_res;
-    std::memset(&sm_res, 0, sizeof(sm_res));
-    const CUresult r_sm = cuDeviceGetDevResource(dev, &sm_res, CU_DEV_RESOURCE_TYPE_SM);
-    if (r_sm != CUDA_SUCCESS) {
-        return wrap_driver(r_sm);
-    }
-
     cudaDeviceProp props;
     std::memset(&props, 0, sizeof(props));
     const cudaError_t rt_prop = cudaGetDeviceProperties(&props, device_index);
@@ -352,9 +477,27 @@ CW_EXPORT int32_t cw_query_sm_info(
         return wrap_runtime(rt_prop);
     }
 
-    *out_total_sms = static_cast<int32_t>(sm_res.sm.smCount);
-    *out_min_partition = static_cast<int32_t>(sm_res.sm.minSmPartitionSize);
-    *out_cosched_align = static_cast<int32_t>(sm_res.sm.smCoscheduledAlignment);
+    CUdevResource sm_res;
+    std::memset(&sm_res, 0, sizeof(sm_res));
+    const CUresult r_sm = cuDeviceGetDevResource(dev, &sm_res, CU_DEV_RESOURCE_TYPE_SM);
+    if (r_sm == CUDA_SUCCESS &&
+        sm_res.type == CU_DEV_RESOURCE_TYPE_SM &&
+        sm_res.sm.smCount > 0) {
+        *out_total_sms = static_cast<int32_t>(sm_res.sm.smCount);
+        *out_min_partition = static_cast<int32_t>(sm_res.sm.minSmPartitionSize);
+        *out_cosched_align = static_cast<int32_t>(sm_res.sm.smCoscheduledAlignment);
+    } else if (r_sm == CUDA_ERROR_NOT_SUPPORTED || r_sm == CUDA_ERROR_INVALID_VALUE) {
+        *out_total_sms = static_cast<int32_t>(props.multiProcessorCount);
+        *out_min_partition = 0;
+        *out_cosched_align = 0;
+    } else if (r_sm != CUDA_SUCCESS) {
+        return wrap_driver(r_sm);
+    } else {
+        *out_total_sms = static_cast<int32_t>(props.multiProcessorCount);
+        *out_min_partition = 0;
+        *out_cosched_align = 0;
+    }
+
     *out_l2_bytes = static_cast<int32_t>(props.l2CacheSize);
     *out_total_mem_bytes = static_cast<uint64_t>(props.totalGlobalMem);
     *out_cc_major = static_cast<int32_t>(props.major);
@@ -363,6 +506,154 @@ CW_EXPORT int32_t cw_query_sm_info(
     if (out_name != nullptr) {
         return copy_cstr_bounded(props.name, out_name, name_cap);
     }
+    return CW_OK;
+}
+
+CW_EXPORT int32_t cw_query_capabilities(
+    int32_t device_index,
+    int32_t* out_supports_green_ctx,
+    int32_t* out_supports_balanced_wq,
+    int32_t* out_prio_least,
+    int32_t* out_prio_greatest,
+    char* out_pci_bus_id,
+    int32_t pci_cap
+) {
+    if (device_index < 0 ||
+        out_supports_green_ctx == nullptr ||
+        out_supports_balanced_wq == nullptr ||
+        out_prio_least == nullptr ||
+        out_prio_greatest == nullptr) {
+        return CW_ERR_INVALID_ARG;
+    }
+    if (out_pci_bus_id != nullptr && pci_cap <= 0) {
+        return CW_ERR_INVALID_ARG;
+    }
+
+    *out_supports_green_ctx = 0;
+    *out_supports_balanced_wq = 0;
+    *out_prio_least = 0;
+    *out_prio_greatest = 0;
+    if (out_pci_bus_id != nullptr) {
+        out_pci_bus_id[0] = '\0';
+    }
+
+    const int32_t init_rc = cw_init_device(device_index);
+    if (init_rc != CW_OK) {
+        return init_rc;
+    }
+
+    CUdevice dev = 0;
+    const CUresult r_dev = cuDeviceGet(&dev, device_index);
+    if (r_dev != CUDA_SUCCESS) {
+        return wrap_driver(r_dev);
+    }
+
+    int prio_least = 0;
+    int prio_greatest = 0;
+    const cudaError_t rt_prio = cudaDeviceGetStreamPriorityRange(&prio_least, &prio_greatest);
+    if (rt_prio != cudaSuccess) {
+        return wrap_runtime(rt_prio);
+    }
+    *out_prio_least = static_cast<int32_t>(prio_least);
+    *out_prio_greatest = static_cast<int32_t>(prio_greatest);
+
+    CUdevResource full_sm;
+    std::memset(&full_sm, 0, sizeof(full_sm));
+    const CUresult r_sm = cuDeviceGetDevResource(dev, &full_sm, CU_DEV_RESOURCE_TYPE_SM);
+    if (r_sm == CUDA_SUCCESS &&
+        full_sm.type == CU_DEV_RESOURCE_TYPE_SM &&
+        full_sm.sm.minSmPartitionSize > 0 &&
+        full_sm.sm.smCount > full_sm.sm.minSmPartitionSize) {
+        CUdevResource u_res;
+        CUdevResource b_res;
+        std::memset(&u_res, 0, sizeof(u_res));
+        std::memset(&b_res, 0, sizeof(b_res));
+        unsigned int nb_groups = 1;
+        const unsigned int min_req = std::max(
+            full_sm.sm.minSmPartitionSize,
+            full_sm.sm.smCoscheduledAlignment
+        );
+        CUresult r_sp = CUDA_ERROR_INVALID_VALUE;
+        if (min_req > 0 && min_req < full_sm.sm.smCount) {
+            r_sp = cuDevSmResourceSplitByCount(&u_res, &nb_groups, &full_sm, &b_res, 0u, min_req);
+        }
+        if (r_sp != CUDA_SUCCESS) {
+            nb_groups = 1;
+            r_sp = cuDevSmResourceSplitByCount(
+                &u_res,
+                &nb_groups,
+                &full_sm,
+                &b_res,
+                CU_DEV_SM_RESOURCE_SPLIT_IGNORE_SM_COSCHEDULING,
+                full_sm.sm.minSmPartitionSize
+            );
+        }
+
+        if (r_sp == CUDA_SUCCESS &&
+            nb_groups >= 1 &&
+            u_res.type == CU_DEV_RESOURCE_TYPE_SM &&
+            u_res.sm.smCount > 0 &&
+            b_res.type == CU_DEV_RESOURCE_TYPE_SM &&
+            b_res.sm.smCount > 0) {
+            CUdevResourceDesc desc_sm = nullptr;
+            if (cuDevResourceGenerateDesc(&desc_sm, &u_res, 1) == CUDA_SUCCESS) {
+                CUgreenCtx probe_gctx = nullptr;
+                if (cuGreenCtxCreate(&probe_gctx, desc_sm, dev, CU_GREEN_CTX_DEFAULT_STREAM) == CUDA_SUCCESS) {
+                    *out_supports_green_ctx = 1;
+                    (void)cuGreenCtxDestroy(probe_gctx);
+                }
+            }
+
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 13010)
+            if (*out_supports_green_ctx != 0) {
+                CUdevResource wq_query;
+                if (query_workqueue_template(dev, &wq_query) == CUDA_SUCCESS &&
+                    wq_query.type == CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG &&
+                    wq_query.wqConfig.wqConcurrencyLimit >= 1u) {
+                    const unsigned int clamped_limit =
+                        std::min(4u, std::max(1u, wq_query.wqConfig.wqConcurrencyLimit));
+                    CUdevResource pair_res[2];
+                    std::memset(pair_res, 0, sizeof(pair_res));
+                    pair_res[0] = u_res;
+                    pair_res[1] = wq_query;
+                    pair_res[1].type = CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG;
+                    pair_res[1].wqConfig.device = dev;
+                    pair_res[1].wqConfig.wqConcurrencyLimit = clamped_limit;
+                    pair_res[1].wqConfig.sharingScope = CU_WORKQUEUE_SCOPE_GREEN_CTX_BALANCED;
+
+                    CUdevResourceDesc desc_wq = nullptr;
+                    if (cuDevResourceGenerateDesc(&desc_wq, pair_res, 2) == CUDA_SUCCESS) {
+                        CUgreenCtx probe_wq_gctx = nullptr;
+                        if (cuGreenCtxCreate(&probe_wq_gctx, desc_wq, dev, CU_GREEN_CTX_DEFAULT_STREAM) == CUDA_SUCCESS) {
+                            *out_supports_balanced_wq = 1;
+                            (void)cuGreenCtxDestroy(probe_wq_gctx);
+                        }
+                    }
+                }
+            }
+#endif
+        }
+    } else if (r_sm != CUDA_SUCCESS &&
+               r_sm != CUDA_ERROR_NOT_SUPPORTED &&
+               r_sm != CUDA_ERROR_INVALID_VALUE) {
+        return wrap_driver(r_sm);
+    }
+
+    if (out_pci_bus_id != nullptr) {
+        char pci_buf[64];
+        std::memset(pci_buf, 0, sizeof(pci_buf));
+        const CUresult r_pci = cuDeviceGetPCIBusId(pci_buf, static_cast<int>(sizeof(pci_buf)), dev);
+        if (r_pci == CUDA_SUCCESS) {
+            pci_buf[sizeof(pci_buf) - 1] = '\0';
+            return copy_cstr_bounded(pci_buf, out_pci_bus_id, pci_cap);
+        }
+        if (r_pci == CUDA_ERROR_NOT_SUPPORTED || r_pci == CUDA_ERROR_INVALID_VALUE) {
+            out_pci_bus_id[0] = '\0';
+            return CW_OK;
+        }
+        return wrap_driver(r_pci);
+    }
+
     return CW_OK;
 }
 
@@ -448,25 +739,10 @@ CW_EXPORT int32_t cw_create_green_split(
     CUstream stream_bg = nullptr;
     bool created_contexts = false;
 
-    // Optional balanced workqueue isolation (CU_WORKQUEUE_SCOPE_GREEN_CTX_BALANCED).
-    // Any non-CUDA_SUCCESS at query, descriptor generation, or green context creation
-    // cleans up partial handles and falls back cleanly to SM-only descriptors.
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 13010)
     if (enable_balanced_wq != 0) {
         CUdevResource wq_query;
-        std::memset(&wq_query, 0, sizeof(wq_query));
-
-        CUcontext primary_ctx = nullptr;
-        CUresult r_wq = cuCtxGetCurrent(&primary_ctx);
-        if (r_wq == CUDA_SUCCESS && primary_ctx != nullptr) {
-            r_wq = cuCtxGetDevResource(primary_ctx, &wq_query, CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG);
-        } else {
-            r_wq = CUDA_ERROR_INVALID_CONTEXT;
-        }
-        if (r_wq != CUDA_SUCCESS) {
-            std::memset(&wq_query, 0, sizeof(wq_query));
-            r_wq = cuDeviceGetDevResource(dev, &wq_query, CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG);
-        }
-
+        const CUresult r_wq = query_workqueue_template(dev, &wq_query);
         if (r_wq == CUDA_SUCCESS &&
             wq_query.type == CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG &&
             wq_query.wqConfig.wqConcurrencyLimit >= 1u) {
@@ -515,6 +791,9 @@ CW_EXPORT int32_t cw_create_green_split(
             }
         }
     }
+#else
+    (void)enable_balanced_wq;
+#endif
 
     if (!created_contexts) {
         CUdevResourceDesc desc_urgent = nullptr;
@@ -601,9 +880,429 @@ CW_EXPORT int32_t cw_destroy_green_split(
     return first_err;
 }
 
+CW_EXPORT int32_t cw_create_green_n_split(
+    int32_t device_index,
+    const int32_t* min_sms_per_partition,
+    int32_t num_partitions,
+    int32_t ignore_coscheduling,
+    int32_t enable_balanced_wq,
+    int32_t* out_actual_sms,
+    uint64_t* out_gctxs,
+    uint64_t* out_streams
+) {
+    if (device_index < 0 ||
+        num_partitions < 2 ||
+        num_partitions > CW_MAX_GREEN_PARTITIONS ||
+        min_sms_per_partition == nullptr ||
+        out_actual_sms == nullptr ||
+        out_gctxs == nullptr ||
+        out_streams == nullptr) {
+        return CW_ERR_INVALID_ARG;
+    }
+
+    for (int32_t i = 0; i < num_partitions; ++i) {
+        out_actual_sms[i] = 0;
+        out_gctxs[i] = 0;
+        out_streams[i] = 0;
+    }
+
+    int64_t requested_sum = 0;
+    for (int32_t i = 0; i < num_partitions; ++i) {
+        if (min_sms_per_partition[i] <= 0) {
+            return CW_ERR_INVALID_ARG;
+        }
+        requested_sum += static_cast<int64_t>(min_sms_per_partition[i]);
+    }
+
+    const int32_t init_rc = cw_init_device(device_index);
+    if (init_rc != CW_OK) {
+        return init_rc;
+    }
+
+    CUdevice dev = 0;
+    CUresult r = cuDeviceGet(&dev, device_index);
+    if (r != CUDA_SUCCESS) {
+        return wrap_driver(r);
+    }
+
+    CUdevResource full_sm;
+    std::memset(&full_sm, 0, sizeof(full_sm));
+    r = cuDeviceGetDevResource(dev, &full_sm, CU_DEV_RESOURCE_TYPE_SM);
+    if (r == CUDA_ERROR_NOT_SUPPORTED) {
+        return CW_ERR_UNSUPPORTED;
+    }
+    if (r != CUDA_SUCCESS) {
+        return wrap_driver(r);
+    }
+    if (full_sm.type != CU_DEV_RESOURCE_TYPE_SM || full_sm.sm.minSmPartitionSize == 0) {
+        return CW_ERR_UNSUPPORTED;
+    }
+    if (requested_sum > static_cast<int64_t>(full_sm.sm.smCount)) {
+        return CW_ERR_INVALID_SPLIT;
+    }
+
+    CUdevResource part_res[CW_MAX_GREEN_PARTITIONS];
+    std::memset(part_res, 0, sizeof(part_res));
+
+#if !(defined(CUDA_VERSION) && (CUDA_VERSION >= 13010))
+    CUgreenCtx temp_rem_gctxs[CW_MAX_GREEN_PARTITIONS];
+    for (int32_t i = 0; i < CW_MAX_GREEN_PARTITIONS; ++i) {
+        temp_rem_gctxs[i] = nullptr;
+    }
+    auto cleanup_temp_rems = [&temp_rem_gctxs]() {
+        for (int32_t j = CW_MAX_GREEN_PARTITIONS - 1; j >= 0; --j) {
+            if (temp_rem_gctxs[j] != nullptr) {
+                (void)cuGreenCtxDestroy(temp_rem_gctxs[j]);
+                temp_rem_gctxs[j] = nullptr;
+            }
+        }
+    };
+#endif
+
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 13010)
+    // CUDA 13.1+ provides cuDevSmResourceSplit to carve (num_partitions - 1)
+    // structured SM groups plus an unstructured remainder in a single driver call.
+    const unsigned int cosched = (ignore_coscheduling != 0)
+        ? 2u
+        : std::max(2u, full_sm.sm.smCoscheduledAlignment);
+    const unsigned int min_part_floor = (ignore_coscheduling != 0)
+        ? 2u
+        : std::max(2u, full_sm.sm.minSmPartitionSize);
+
+    CU_DEV_SM_RESOURCE_GROUP_PARAMS group_params[CW_MAX_GREEN_PARTITIONS];
+    std::memset(group_params, 0, sizeof(group_params));
+
+    uint64_t carved_total = 0;
+    const int32_t nb_carved = num_partitions - 1;
+    for (int32_t i = 0; i < nb_carved; ++i) {
+        const unsigned int raw_req = static_cast<unsigned int>(min_sms_per_partition[i]);
+        const unsigned int floored = std::max(raw_req, min_part_floor);
+        const unsigned int aligned = ((floored + cosched - 1u) / cosched) * cosched;
+        group_params[i].smCount = aligned;
+        group_params[i].coscheduledSmCount = cosched;
+        group_params[i].preferredCoscheduledSmCount = 0u;
+        group_params[i].flags = CU_DEV_SM_RESOURCE_GROUP_DEFAULT;
+        carved_total += static_cast<uint64_t>(aligned);
+    }
+
+    const unsigned int final_min = std::max(
+        static_cast<unsigned int>(min_sms_per_partition[num_partitions - 1]),
+        min_part_floor
+    );
+    if (carved_total + static_cast<uint64_t>(final_min) > static_cast<uint64_t>(full_sm.sm.smCount)) {
+        return CW_ERR_INVALID_SPLIT;
+    }
+
+    CUdevResource rem_res;
+    std::memset(&rem_res, 0, sizeof(rem_res));
+    r = cuDevSmResourceSplit(
+        part_res,
+        static_cast<unsigned int>(nb_carved),
+        &full_sm,
+        &rem_res,
+        0u,
+        group_params
+    );
+    if (r == CUDA_ERROR_INVALID_VALUE || r == CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION) {
+        return CW_ERR_INVALID_SPLIT;
+    }
+    if (r != CUDA_SUCCESS) {
+        return wrap_driver(r);
+    }
+
+    for (int32_t i = 0; i < nb_carved; ++i) {
+        if (part_res[i].type != CU_DEV_RESOURCE_TYPE_SM ||
+            part_res[i].sm.smCount < static_cast<unsigned int>(min_sms_per_partition[i])) {
+            return CW_ERR_INVALID_SPLIT;
+        }
+    }
+    if (rem_res.type != CU_DEV_RESOURCE_TYPE_SM ||
+        rem_res.sm.smCount == 0 ||
+        rem_res.sm.smCount < final_min) {
+        return CW_ERR_INVALID_SPLIT;
+    }
+    part_res[num_partitions - 1] = rem_res;
+#else
+    // CUDA 12.4..13.0 fallback: materialize intermediate Green Contexts on each
+    // remainder step so cuGreenCtxGetDevResource yields a splittable SM resource.
+    // Intermediate contexts are kept alive until after child descriptors/contexts
+    // are created below.
+    CUdevResource remaining = full_sm;
+
+    const unsigned int split_flags =
+        (ignore_coscheduling != 0) ? CU_DEV_SM_RESOURCE_SPLIT_IGNORE_SM_COSCHEDULING : 0u;
+
+    for (int32_t i = 0; i < num_partitions - 1; ++i) {
+        const unsigned int req_i = static_cast<unsigned int>(min_sms_per_partition[i]);
+        if (remaining.type != CU_DEV_RESOURCE_TYPE_SM || remaining.sm.smCount <= req_i) {
+            cleanup_temp_rems();
+            return CW_ERR_INVALID_SPLIT;
+        }
+        unsigned int nb_groups = 1;
+        CUdevResource next_remaining;
+        std::memset(&next_remaining, 0, sizeof(next_remaining));
+
+        r = cuDevSmResourceSplitByCount(
+            &part_res[i],
+            &nb_groups,
+            &remaining,
+            &next_remaining,
+            split_flags,
+            req_i
+        );
+        if (r == CUDA_ERROR_INVALID_VALUE || r == CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION) {
+            cleanup_temp_rems();
+            return CW_ERR_INVALID_SPLIT;
+        }
+        if (r != CUDA_SUCCESS) {
+            cleanup_temp_rems();
+            return wrap_driver(r);
+        }
+        if (nb_groups < 1 ||
+            part_res[i].type != CU_DEV_RESOURCE_TYPE_SM ||
+            part_res[i].sm.smCount < req_i ||
+            next_remaining.type != CU_DEV_RESOURCE_TYPE_SM ||
+            next_remaining.sm.smCount == 0) {
+            cleanup_temp_rems();
+            return CW_ERR_INVALID_SPLIT;
+        }
+
+        if (i + 1 < num_partitions - 1) {
+            CUdevResourceDesc rem_desc = nullptr;
+            r = cuDevResourceGenerateDesc(&rem_desc, &next_remaining, 1);
+            if (r == CUDA_SUCCESS) {
+                r = cuGreenCtxCreate(&temp_rem_gctxs[i], rem_desc, dev, CU_GREEN_CTX_DEFAULT_STREAM);
+            }
+            if (r == CUDA_SUCCESS) {
+                std::memset(&remaining, 0, sizeof(remaining));
+                r = cuGreenCtxGetDevResource(temp_rem_gctxs[i], &remaining, CU_DEV_RESOURCE_TYPE_SM);
+            }
+            if (r != CUDA_SUCCESS) {
+                cleanup_temp_rems();
+                return wrap_driver(r);
+            }
+        } else {
+            remaining = next_remaining;
+        }
+    }
+
+    const unsigned int final_min =
+        static_cast<unsigned int>(min_sms_per_partition[num_partitions - 1]);
+    if (remaining.type != CU_DEV_RESOURCE_TYPE_SM ||
+        remaining.sm.smCount == 0 ||
+        remaining.sm.smCount < final_min) {
+        cleanup_temp_rems();
+        return CW_ERR_INVALID_SPLIT;
+    }
+    part_res[num_partitions - 1] = remaining;
+#endif
+
+    CUgreenCtx gctxs[CW_MAX_GREEN_PARTITIONS];
+    CUstream streams[CW_MAX_GREEN_PARTITIONS];
+    for (int32_t i = 0; i < CW_MAX_GREEN_PARTITIONS; ++i) {
+        gctxs[i] = nullptr;
+        streams[i] = nullptr;
+    }
+
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 13010)
+    auto cleanup_all = [&gctxs, &streams, num_partitions]() {
+#else
+    auto cleanup_all = [&gctxs, &streams, &cleanup_temp_rems, num_partitions]() {
+#endif
+        for (int32_t j = 0; j < num_partitions; ++j) {
+            if (streams[j] != nullptr) {
+                (void)cuStreamDestroy(streams[j]);
+                streams[j] = nullptr;
+            }
+        }
+        for (int32_t j = 0; j < num_partitions; ++j) {
+            if (gctxs[j] != nullptr) {
+                (void)cuGreenCtxDestroy(gctxs[j]);
+                gctxs[j] = nullptr;
+            }
+        }
+#if !(defined(CUDA_VERSION) && (CUDA_VERSION >= 13010))
+        cleanup_temp_rems();
+#endif
+    };
+
+    bool created_contexts = false;
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 13010)
+    if (enable_balanced_wq != 0) {
+        CUdevResource wq_query;
+        const CUresult r_wq = query_workqueue_template(dev, &wq_query);
+        if (r_wq == CUDA_SUCCESS &&
+            wq_query.type == CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG &&
+            wq_query.wqConfig.wqConcurrencyLimit >= 1u) {
+            const unsigned int clamped_limit =
+                std::min(4u, std::max(1u, wq_query.wqConfig.wqConcurrencyLimit));
+            CUresult r_bwq = CUDA_SUCCESS;
+
+            for (int32_t i = 0; i < num_partitions; ++i) {
+                CUdevResource res_pair[2];
+                std::memset(res_pair, 0, sizeof(res_pair));
+                res_pair[0] = part_res[i];
+                res_pair[1] = wq_query;
+                res_pair[1].type = CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG;
+                res_pair[1].wqConfig.device = dev;
+                res_pair[1].wqConfig.wqConcurrencyLimit = clamped_limit;
+                res_pair[1].wqConfig.sharingScope = CU_WORKQUEUE_SCOPE_GREEN_CTX_BALANCED;
+
+                CUdevResourceDesc desc = nullptr;
+                r_bwq = cuDevResourceGenerateDesc(&desc, res_pair, 2);
+                if (r_bwq != CUDA_SUCCESS) {
+                    break;
+                }
+                r_bwq = cuGreenCtxCreate(&gctxs[i], desc, dev, CU_GREEN_CTX_DEFAULT_STREAM);
+                if (r_bwq != CUDA_SUCCESS) {
+                    gctxs[i] = nullptr;
+                    break;
+                }
+            }
+
+            if (r_bwq == CUDA_SUCCESS) {
+                created_contexts = true;
+            } else {
+                cleanup_all();
+            }
+        }
+    }
+#else
+    (void)enable_balanced_wq;
+#endif
+
+    if (!created_contexts) {
+        for (int32_t i = 0; i < num_partitions; ++i) {
+            CUdevResourceDesc desc = nullptr;
+            r = cuDevResourceGenerateDesc(&desc, &part_res[i], 1);
+            if (r != CUDA_SUCCESS) {
+                cleanup_all();
+                return wrap_driver(r);
+            }
+            r = cuGreenCtxCreate(&gctxs[i], desc, dev, CU_GREEN_CTX_DEFAULT_STREAM);
+            if (r != CUDA_SUCCESS) {
+                gctxs[i] = nullptr;
+                cleanup_all();
+                return wrap_driver(r);
+            }
+        }
+    }
+
+    for (int32_t i = 0; i < num_partitions; ++i) {
+        r = cuGreenCtxStreamCreate(&streams[i], gctxs[i], CU_STREAM_NON_BLOCKING, 0);
+        if (r != CUDA_SUCCESS) {
+            streams[i] = nullptr;
+            cleanup_all();
+            return wrap_driver(r);
+        }
+    }
+
+    for (int32_t i = 0; i < num_partitions; ++i) {
+        out_actual_sms[i] = static_cast<int32_t>(part_res[i].sm.smCount);
+        out_gctxs[i] = reinterpret_cast<uint64_t>(gctxs[i]);
+        out_streams[i] = reinterpret_cast<uint64_t>(streams[i]);
+    }
+#if !(defined(CUDA_VERSION) && (CUDA_VERSION >= 13010))
+    cleanup_temp_rems();
+#endif
+    return CW_OK;
+}
+
+CW_EXPORT int32_t cw_destroy_green_n_split(
+    int32_t num_partitions,
+    const uint64_t* gctxs,
+    const uint64_t* streams
+) {
+    if (num_partitions < 0 || num_partitions > CW_MAX_GREEN_PARTITIONS) {
+        return CW_ERR_INVALID_ARG;
+    }
+    if (num_partitions == 0) {
+        return CW_OK;
+    }
+    if (gctxs == nullptr || streams == nullptr) {
+        return CW_ERR_INVALID_ARG;
+    }
+
+    int32_t first_err = CW_OK;
+    auto record_err = [&first_err](CUresult r) {
+        if (r != CUDA_SUCCESS && first_err == CW_OK) {
+            first_err = wrap_driver(r);
+        }
+    };
+
+    // Synchronize every partition stream before destroying any stream or Green Context.
+    for (int32_t i = 0; i < num_partitions; ++i) {
+        if (streams[i] != 0) {
+            record_err(cuStreamSynchronize(reinterpret_cast<CUstream>(streams[i])));
+        }
+    }
+    for (int32_t i = 0; i < num_partitions; ++i) {
+        if (streams[i] != 0) {
+            record_err(cuStreamDestroy(reinterpret_cast<CUstream>(streams[i])));
+        }
+    }
+    for (int32_t i = 0; i < num_partitions; ++i) {
+        if (gctxs[i] != 0) {
+            record_err(cuGreenCtxDestroy(reinterpret_cast<CUgreenCtx>(gctxs[i])));
+        }
+    }
+    return first_err;
+}
+
 // ---------------------------------------------------------------------------
 // Streams, Events, Memory
 // ---------------------------------------------------------------------------
+
+CW_EXPORT int32_t cw_stream_priority_range(
+    int32_t device_index,
+    int32_t* out_least,
+    int32_t* out_greatest
+) {
+    if (device_index < 0 || out_least == nullptr || out_greatest == nullptr) {
+        return CW_ERR_INVALID_ARG;
+    }
+    *out_least = 0;
+    *out_greatest = 0;
+
+    const int32_t init_rc = cw_init_device(device_index);
+    if (init_rc != CW_OK) {
+        return init_rc;
+    }
+
+    int least = 0;
+    int greatest = 0;
+    const cudaError_t err = cudaDeviceGetStreamPriorityRange(&least, &greatest);
+    if (err != cudaSuccess) {
+        return wrap_runtime(err);
+    }
+    *out_least = static_cast<int32_t>(least);
+    *out_greatest = static_cast<int32_t>(greatest);
+    return CW_OK;
+}
+
+CW_EXPORT int32_t cw_stream_create_with_priority(
+    int32_t device_index,
+    int32_t priority,
+    uint64_t* out_stream
+) {
+    if (device_index < 0 || out_stream == nullptr) {
+        return CW_ERR_INVALID_ARG;
+    }
+    *out_stream = 0;
+
+    const int32_t init_rc = cw_init_device(device_index);
+    if (init_rc != CW_OK) {
+        return init_rc;
+    }
+
+    cudaStream_t s = nullptr;
+    const cudaError_t err = cudaStreamCreateWithPriority(&s, cudaStreamNonBlocking, priority);
+    if (err != cudaSuccess) {
+        return wrap_runtime(err);
+    }
+    *out_stream = reinterpret_cast<uint64_t>(s);
+    return CW_OK;
+}
 
 CW_EXPORT int32_t cw_stream_create(uint64_t* out_stream) {
     if (out_stream == nullptr) {
@@ -774,17 +1473,28 @@ CW_EXPORT int32_t cw_memset_i32(uint64_t dst, int32_t val, int32_t count) {
 
     if (val == 0 || val == -1) {
         const int byte_val = (val == 0) ? 0 : 0xFF;
-        return wrap_runtime(cudaMemset(
+        const cudaError_t mem_err = cudaMemset(
             reinterpret_cast<void*>(dst),
             byte_val,
             static_cast<size_t>(count) * sizeof(int32_t)
-        ));
+        );
+        if (mem_err != cudaSuccess) {
+            return wrap_runtime(mem_err);
+        }
+        // Synchronize the legacy default stream so subsequent non-blocking-stream
+        // launches (e.g. %smid probes) cannot race with host-asynchronous cudaMemset.
+        return wrap_runtime(cudaStreamSynchronize(nullptr));
     }
 
     (void)cudaGetLastError();
-    const int threads = 256;
-    const int blocks = std::min((count + threads - 1) / threads, 1024);
-    kernel_fill_i32<<<blocks, threads>>>(reinterpret_cast<int32_t*>(dst), val, count);
+    const int64_t threads = 256;
+    const int64_t needed = (static_cast<int64_t>(count) + threads - 1) / threads;
+    const int blocks = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(needed, 1024)));
+    kernel_fill_i32<<<blocks, static_cast<int>(threads)>>>(
+        reinterpret_cast<int32_t*>(dst),
+        val,
+        count
+    );
     const cudaError_t launch_err = cudaGetLastError();
     if (launch_err != cudaSuccess) {
         return wrap_runtime(launch_err);
@@ -810,9 +1520,10 @@ CW_EXPORT int32_t cw_launch_fill_f32(
     }
 
     (void)cudaGetLastError();
-    const int threads = 256;
-    const int blocks = std::min((n + threads - 1) / threads, 1024);
-    kernel_fill_f32<<<blocks, threads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+    const int64_t threads = 256;
+    const int64_t needed = (static_cast<int64_t>(n) + threads - 1) / threads;
+    const int blocks = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(needed, 1024)));
+    kernel_fill_f32<<<blocks, static_cast<int>(threads), 0, reinterpret_cast<cudaStream_t>(stream)>>>(
         reinterpret_cast<float*>(d_out),
         n,
         seed
@@ -835,9 +1546,10 @@ CW_EXPORT int32_t cw_launch_fill_f16(
     }
 
     (void)cudaGetLastError();
-    const int threads = 256;
-    const int blocks = std::min((n + threads - 1) / threads, 1024);
-    kernel_fill_f16<<<blocks, threads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+    const int64_t threads = 256;
+    const int64_t needed = (static_cast<int64_t>(n) + threads - 1) / threads;
+    const int blocks = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(needed, 1024)));
+    kernel_fill_f16<<<blocks, static_cast<int>(threads), 0, reinterpret_cast<cudaStream_t>(stream)>>>(
         reinterpret_cast<__half*>(d_out),
         n,
         seed,
@@ -853,7 +1565,7 @@ CW_EXPORT int32_t cw_launch_probe_smids(
     int32_t out_len,
     uint64_t spin_cycles
 ) {
-    if (d_smids == 0 || n_blocks <= 0 || out_len <= 0) {
+    if (d_smids == 0 || n_blocks <= 0 || n_blocks > (1 << 20) || out_len <= 0) {
         return CW_ERR_INVALID_ARG;
     }
     if (out_len < n_blocks) {
@@ -885,8 +1597,13 @@ CW_EXPORT int32_t cw_launch_fma_compute(
         return CW_ERR_UNALIGNED_PTR;
     }
 
+    const int64_t max_blocks = std::max<int64_t>(1LL, (static_cast<int64_t>(n) + 255LL) / 256LL);
+    const int32_t clamped_blocks = static_cast<int32_t>(
+        std::min<int64_t>(static_cast<int64_t>(num_blocks), max_blocks)
+    );
+
     (void)cudaGetLastError();
-    kernel_fma_compute<<<num_blocks, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+    kernel_fma_compute<<<clamped_blocks, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
         reinterpret_cast<float*>(d_out),
         n,
         iters
@@ -910,8 +1627,14 @@ CW_EXPORT int32_t cw_launch_stream_triad(
         return CW_ERR_UNALIGNED_PTR;
     }
 
+    const int64_t max_blocks =
+        std::max<int64_t>(1LL, (static_cast<int64_t>(n_vec4) + 255LL) / 256LL);
+    const int32_t clamped_blocks = static_cast<int32_t>(
+        std::min<int64_t>(static_cast<int64_t>(num_blocks), max_blocks)
+    );
+
     (void)cudaGetLastError();
-    kernel_stream_triad_vec4<<<num_blocks, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+    kernel_stream_triad_vec4<<<clamped_blocks, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
         reinterpret_cast<const float4*>(d_a),
         reinterpret_cast<const float4*>(d_b),
         reinterpret_cast<float4*>(d_c),
@@ -929,13 +1652,15 @@ CW_EXPORT int32_t cw_launch_urgent_reduce(
     int32_t fma_steps,
     int32_t num_blocks
 ) {
-    if (d_in == 0 || d_out == 0 || n <= 0 || fma_steps < 0 || num_blocks <= 0) {
+    if (d_in == 0 || d_out == 0 || n <= 0 || fma_steps < 0 || num_blocks <= 0 || num_blocks > (1 << 22)) {
         return CW_ERR_INVALID_ARG;
     }
     if (((d_in | d_out) & 0x3ULL) != 0) {
         return CW_ERR_UNALIGNED_PTR;
     }
 
+    // Note: every block b in [0, num_blocks) writes out[b] (0.0f for tail blocks past ceil(n/256)
+    // via 64-bit grid-stride indexing), so all caller-expected partial-sum slots are overwritten.
     (void)cudaGetLastError();
     kernel_urgent_reduce<<<num_blocks, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
         reinterpret_cast<const float*>(d_in),
@@ -956,6 +1681,12 @@ CW_EXPORT int32_t cw_cublas_create(
     }
     *out_handle = 0;
     *out_workspace = 0;
+
+    int active_dev = 0;
+    const cudaError_t dev_err = cudaGetDevice(&active_dev);
+    if (dev_err != cudaSuccess) {
+        return wrap_runtime(dev_err);
+    }
 
     cublasHandle_t handle = nullptr;
     cublasStatus_t st = cublasCreate(&handle);
@@ -978,20 +1709,49 @@ CW_EXPORT int32_t cw_cublas_create(
         }
     }
 
-    *out_handle = reinterpret_cast<uint64_t>(handle);
+    CwCublasContext* ctx = new (std::nothrow) CwCublasContext{
+        handle,
+        workspace,
+        static_cast<size_t>(workspace_bytes),
+        static_cast<int32_t>(active_dev)
+    };
+    if (ctx == nullptr) {
+        if (workspace != nullptr) {
+            (void)cudaFree(workspace);
+        }
+        (void)cublasDestroy(handle);
+        return wrap_runtime(cudaErrorMemoryAllocation);
+    }
+
+    *out_handle = reinterpret_cast<uint64_t>(ctx);
     *out_workspace = reinterpret_cast<uint64_t>(workspace);
     return CW_OK;
 }
 
 CW_EXPORT int32_t cw_cublas_destroy(uint64_t handle, uint64_t workspace) {
     int32_t first_err = CW_OK;
+    void* freed_ws = nullptr;
+
     if (handle != 0) {
-        const cublasStatus_t st = cublasDestroy(reinterpret_cast<cublasHandle_t>(handle));
-        if (st != CUBLAS_STATUS_SUCCESS) {
-            first_err = wrap_cublas(st);
+        CwCublasContext* ctx = reinterpret_cast<CwCublasContext*>(handle);
+        (void)cudaSetDevice(ctx->device_index);
+        if (ctx->handle != nullptr) {
+            const cublasStatus_t st = cublasDestroy(ctx->handle);
+            if (st != CUBLAS_STATUS_SUCCESS) {
+                first_err = wrap_cublas(st);
+            }
         }
+        if (ctx->workspace != nullptr) {
+            freed_ws = ctx->workspace;
+            const cudaError_t err = cudaFree(ctx->workspace);
+            if (err != cudaSuccess && first_err == CW_OK) {
+                first_err = wrap_runtime(err);
+            }
+        }
+        delete ctx;
     }
-    if (workspace != 0) {
+
+    if (workspace != 0 && reinterpret_cast<void*>(workspace) != freed_ws) {
         const cudaError_t err = cudaFree(reinterpret_cast<void*>(workspace));
         if (err != cudaSuccess && first_err == CW_OK) {
             first_err = wrap_runtime(err);
@@ -1017,16 +1777,36 @@ CW_EXPORT int32_t cw_cublas_gemm_f16(
         return CW_ERR_UNALIGNED_PTR;
     }
 
-    cublasHandle_t h = reinterpret_cast<cublasHandle_t>(handle);
-    const cublasStatus_t st_stream = cublasSetStream(h, reinterpret_cast<cudaStream_t>(stream));
+    CwCublasContext* ctx = reinterpret_cast<CwCublasContext*>(handle);
+    if (ctx->handle == nullptr) {
+        return CW_ERR_INVALID_ARG;
+    }
+
+    const cudaError_t dev_err = cudaSetDevice(ctx->device_index);
+    if (dev_err != cudaSuccess) {
+        return wrap_runtime(dev_err);
+    }
+
+    const cublasStatus_t st_stream =
+        cublasSetStream(ctx->handle, reinterpret_cast<cudaStream_t>(stream));
     if (st_stream != CUBLAS_STATUS_SUCCESS) {
         return wrap_cublas(st_stream);
+    }
+
+    // Re-bind the pre-allocated workspace because cublasSetStream() resets the
+    // handle workspace back to cuBLAS's default internal pool.
+    if (ctx->workspace != nullptr && ctx->workspace_bytes > 0) {
+        const cublasStatus_t st_ws =
+            cublasSetWorkspace(ctx->handle, ctx->workspace, ctx->workspace_bytes);
+        if (st_ws != CUBLAS_STATUS_SUCCESS) {
+            return wrap_cublas(st_ws);
+        }
     }
 
     const float alpha = 1.0f;
     const float beta = 0.0f;
     const cublasStatus_t st_gemm = cublasGemmEx(
-        h,
+        ctx->handle,
         CUBLAS_OP_N,
         CUBLAS_OP_N,
         n,

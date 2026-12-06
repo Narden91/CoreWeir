@@ -22,6 +22,10 @@ pub enum CoreWeirError {
     },
     /// NVML library loading or telemetry query failure.
     Nvml(String),
+    /// Portable GPU backend or telemetry provider failure.
+    Backend(String),
+    /// Hierarchical L0-L3 coordinator or policy error.
+    Hierarchy(String),
     /// Filesystem or serialization I/O failure.
     Io(String),
 }
@@ -35,6 +39,8 @@ impl fmt::Display for CoreWeirError {
             Self::SafetyTwin(msg) => write!(f, "Safety twin error: {msg}"),
             Self::Cuda { code, message } => write!(f, "CUDA error ({code}): {message}"),
             Self::Nvml(msg) => write!(f, "NVML error: {msg}"),
+            Self::Backend(msg) => write!(f, "Backend error: {msg}"),
+            Self::Hierarchy(msg) => write!(f, "Hierarchy error: {msg}"),
             Self::Io(msg) => write!(f, "I/O error: {msg}"),
         }
     }

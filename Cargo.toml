@@ -1,12 +1,24 @@
 [package]
 name = "coreweir"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "CoreWeir pure-Rust and CUDA (sm_120) fabric routing, SoH risk modeling, placement, safety twin, and RTX 5080 adaptive silicon controller"
+license = "MIT OR Apache-2.0"
+description = "Universal cross-layer GPU and hierarchical AI infrastructure optimizer maximizing SLA-compliant useful computation per Joule (eta_CW)"
+readme = "README.md"
+repository = "https://github.com/coreweir/coreweir"
+keywords = ["gpu", "cuda", "scheduler", "energy", "optimization"]
+categories = ["hardware-support", "science", "algorithms", "command-line-utilities"]
+
+[features]
+default = ["cli"]
+cli = ["dep:clap"]
+nvml = ["dep:libloading"]
+cuda = []
+full = ["cli", "cuda", "nvml"]
 
 [dependencies]
-clap = { version = "4.6", features = ["derive"] }
-libloading = "0.9"
+clap = { version = "4.6", features = ["derive"], optional = true }
+libloading = { version = "0.9", optional = true }
 microlp = "0.9"
 rand = { version = "0.10", features = ["chacha"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -14,3 +26,13 @@ serde_json = "1.0"
 
 [build-dependencies]
 cc = "1.1"
+
+[[bin]]
+name = "coreweir"
+path = "src/bin/coreweir.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "bench_rtx5080"
+path = "src/bin/bench_rtx5080.rs"
+required-features = ["cli", "cuda", "nvml"]
