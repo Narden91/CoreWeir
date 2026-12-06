@@ -1,21 +1,19 @@
-# Python caches & virtual environments
-__pycache__/
-*.py[cod]
-.pytest_cache/
-.ruff_cache/
-.mypy_cache/
-.venv/
-venv/
+# Rust & MSVC build artifacts
+/target
+**/*.rs.bk
+*.pdb
+*.exp
+*.lib
+
+# Runtime benchmark outputs
+outputs/
 
 # Secrets & local keys (never commit API keys)
 .env
 .env.*
 !.env.example
-.streamlit/secrets.toml
 
-# Runtime scratch outputs & native CUDA build artifacts
-outputs/
-src/cuda/build/
+# Media & logs
 *.mp4
 *.mov
 *.log

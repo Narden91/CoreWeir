@@ -1,27 +1,32 @@
 # CoreWeir — From Fiber to Silicon
 
-Cross-layer AI infrastructure controller that maximizes **useful completed work per Joule** ($\eta_{\mathrm{CW}}$) across optical/Ethernet routing, GPU State-of-Health (`SoH`) placement, and silicon-level Streaming Multiprocessor (`SM`) partitioning.
+Pure Rust and CUDA (`sm_120`) cross-layer AI infrastructure controller that maximizes **useful completed work per Joule** ($\eta_{\mathrm{CW}}$) across optical/Ethernet routing, GPU State-of-Health (`SoH`) placement, and Streaming Multiprocessor (`SM`) partitioning on NVIDIA RTX 5080.
 
 ## Quick Start (PowerShell)
 
 ```powershell
-# 1. Run full test suite (routing, SoH placement, UI, and RTX 5080 CUDA silicon tests)
-python -m pytest
+# Run all Rust unit tests and live RTX 5080 GPU integration tests
+$env:RUSTFLAGS = "-D warnings"
+cargo test --all-targets
 
-# 2. Run the steady-state RTX 5080 CUDA Green Context & NVML benchmark
-python scripts/bench_rtx5080.py
+# Run the steady-state ABBA-interleaved RTX 5080 benchmark (4 rounds, 1.6 s window)
+cargo run --release --bin bench_rtx5080 -- --rounds 4 --window-s 1.6
+```
 
-# 3. Start the interactive fabric + SoH dashboard
-python -m streamlit run src/coreweir_app.py
+If Cargo runs behind a custom TLS inspection proxy, set:
+
+```powershell
+$env:CARGO_HTTP_CAINFO = $env:SSL_CERT_FILE
+$env:CARGO_HTTP_CHECK_REVOKE = "false"
 ```
 
 ## Architecture
 
 | Layer | Module | Capability |
 | :--- | :--- | :--- |
-| **Fabric Routing** | [src/routing.py](src/routing.py), [src/coreweir.py](src/coreweir.py) | HiGHS multi-path LP + `80%` `RoCEv2` PFC ceiling + offline `WCMP` fallback |
-| **GPU SoH Placement** | [src/coreweir.py](src/coreweir.py) | Group-disjoint 7-day fault model + optimal `SoH`-aware job placement |
-| **Silicon SM Control** | [src/cuda/silicon.py](src/cuda/silicon.py), [src/cuda/controller.py](src/cuda/controller.py), [src/cuda/nvml_telemetry.py](src/cuda/nvml_telemetry.py), [src/cuda/kernels/coreweir_cuda.cu](src/cuda/kernels/coreweir_cuda.cu) | RTX 5080 (`sm_120`) CUDA Green Contexts (`cuGreenCtxCreate`), pre-allocated `GreenContextPool`, live NVML hardware energy/thermal telemetry, and closed-loop `AdaptiveSiliconController` |
-| **Interactive UI** | [src/coreweir_app.py](src/coreweir_app.py), [web/index.html](web/index.html) | Local Streamlit app and browser-side `stlite` deployment |
+| **Fabric Routing** | [src/routing.rs](src/routing.rs) | Two-pass lexicographic `microlp` multi-path LP + `OSPF` + static-weight `WCMP` |
+| **GPU SoH & Placement** | [src/soh.rs](src/soh.rs), [src/placement.rs](src/placement.rs), [src/twin.rs](src/twin.rs), [src/impact.rs](src/impact.rs) | `ChaCha8Rng` fault simulator, Newton-IRLS L2 logistic model, 5-fold `GroupKFold`, exact $O(N^2)$ `place_min_waste`, safety twin, site savings + EDA payload |
+| **Silicon SM Control** | [cuda/coreweir_cuda.cu](cuda/coreweir_cuda.cu), [src/silicon.rs](src/silicon.rs), [src/nvml.rs](src/nvml.rs), [src/controller.rs](src/controller.rs) | `sm_120` CUDA Green Contexts (`cuGreenCtxCreate`), `%smid` verification, native cuBLAS FP16 Tensor Core GEMM, `libloading` NVML telemetry with `Condvar` energy window, `GreenContextPool`, and closed-loop `AdaptiveSiliconController` |
+| **RTX 5080 Benchmark** | [src/bench.rs](src/bench.rs), [src/bin/bench_rtx5080.rs](src/bin/bench_rtx5080.rs) | Steady-state ABBA-interleaved benchmark (`compute_bound_fma`, `memory_bound_triad`, `fp16_gemm`) reporting paired deltas, clock-normalized cycles, NVML energy, and $\eta_{\mathrm{CW}}$ |
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the technical specification, $\eta_{\mathrm{CW}}$ definition, verified hardware boundaries, and literature references.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the control-scale model and hardware boundaries, and [AUDIT.md](AUDIT.md) for all scientific, ML, numerical, and CUDA findings resolved in the Rust + CUDA rewrite.
