@@ -58,7 +58,7 @@ pub trait TelemetryProvider: Send + Sync {
 
 /// Normalizes a PCI bus ID (`"0000:01:00.0"` or `"00000000:01:00.0"`, any case) to
 /// canonical lowercase 8-hex-digit domain form `"dddddddd:bb:dd.f"`.
-#[allow(dead_code)]
+#[cfg(any(all(feature = "cuda", feature = "nvml"), test))]
 fn normalize_pci_bus_id(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -383,18 +383,18 @@ fn find_first_hwmon_dir(device_dir: &std::path::Path) -> Option<std::path::PathB
     dirs.into_iter().next()
 }
 
-#[allow(dead_code)]
+#[cfg(any(target_os = "linux", test))]
 fn parse_sysfs_u64(raw: &str) -> Option<u64> {
     raw.trim().parse::<u64>().ok()
 }
 
-#[allow(dead_code)]
+#[cfg(any(target_os = "linux", test))]
 fn parse_amd_millidegrees_to_c(raw: &str) -> Option<u32> {
     let mc = parse_sysfs_u64(raw)?;
     Some((mc / 1000) as u32)
 }
 
-#[allow(dead_code)]
+#[cfg(any(target_os = "linux", test))]
 fn parse_amd_microwatts_to_w(raw: &str) -> Option<f64> {
     let uw = parse_sysfs_u64(raw)?;
     Some((uw as f64) / 1_000_000.0)
@@ -403,7 +403,7 @@ fn parse_amd_microwatts_to_w(raw: &str) -> Option<f64> {
 /// Selects AMD junction temperature (`temp2_input`/`temp2_crit`) first, falling back to
 /// edge temperature (`temp1_input`/`temp1_crit`), and defaulting slowdown only if no `*_crit`
 /// threshold is exposed.
-#[allow(dead_code)]
+#[cfg(any(target_os = "linux", test))]
 fn select_amd_temp_and_slowdown(
     temp2_input: Option<u32>,
     temp2_crit: Option<u32>,
@@ -423,7 +423,7 @@ fn select_amd_temp_and_slowdown(
     (temp1_input, crit)
 }
 
-#[allow(dead_code)]
+#[cfg(any(target_os = "linux", test))]
 fn parse_uevent_field(raw: &str, key: &str) -> Option<String> {
     for line in raw.lines() {
         if let Some((k, v)) = line.split_once('=') {

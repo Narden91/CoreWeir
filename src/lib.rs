@@ -20,6 +20,7 @@ pub mod controller;
 pub mod error;
 pub mod hierarchy;
 pub mod impact;
+pub mod monitor;
 pub mod nvml;
 pub mod placement;
 pub mod roofline;

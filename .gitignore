@@ -21,3 +21,8 @@ outputs/
 # OS metadata
 .DS_Store
 Thumbs.db
+
+# CoreWeir-specific
+charts/*
+AUDIT.md
+CHANGELOG.md
