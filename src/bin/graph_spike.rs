@@ -14,6 +14,7 @@ use std::time::Instant;
 use clap::Parser;
 use serde::Serialize;
 
+use coreweir::_internal::stats::linear_quantile;
 use coreweir::controller::{GreenContextPool, GreenGraphPool};
 use coreweir::silicon::{
     query_device_meta, CudaBuffer, CudaEvent, CudaGraphExec, CudaStream, SiliconController,
@@ -93,23 +94,6 @@ struct SpikeReport {
     decision_reason: String,
 }
 
-fn percentile_sorted(sorted: &[f64], q: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    if sorted.len() == 1 {
-        return sorted[0];
-    }
-    let pos = q.clamp(0.0, 1.0) * ((sorted.len() - 1) as f64);
-    let lo = pos.floor() as usize;
-    let hi = pos.ceil() as usize;
-    if lo == hi {
-        sorted[lo]
-    } else {
-        sorted[lo] + (pos - (lo as f64)) * (sorted[hi] - sorted[lo])
-    }
-}
-
 fn read_probe_smids(buf: &CudaBuffer, n_blocks: i32) -> Result<BTreeSet<i32>, String> {
     let mut host = vec![-1i32; n_blocks as usize];
     buf.copy_to_slice_d2h(&mut host)
@@ -177,7 +161,7 @@ where
         host_us.iter().sum::<f64>() / (host_us.len() as f64)
     };
     host_us.sort_by(|a, b| a.total_cmp(b));
-    let p99_host = percentile_sorted(&host_us, 0.99);
+    let p99_host = linear_quantile(&host_us, 0.99);
 
     let mean_gpu = if gpu_ms.is_empty() {
         0.0
@@ -185,29 +169,32 @@ where
         gpu_ms.iter().sum::<f64>() / (gpu_ms.len() as f64)
     };
     gpu_ms.sort_by(|a, b| a.total_cmp(b));
-    let p99_gpu = percentile_sorted(&gpu_ms, 0.99);
+    let p99_gpu = linear_quantile(&gpu_ms, 0.99);
 
     Ok((mean_host, p99_host, mean_gpu, p99_gpu))
 }
 
-#[allow(clippy::too_many_arguments)]
+struct TrialTarget<'a> {
+    label: &'a str,
+    stream: StreamRef<'a>,
+    expected_sm_cap: i32,
+    mask: &'a BTreeSet<i32>,
+}
+
 fn run_trial(
     ctrl: &SiliconController,
     capture_source: &str,
     graph: &CudaGraphExec,
     d_smids: &mut CudaBuffer,
-    target_label: &str,
-    target_stream: StreamRef<'_>,
-    expected_sm_cap: i32,
-    target_mask: &BTreeSet<i32>,
+    target: &TrialTarget<'_>,
     n_blocks: i32,
     timed_launches: usize,
 ) -> SpikeTrial {
     let err_trial = |msg: String, obs: Option<&BTreeSet<i32>>, subset: bool, cards: bool| SpikeTrial {
         capture_source: capture_source.to_string(),
-        target_stream: target_label.to_string(),
+        target_stream: target.label.to_string(),
         driver_error: Some(msg),
-        expected_sm_cap,
+        expected_sm_cap: target.expected_sm_cap,
         observed_smid_count: obs.map_or(0, BTreeSet::len),
         observed_smids: obs.map_or_else(Vec::new, |s| s.iter().copied().collect()),
         observed_smids_subset_of_target: subset,
@@ -223,11 +210,11 @@ fn run_trial(
         return err_trial(format!("memset_i32 failed: {e}"), None, false, false);
     }
 
-    if let Err(e) = graph.launch(target_stream) {
+    if let Err(e) = graph.launch(target.stream) {
         return err_trial(e.to_string(), None, false, false);
     }
 
-    if let Err(e) = ctrl.stream_synchronize(target_stream) {
+    if let Err(e) = ctrl.stream_synchronize(target.stream) {
         return err_trial(format!("stream_synchronize failed: {e}"), None, false, false);
     }
 
@@ -236,13 +223,13 @@ fn run_trial(
         Err(msg) => return err_trial(msg, None, false, false),
     };
 
-    let subset = observed.is_subset(target_mask);
-    let matches_card = observed.len() == target_mask.len();
+    let subset = observed.is_subset(target.mask);
+    let matches_card = observed.len() == target.mask.len();
     let mask_compliant = subset && matches_card;
 
     let (mean_host, p99_host, mean_gpu, p99_gpu) =
-        match record_timed_launches(ctrl, target_stream, timed_launches, || {
-            graph.launch(target_stream)
+        match record_timed_launches(ctrl, target.stream, timed_launches, || {
+            graph.launch(target.stream)
         }) {
             Ok(stats) => stats,
             Err(msg) => return err_trial(msg, Some(&observed), subset, matches_card),
@@ -250,9 +237,9 @@ fn run_trial(
 
     SpikeTrial {
         capture_source: capture_source.to_string(),
-        target_stream: target_label.to_string(),
+        target_stream: target.label.to_string(),
         driver_error: None,
-        expected_sm_cap,
+        expected_sm_cap: target.expected_sm_cap,
         observed_smid_count: observed.len(),
         observed_smids: observed.iter().copied().collect(),
         observed_smids_subset_of_target: subset,
@@ -343,10 +330,25 @@ fn run_spike(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let graph_16 =
         CudaGraphExec::capture_probe_smids(s_16, &mut buf_16, args.n_blocks, args.spin_cycles)?;
 
-    let targets: [(&str, StreamRef<'_>, i32, &BTreeSet<i32>); 3] = [
-        ("green_8sm", s_8, split_8.urgent_sms(), &mask_8),
-        ("green_16sm", s_16, split_16.urgent_sms(), &mask_16),
-        ("full_60sm", s_full, meta.sm_info.total_sms, &mask_full),
+    let targets = [
+        TrialTarget {
+            label: "green_8sm",
+            stream: s_8,
+            expected_sm_cap: split_8.urgent_sms(),
+            mask: &mask_8,
+        },
+        TrialTarget {
+            label: "green_16sm",
+            stream: s_16,
+            expected_sm_cap: split_16.urgent_sms(),
+            mask: &mask_16,
+        },
+        TrialTarget {
+            label: "full_60sm",
+            stream: s_full,
+            expected_sm_cap: meta.sm_info.total_sms,
+            mask: &mask_full,
+        },
     ];
 
     let mut trials = Vec::with_capacity(9);
@@ -355,16 +357,13 @@ fn run_spike(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         ("full_60sm", &graph_full, &mut buf_full),
         ("green_16sm", &graph_16, &mut buf_16),
     ] {
-        for &(tgt_label, tgt_stream, cap, mask) in &targets {
+        for tgt in &targets {
             trials.push(run_trial(
                 &ctrl,
                 cap_label,
                 graph,
                 buf,
-                tgt_label,
-                tgt_stream,
-                cap,
-                mask,
+                tgt,
                 args.n_blocks,
                 args.launches,
             ));

@@ -11,15 +11,19 @@
 //!   multi-node fabric [`Graph`] and multi-node [`Vec<GpuRecord>`] ready for Safety-Twin LP routing
 //!   and health-aware placement.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use coreweir::_internal::http_util::{
+    epoch_ms, parse_http_request, write_http_response_with_headers, write_json_error,
+    HttpParseError,
+};
 use coreweir::backend::DeviceCapabilities;
 use coreweir::error::{CoreWeirError, Result};
 use coreweir::nvml::GpuSnapshot;
@@ -170,13 +174,6 @@ struct AgentState {
     last_policy: Mutex<Option<NodePolicyDirective>>,
 }
 
-fn epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 fn collect_node_health(state: &AgentState) -> Result<NodeHealthPayload> {
     let host = state.os_provider.snapshot()?;
     let loopback = probe_loopback_fabric(128 * 1024, 15)?;
@@ -267,65 +264,14 @@ fn apply_node_policy(state: &AgentState, directive: NodePolicyDirective) -> Resu
     })
 }
 
-struct HttpRequest {
-    method: String,
-    path: String,
-    body: Vec<u8>,
-}
-
-fn parse_http_request<R: BufRead>(reader: &mut R) -> Option<HttpRequest> {
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).ok()? == 0 {
-        return None;
-    }
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next()?.to_string();
-    let raw_target = parts.next()?;
-    let path = raw_target
-        .split('?')
-        .next()
-        .unwrap_or(raw_target)
-        .to_string();
-
-    let mut content_length = 0usize;
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).ok()? == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") {
-                if let Ok(len) = v.trim().parse::<usize>() {
-                    content_length = len.min(MAX_HTTP_BODY_BYTES);
-                }
-            }
-        }
-    }
-
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 && reader.read_exact(&mut body).is_err() {
-        return None;
-    }
-    Some(HttpRequest { method, path, body })
-}
-
-fn write_json_response(
-    stream: &mut TcpStream,
-    status: &str,
-    extra_headers: &str,
-    body: &[u8],
-) -> std::io::Result<()> {
-    let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n{extra_headers}Cache-Control: no-store\r\nConnection: close\r\n\r\n",
-        body.len()
+fn write_json_ok(stream: &mut TcpStream, body: &[u8]) {
+    let _ = write_http_response_with_headers(
+        stream,
+        "200 OK",
+        "application/json; charset=utf-8",
+        "",
+        body,
     );
-    stream.write_all(header.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()
 }
 
 fn handle_agent_client(mut stream: TcpStream, state: Arc<AgentState>) {
@@ -333,82 +279,73 @@ fn handle_agent_client(mut stream: TcpStream, state: Arc<AgentState>) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let req = {
         let mut reader = BufReader::new(&stream);
-        match parse_http_request(&mut reader) {
-            Some(r) => r,
-            None => return,
+        match parse_http_request(&mut reader, MAX_HTTP_BODY_BYTES) {
+            Ok(r) => r,
+            Err(err @ HttpParseError::BodyTooLarge { .. }) => {
+                write_json_error(&mut stream, "413 Payload Too Large", &err.to_string());
+                return;
+            }
+            Err(err @ HttpParseError::Malformed(_)) => {
+                write_json_error(&mut stream, "400 Bad Request", &err.to_string());
+                return;
+            }
+            Err(HttpParseError::Io(_)) => return,
         }
     };
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/node/health") => match collect_node_health(&state) {
             Ok(payload) => match serde_json::to_vec(&payload) {
-                Ok(bytes) => {
-                    let _ = write_json_response(&mut stream, "200 OK", "", &bytes);
-                }
+                Ok(bytes) => write_json_ok(&mut stream, &bytes),
                 Err(err) => {
-                    let b = serde_json::json!({ "error": err.to_string() }).to_string();
-                    let _ = write_json_response(
-                        &mut stream,
-                        "500 Internal Server Error",
-                        "",
-                        b.as_bytes(),
-                    );
+                    write_json_error(&mut stream, "500 Internal Server Error", &err.to_string());
                 }
             },
             Err(err) => {
-                let b = serde_json::json!({ "error": err.to_string() }).to_string();
-                let _ = write_json_response(
-                    &mut stream,
-                    "503 Service Unavailable",
-                    "",
-                    b.as_bytes(),
-                );
+                write_json_error(&mut stream, "503 Service Unavailable", &err.to_string());
             }
         },
         ("POST", "/api/node/policy") => match serde_json::from_slice::<NodePolicyDirective>(&req.body)
         {
             Ok(dir) => match apply_node_policy(&state, dir) {
                 Ok(ack) => match serde_json::to_vec(&ack) {
-                    Ok(bytes) => {
-                        let _ = write_json_response(&mut stream, "200 OK", "", &bytes);
-                    }
+                    Ok(bytes) => write_json_ok(&mut stream, &bytes),
                     Err(err) => {
-                        let b = serde_json::json!({ "error": err.to_string() }).to_string();
-                        let _ = write_json_response(
-                            &mut stream,
-                            "500 Internal Server Error",
-                            "",
-                            b.as_bytes(),
-                        );
+                        write_json_error(&mut stream, "500 Internal Server Error", &err.to_string());
                     }
                 },
                 Err(err) => {
-                    let b = serde_json::json!({ "error": err.to_string() }).to_string();
-                    let _ = write_json_response(&mut stream, "400 Bad Request", "", b.as_bytes());
+                    write_json_error(&mut stream, "400 Bad Request", &err.to_string());
                 }
             },
             Err(err) => {
-                let b = serde_json::json!({ "error": format!("Invalid policy JSON: {err}") })
-                    .to_string();
-                let _ = write_json_response(&mut stream, "400 Bad Request", "", b.as_bytes());
+                write_json_error(
+                    &mut stream,
+                    "400 Bad Request",
+                    &format!("Invalid policy JSON: {err}"),
+                );
             }
         },
         (_, "/api/node/health") => {
-            let b = serde_json::json!({ "error": "Method not allowed; use GET" }).to_string();
-            let _ = write_json_response(
+            let _ = write_http_response_with_headers(
                 &mut stream,
                 "405 Method Not Allowed",
+                "application/json; charset=utf-8",
                 "Allow: GET\r\n",
-                b.as_bytes(),
+                serde_json::json!({ "error": "Method not allowed; use GET" })
+                    .to_string()
+                    .as_bytes(),
             );
         }
         (_, "/api/node/policy") => {
-            let b = serde_json::json!({ "error": "Method not allowed; use POST" }).to_string();
-            let _ = write_json_response(
+            let _ = write_http_response_with_headers(
                 &mut stream,
                 "405 Method Not Allowed",
+                "application/json; charset=utf-8",
                 "Allow: POST\r\n",
-                b.as_bytes(),
+                serde_json::json!({ "error": "Method not allowed; use POST" })
+                    .to_string()
+                    .as_bytes(),
             );
         }
         _ => {
@@ -417,16 +354,18 @@ fn handle_agent_client(mut stream: TcpStream, state: Arc<AgentState>) {
                 "routes": ["GET /api/node/health", "POST /api/node/policy"]
             })
             .to_string();
-            let _ = write_json_response(&mut stream, "404 Not Found", "", b.as_bytes());
+            let _ = write_http_response_with_headers(
+                &mut stream,
+                "404 Not Found",
+                "application/json; charset=utf-8",
+                "",
+                b.as_bytes(),
+            );
         }
     }
 }
 
-/// Spawns a live node agent HTTP/TCP server on a background thread and returns a [`NodeAgentHandle`].
-///
-/// Automatically discovers live GPU telemetry (`NVML` / `AMDGPU sysfs`) when available, or serves
-/// live OS/NIC/loopback telemetry (`telemetry_backend = "os_only"`) on GPU-less nodes.
-pub fn spawn_node_agent(cfg: &NodeAgentConfig) -> Result<NodeAgentHandle> {
+fn init_agent_listener(cfg: &NodeAgentConfig) -> Result<(TcpListener, Arc<AgentState>)> {
     if cfg.node_id.trim().is_empty() {
         return Err(CoreWeirError::Backend(
             "NodeAgentConfig.node_id cannot be empty".to_string(),
@@ -435,15 +374,24 @@ pub fn spawn_node_agent(cfg: &NodeAgentConfig) -> Result<NodeAgentHandle> {
     let os_provider = OsTelemetryProvider::new()?;
     let gpu_provider = discover_telemetry().ok();
     let listener = TcpListener::bind(&cfg.bind_addr)?;
-    listener.set_nonblocking(true)?;
-    let addr = listener.local_addr()?;
-
     let state = Arc::new(AgentState {
         node_id: cfg.node_id.trim().to_string(),
         os_provider,
         gpu_provider,
         last_policy: Mutex::new(None),
     });
+    Ok((listener, state))
+}
+
+/// Spawns a live node agent HTTP/TCP server on a background thread and returns a [`NodeAgentHandle`].
+///
+/// Automatically discovers live GPU telemetry (`NVML` / `AMDGPU sysfs`) when available, or serves
+/// live OS/NIC/loopback telemetry (`telemetry_backend = "os_only"`) on GPU-less nodes.
+pub fn spawn_node_agent(cfg: &NodeAgentConfig) -> Result<NodeAgentHandle> {
+    let (listener, state) = init_agent_listener(cfg)?;
+    listener.set_nonblocking(true)?;
+    let addr = listener.local_addr()?;
+
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
 
@@ -472,32 +420,19 @@ pub fn spawn_node_agent(cfg: &NodeAgentConfig) -> Result<NodeAgentHandle> {
 
 /// Runs the CoreWeir node agent server in the foreground until interrupted.
 pub fn serve_node_agent(cfg: &NodeAgentConfig) -> Result<()> {
-    if cfg.node_id.trim().is_empty() {
-        return Err(CoreWeirError::Backend(
-            "NodeAgentConfig.node_id cannot be empty".to_string(),
-        ));
-    }
-    let os_provider = OsTelemetryProvider::new()?;
-    let gpu_provider = discover_telemetry().ok();
-    let listener = TcpListener::bind(&cfg.bind_addr)?;
+    let (listener, state) = init_agent_listener(cfg)?;
     let local_addr = listener.local_addr()?;
-    let backend_label = gpu_provider
+    let backend_label = state
+        .gpu_provider
         .as_ref()
         .map_or("os_only", |p| p.backend_name());
-    let gpu_count = gpu_provider.as_ref().map_or(0, |p| p.device_count());
+    let gpu_count = state.gpu_provider.as_ref().map_or(0, |p| p.device_count());
 
     println!(
         "CoreWeir Node Agent '{}' listening on http://{local_addr} | telemetry={backend_label} ({gpu_count} GPU(s))",
-        cfg.node_id.trim()
+        state.node_id
     );
     println!("Routes: GET /api/node/health | POST /api/node/policy");
-
-    let state = Arc::new(AgentState {
-        node_id: cfg.node_id.trim().to_string(),
-        os_provider,
-        gpu_provider,
-        last_policy: Mutex::new(None),
-    });
 
     for incoming in listener.incoming() {
         match incoming {
@@ -734,15 +669,13 @@ pub fn poll_and_build_federated_cluster(
         }
     }
 
-    if burst {
-        graph.degrade_lowest_latency_lane(src, 0.5)?;
-    }
-
-    let total_cap = graph.total_egress_capacity_gbps(src);
-    let max_edge = graph.max_egress_edge_capacity_gbps(src);
     let demand_gbps = if burst {
-        (max_edge * 1.10).min(total_cap * 0.72).max(1.0)
+        let (burst_graph, burst_demand) = graph.prepare_burst(src)?;
+        graph = burst_graph;
+        burst_demand.max(1.0)
     } else {
+        let total_cap = graph.total_egress_capacity_gbps(src);
+        let max_edge = graph.max_egress_edge_capacity_gbps(src);
         (max_edge * 0.55).min(total_cap * 0.55).max(1.0)
     };
 

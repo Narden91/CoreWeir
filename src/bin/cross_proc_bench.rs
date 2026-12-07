@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
 
+use coreweir::_internal::stats::quantiles_p50_p95_p99;
 use coreweir::nvml::{NvmlMonitor, PowerSampler};
 use coreweir::silicon::{
     query_device_meta, CudaBuffer, CudaEvent, CudaStream, GreenContextSplit, SiliconController,
@@ -150,20 +151,6 @@ fn validate_args(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let pos = p.clamp(0.0, 1.0) * ((sorted.len() - 1) as f64);
-    let lo = pos.floor() as usize;
-    let hi = pos.ceil() as usize;
-    if lo == hi {
-        sorted[lo]
-    } else {
-        sorted[lo] + (pos - (lo as f64)) * (sorted[hi] - sorted[lo])
-    }
-}
-
 fn wait_for_barrier_go(addr: &str, role_tag: &str) -> Result<(), String> {
     let mut stream = TcpStream::connect(addr)
         .map_err(|e| format!("{role_tag}: failed to connect to barrier {addr}: {e}"))?;
@@ -217,7 +204,10 @@ fn run_urgent_worker(args: &Args) -> Result<(), String> {
         (_plain_stream.as_ref().unwrap().stream_ref(), total_sms)
     };
 
-    // Probe physical %smid values used by this process.
+    // Probe physical %smid mask assigned to this process's CUDA stream/Green Context before
+    // entering the TCP barrier so probe kernels never perturb the timed workload window.
+    // Note: in `two_proc_green_sliced`, each process queries its own disjoint Green Context
+    // SM mask; concurrent cross-process GPU execution occurs immediately after `GO`.
     let observed_smids: Vec<i32> = ctrl
         .probe_sm_ids(stream_ref, 256, 1_500_000)
         .map_err(|e| e.to_string())?
@@ -264,7 +254,8 @@ fn run_urgent_worker(args: &Args) -> Result<(), String> {
         }
         let gpu_ms = f64::from(ev_start.elapsed_ms(&ev_end).map_err(|e| e.to_string())?);
         samples_ms.push(q_delay_ms + gpu_ms);
-        next_due += target_period;
+        // Clamp `next_due` on overload so an overloaded stream never drifts unboundedly behind wall clock.
+        next_due = (next_due + target_period).max(Instant::now());
     }
     ctrl.stream_synchronize(stream_ref)
         .map_err(|e| e.to_string())?;
@@ -323,6 +314,7 @@ fn run_bg_worker(args: &Args) -> Result<(), String> {
         (_plain_stream.as_ref().unwrap().stream_ref(), total_sms)
     };
 
+    // Probe physical %smid mask assigned to this process before entering the TCP barrier.
     let observed_smids: Vec<i32> = ctrl
         .probe_sm_ids(stream_ref, 256, 1_500_000)
         .map_err(|e| e.to_string())?
@@ -383,68 +375,67 @@ fn run_bg_worker(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-fn run_arm(
-    exe: &std::path::Path,
-    args: &Args,
-    mon: &Arc<NvmlMonitor>,
-    arm_name: &str,
+struct ArmSpec<'a> {
+    arm_name: &'a str,
     spawn_bg: bool,
     use_green: bool,
     sla_override: Option<f64>,
     base_bg_ops_s: Option<f64>,
+}
+
+fn spawn_worker(
+    exe: &std::path::Path,
+    args: &Args,
+    role: &str,
+    barrier_addr: &str,
+    use_green: bool,
+    use_remainder: bool,
+) -> Result<std::process::Child, String> {
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "--role",
+        role,
+        "--device",
+        &args.device.to_string(),
+        "--window-s",
+        &args.window_s.to_string(),
+        "--urgent-sms",
+        &args.urgent_sms.to_string(),
+        "--barrier-addr",
+        barrier_addr,
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    if use_green {
+        cmd.arg("--use-green-slice");
+        if use_remainder {
+            cmd.arg("--use-remainder");
+        }
+    }
+    cmd.spawn()
+        .map_err(|e| format!("failed to spawn {role} process: {e}"))
+}
+
+fn run_arm(
+    exe: &std::path::Path,
+    args: &Args,
+    mon: &Arc<NvmlMonitor>,
+    spec: &ArmSpec<'_>,
 ) -> Result<CrossProcArmReport, String> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let barrier_addr = listener.local_addr().map_err(|e| e.to_string())?.to_string();
-    let expected = if spawn_bg { 2 } else { 1 };
+    let expected = if spec.spawn_bg { 2 } else { 1 };
 
-    let mut u_cmd = Command::new(exe);
-    u_cmd
-        .args([
-            "--role",
-            "urgent",
-            "--device",
-            &args.device.to_string(),
-            "--window-s",
-            &args.window_s.to_string(),
-            "--urgent-sms",
-            &args.urgent_sms.to_string(),
-            "--barrier-addr",
+    let u_child = spawn_worker(exe, args, "urgent", &barrier_addr, spec.use_green, false)?;
+    let b_child = if spec.spawn_bg {
+        Some(spawn_worker(
+            exe,
+            args,
+            "background",
             &barrier_addr,
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if use_green {
-        u_cmd.arg("--use-green-slice");
-    }
-    let u_child = u_cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn urgent process: {e}"))?;
-
-    let b_child = if spawn_bg {
-        let mut b_cmd = Command::new(exe);
-        b_cmd
-            .args([
-                "--role",
-                "background",
-                "--device",
-                &args.device.to_string(),
-                "--window-s",
-                &args.window_s.to_string(),
-                "--urgent-sms",
-                &args.urgent_sms.to_string(),
-                "--barrier-addr",
-                &barrier_addr,
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if use_green {
-            b_cmd.args(["--use-green-slice", "--use-remainder"]);
-        }
-        Some(
-            b_cmd
-                .spawn()
-                .map_err(|e| format!("failed to spawn background process: {e}"))?,
-        )
+            spec.use_green,
+            true,
+        )?)
     } else {
         None
     };
@@ -519,23 +510,21 @@ fn run_arm(
         None => None,
     };
 
-    let mut sorted = u_res.samples_ms.clone();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let p50 = percentile(&sorted, 0.50);
-    let p95 = percentile(&sorted, 0.95);
-    let p99 = percentile(&sorted, 0.99);
-    let sla_ms = sla_override.unwrap_or_else(|| (p95 * 1.5).max(p50 * 3.0).max(0.10));
-    let sla_hits = sorted.iter().filter(|&&v| v <= sla_ms).count();
-    let sla_pct = if sorted.is_empty() {
+    let (p50, p95, p99) = quantiles_p50_p95_p99(&u_res.samples_ms);
+    let sla_ms = spec
+        .sla_override
+        .unwrap_or_else(|| (p95 * 1.5).max(p50 * 3.0).max(0.10));
+    let sla_hits = u_res.samples_ms.iter().filter(|&&v| v <= sla_ms).count();
+    let sla_pct = if u_res.samples_ms.is_empty() {
         0.0
     } else {
-        100.0 * (sla_hits as f64) / (sorted.len() as f64)
+        100.0 * (sla_hits as f64) / (u_res.samples_ms.len() as f64)
     };
 
     let bg_ops_s = b_res
         .as_ref()
         .map_or(0.0, |b| (b.completed_ops as f64) / elapsed_s);
-    let bg_retention_pct = match (b_res.as_ref(), base_bg_ops_s) {
+    let bg_retention_pct = match (b_res.as_ref(), spec.base_bg_ops_s) {
         (Some(_), Some(base)) if base > 0.0 => Some(100.0 * bg_ops_s / base),
         (Some(_), None) => Some(100.0),
         _ => None,
@@ -551,10 +540,10 @@ fn run_arm(
     let eta_cw = (sla_hits as f64) / ew.energy_j.max(1e-6);
 
     Ok(CrossProcArmReport {
-        arm: arm_name.to_string(),
+        arm: spec.arm_name.to_string(),
         urgent_pid: u_res.pid,
         bg_pid: b_res.as_ref().map(|b| b.pid),
-        urgent_samples: sorted.len(),
+        urgent_samples: u_res.samples_ms.len(),
         urgent_p50_ms: p50,
         urgent_p95_ms: p95,
         urgent_p99_ms: p99,
@@ -579,26 +568,41 @@ fn run_coordinator(args: &Args) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
 
-    let solo = run_arm(&exe, args, &mon, "solo_process", false, false, None, None)?;
+    let solo = run_arm(
+        &exe,
+        args,
+        &mon,
+        &ArmSpec {
+            arm_name: "solo_process",
+            spawn_bg: false,
+            use_green: false,
+            sla_override: None,
+            base_bg_ops_s: None,
+        },
+    )?;
     let uniso = run_arm(
         &exe,
         args,
         &mon,
-        "two_proc_unisolated",
-        true,
-        false,
-        Some(solo.sla_ms),
-        None,
+        &ArmSpec {
+            arm_name: "two_proc_unisolated",
+            spawn_bg: true,
+            use_green: false,
+            sla_override: Some(solo.sla_ms),
+            base_bg_ops_s: None,
+        },
     )?;
     let sliced = run_arm(
         &exe,
         args,
         &mon,
-        "two_proc_green_sliced",
-        true,
-        true,
-        Some(solo.sla_ms),
-        Some(uniso.bg_ops_s),
+        &ArmSpec {
+            arm_name: "two_proc_green_sliced",
+            spawn_bg: true,
+            use_green: true,
+            sla_override: Some(solo.sla_ms),
+            base_bg_ops_s: Some(uniso.bg_ops_s),
+        },
     )?;
 
     println!(

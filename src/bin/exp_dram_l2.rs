@@ -5,7 +5,6 @@
 //! ABBA protocol (`384 MiB` `float4` streaming triad background + `16 MiB` `kernel_urgent_reduce`
 //! urgent kernel, `bg_ring_depth = 2`, `cudaEventElapsedTime` + NVML `PowerSampler`).
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -16,6 +15,7 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use serde::Serialize;
 
+use coreweir::_internal::stats::{median, quantiles_p50_p95_p99, student_t_975};
 use coreweir::error::Result;
 use coreweir::nvml::{NvmlMonitor, PowerSampler};
 use coreweir::silicon::{
@@ -226,54 +226,6 @@ impl Drop for L2PolicyGuard<'_> {
     }
 }
 
-fn student_t_975(df: usize) -> f64 {
-    const TABLE: [f64; 10] = [
-        12.706_205, 4.302_653, 3.182_446, 2.776_445, 2.570_582, 2.446_912, 2.364_624, 2.306_004,
-        2.262_157, 2.228_139,
-    ];
-    if df == 0 {
-        0.0
-    } else if df <= TABLE.len() {
-        TABLE[df - 1]
-    } else {
-        1.96
-    }
-}
-
-fn percentile_sorted(sorted: &[f64], q_pct: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    if sorted.len() == 1 {
-        return sorted[0];
-    }
-    let pos = (q_pct / 100.0) * ((sorted.len() - 1) as f64);
-    let lo = pos.floor() as usize;
-    let hi = pos.ceil() as usize;
-    if lo == hi {
-        sorted[lo]
-    } else {
-        sorted[lo] + (pos - (lo as f64)) * (sorted[hi] - sorted[lo])
-    }
-}
-
-fn quantiles(vals: &[f64]) -> (f64, f64, f64) {
-    if vals.is_empty() {
-        return (0.0, 0.0, 0.0);
-    }
-    let mut buf = vals.to_vec();
-    buf.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-    (
-        percentile_sorted(&buf, 50.0),
-        percentile_sorted(&buf, 95.0),
-        percentile_sorted(&buf, 99.0),
-    )
-}
-
-fn median(vals: &[f64]) -> f64 {
-    quantiles(vals).0
-}
-
 fn paired_stats(vals: &[f64]) -> PairedStats {
     let n = vals.len();
     if n == 0 {
@@ -465,7 +417,7 @@ fn measure_solo_triad(
         }
     }
 
-    let (p50, p95, p99) = quantiles(&lats);
+    let (p50, p95, p99) = quantiles_p50_p95_p99(&lats);
     let sla_ms = (2.5 * p50).max(1.5 * p95);
     let target_period_ms = (40.0 * p50).max(20.0 * p95).max(2.5);
     let mean_sm_clock_mhz = if clocks.is_empty() {
@@ -498,30 +450,33 @@ fn measure_solo_triad(
     Ok((solo, schedule))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_triad_trial(
-    ctrl: &SiliconController,
-    w: &mut Workloads,
-    urgent_stream: StreamRef<'_>,
-    bg_stream: StreamRef<'_>,
+struct TriadTrialParams<'a> {
+    urgent_stream: StreamRef<'a>,
+    bg_stream: StreamRef<'a>,
     urgent_sms: i32,
     background_sms: i32,
-    mon: &Arc<NvmlMonitor>,
-    experiment: &str,
-    arm_name: &str,
+    experiment: &'a str,
+    arm_name: &'a str,
     arm_kind: ArmKind,
     round_idx: usize,
     window_s: f64,
-    schedule: &[f64],
+    schedule: &'a [f64],
     sla_ms: f64,
+}
+
+fn run_triad_trial(
+    ctrl: &SiliconController,
+    w: &mut Workloads,
+    mon: &Arc<NvmlMonitor>,
+    p: &TriadTrialParams<'_>,
 ) -> Result<(TrialMetrics, Vec<(f64, bool, bool)>, Vec<f64>)> {
     w.d_flag.memset_i32(0, 1)?;
-    let set_flag = matches!(arm_kind, ArmKind::ThrottledTriad { .. });
+    let set_flag = matches!(p.arm_kind, ArmKind::ThrottledTriad { .. });
 
     for _ in 0..8 {
-        w.launch_bg(ctrl, bg_stream, arm_kind)?;
+        w.launch_bg(ctrl, p.bg_stream, p.arm_kind)?;
         ctrl.launch_urgent_reduce(
-            urgent_stream,
+            p.urgent_stream,
             &w.u_mem_in,
             &mut w.u_mem_out,
             U_MEM_N,
@@ -529,8 +484,8 @@ fn run_triad_trial(
             U_MEM_BLOCKS,
         )?;
     }
-    ctrl.stream_synchronize(urgent_stream)?;
-    ctrl.stream_synchronize(bg_stream)?;
+    ctrl.stream_synchronize(p.urgent_stream)?;
+    ctrl.stream_synchronize(p.bg_stream)?;
 
     let mut bg_events = Vec::with_capacity(BG_RING_DEPTH);
     for _ in 0..BG_RING_DEPTH {
@@ -540,33 +495,33 @@ fn run_triad_trial(
     let u_end = CudaEvent::new(true)?;
 
     for ev in &bg_events {
-        w.launch_bg(ctrl, bg_stream, arm_kind)?;
-        ev.record(bg_stream)?;
+        w.launch_bg(ctrl, p.bg_stream, p.arm_kind)?;
+        ev.record(p.bg_stream)?;
     }
 
-    let mut completed_raw: Vec<(f64, f64)> = Vec::with_capacity(schedule.len().max(128));
+    let mut completed_raw: Vec<(f64, f64)> = Vec::with_capacity(p.schedule.len().max(128));
     let mut bg_completed: usize = 0;
 
     let sampler = PowerSampler::start(
         Arc::clone(mon),
-        (window_s * 1000.0) as u64 + 100,
+        (p.window_s * 1000.0) as u64 + 100,
         10,
     )?;
 
     let t_start = Instant::now();
-    let t_end = t_start + Duration::from_secs_f64(window_s);
+    let t_end = t_start + Duration::from_secs_f64(p.window_s);
 
     let mut in_flight: Option<(f64, f64)> = None;
     let mut arrival_idx: usize = 0;
 
-    if let Some(&first_s) = schedule.first() {
+    if let Some(&first_s) = p.schedule.first() {
         if first_s <= 0.0 {
-            u_start.record(urgent_stream)?;
+            u_start.record(p.urgent_stream)?;
             if set_flag {
-                ctrl.launch_set_flag(urgent_stream, &mut w.d_flag, 1)?;
+                ctrl.launch_set_flag(p.urgent_stream, &mut w.d_flag, 1)?;
             }
             ctrl.launch_urgent_reduce(
-                urgent_stream,
+                p.urgent_stream,
                 &w.u_mem_in,
                 &mut w.u_mem_out,
                 U_MEM_N,
@@ -574,9 +529,9 @@ fn run_triad_trial(
                 U_MEM_BLOCKS,
             )?;
             if set_flag {
-                ctrl.launch_set_flag(urgent_stream, &mut w.d_flag, 0)?;
+                ctrl.launch_set_flag(p.urgent_stream, &mut w.d_flag, 0)?;
             }
-            u_end.record(urgent_stream)?;
+            u_end.record(p.urgent_stream)?;
             in_flight = Some((first_s, 0.0));
             arrival_idx = 1;
         }
@@ -594,8 +549,8 @@ fn run_triad_trial(
         for ev in &bg_events {
             if ev.query()? {
                 bg_completed += 1;
-                w.launch_bg(ctrl, bg_stream, arm_kind)?;
-                ev.record(bg_stream)?;
+                w.launch_bg(ctrl, p.bg_stream, p.arm_kind)?;
+                ev.record(p.bg_stream)?;
                 progressed = true;
             }
         }
@@ -610,15 +565,15 @@ fn run_triad_trial(
         }
 
         if in_flight.is_none() {
-            if let Some(&sched_s) = schedule.get(arrival_idx) {
+            if let Some(&sched_s) = p.schedule.get(arrival_idx) {
                 if elapsed_s >= sched_s {
                     let q_ms = (elapsed_s - sched_s) * 1000.0;
-                    u_start.record(urgent_stream)?;
+                    u_start.record(p.urgent_stream)?;
                     if set_flag {
-                        ctrl.launch_set_flag(urgent_stream, &mut w.d_flag, 1)?;
+                        ctrl.launch_set_flag(p.urgent_stream, &mut w.d_flag, 1)?;
                     }
                     ctrl.launch_urgent_reduce(
-                        urgent_stream,
+                        p.urgent_stream,
                         &w.u_mem_in,
                         &mut w.u_mem_out,
                         U_MEM_N,
@@ -626,9 +581,9 @@ fn run_triad_trial(
                         U_MEM_BLOCKS,
                     )?;
                     if set_flag {
-                        ctrl.launch_set_flag(urgent_stream, &mut w.d_flag, 0)?;
+                        ctrl.launch_set_flag(p.urgent_stream, &mut w.d_flag, 0)?;
                     }
-                    u_end.record(urgent_stream)?;
+                    u_end.record(p.urgent_stream)?;
                     in_flight = Some((sched_s, q_ms));
                     arrival_idx += 1;
                     progressed = true;
@@ -647,13 +602,13 @@ fn run_triad_trial(
         }
     }
 
-    ctrl.stream_synchronize(urgent_stream)?;
-    ctrl.stream_synchronize(bg_stream)?;
+    ctrl.stream_synchronize(p.urgent_stream)?;
+    ctrl.stream_synchronize(p.bg_stream)?;
     let ew = sampler.stop()?;
     w.d_flag.memset_i32(0, 1)?;
 
-    let window_ms = window_s * 1000.0;
-    let total_offered = schedule.len();
+    let window_ms = p.window_s * 1000.0;
+    let total_offered = p.schedule.len();
     let completed_count = completed_raw.len();
 
     let mut resp_lats = Vec::with_capacity(total_offered);
@@ -663,7 +618,7 @@ fn run_triad_trial(
 
     for (q_ms, gpu_ms) in completed_raw {
         let resp = q_ms + gpu_ms;
-        let met = resp <= sla_ms;
+        let met = resp <= p.sla_ms;
         if met {
             sla_hits += 1;
         }
@@ -677,25 +632,25 @@ fn run_triad_trial(
         resp_lats.push(lb_ms);
         sample_flags.push((lb_ms, false, false));
     }
-    for &sched_s in &schedule[arrival_idx..] {
+    for &sched_s in &p.schedule[arrival_idx..] {
         let lb_ms = (window_ms - sched_s * 1000.0).max(0.0);
         resp_lats.push(lb_ms);
         sample_flags.push((lb_ms, false, false));
     }
 
-    let (p50, p95, p99) = quantiles(&resp_lats);
-    let (gpu_p50, _, gpu_p99) = quantiles(&gpu_lats);
+    let (p50, p95, p99) = quantiles_p50_p95_p99(&resp_lats);
+    let (gpu_p50, _, gpu_p99) = quantiles_p50_p95_p99(&gpu_lats);
     let dur = ew.duration_s.max(1e-6);
     let energy_j = ew.energy_j.max(1e-6);
     let bg_gb_per_op = ((TRIAD_N as f64) * 12.0) / 1e9;
     let bg_throughput_gb_s = ((bg_completed as f64) * bg_gb_per_op) / dur;
 
     let trial = TrialMetrics {
-        experiment: experiment.to_string(),
-        arm: arm_name.to_string(),
-        round_idx,
-        urgent_sms,
-        background_sms,
+        experiment: p.experiment.to_string(),
+        arm: p.arm_name.to_string(),
+        round_idx: p.round_idx,
+        urgent_sms: p.urgent_sms,
+        background_sms: p.background_sms,
         offered_samples: total_offered,
         completed_samples: completed_count,
         completion_rate: if total_offered == 0 {
@@ -763,8 +718,8 @@ fn summarize_experiment(
             pooled_gpu.extend_from_slice(gpus);
         }
 
-        let (p50, p95, p99) = quantiles(&pooled_resp);
-        let (gpu_p50, _, gpu_p99) = quantiles(&pooled_gpu);
+        let (p50, p95, p99) = quantiles_p50_p95_p99(&pooled_resp);
+        let (gpu_p50, _, gpu_p99) = quantiles_p50_p95_p99(&pooled_gpu);
         let bg_vals: Vec<f64> = rows.iter().map(|r| r.0.bg_throughput_gb_s).collect();
         let pwr_vals: Vec<f64> = rows.iter().map(|r| r.0.mean_power_w).collect();
         let clk_vals: Vec<f64> = rows.iter().map(|r| r.0.mean_sm_clock_mhz).collect();
@@ -863,40 +818,6 @@ fn summarize_experiment(
     (summaries, paired)
 }
 
-fn collect_gpu_lats(
-    ctrl: &SiliconController,
-    w: &mut Workloads,
-    urgent_stream: StreamRef<'_>,
-    bg_stream: StreamRef<'_>,
-    urgent_sms: i32,
-    background_sms: i32,
-    mon: &Arc<NvmlMonitor>,
-    experiment: &str,
-    arm_name: &str,
-    arm_kind: ArmKind,
-    round_idx: usize,
-    window_s: f64,
-    schedule: &[f64],
-    sla_ms: f64,
-) -> Result<TrialWithSamples> {
-    run_triad_trial(
-        ctrl,
-        w,
-        urgent_stream,
-        bg_stream,
-        urgent_sms,
-        background_sms,
-        mon,
-        experiment,
-        arm_name,
-        arm_kind,
-        round_idx,
-        window_s,
-        schedule,
-        sla_ms,
-    )
-}
-
 fn validate_args(args: &Args) -> std::result::Result<(), String> {
     if args.device < 0 {
         return Err(format!("--device must be >= 0 (got {})", args.device));
@@ -943,7 +864,16 @@ fn run_exp(args: Args) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let ctrl = SiliconController::new(args.device)?;
     let ctrl_meta = ctrl.query_meta()?;
     let mon = NvmlMonitor::open_matching_pci(&ctrl_meta.pci_bus_id, args.device)?;
-    let split = ctrl.create_split(16, false, true, None, true)?;
+    let sm_info = &meta.sm_info;
+    let min_part = sm_info.min_partition_size.max(1);
+    let align_step = sm_info.coscheduled_alignment.max(min_part);
+    let desired = ((16 / align_step) * align_step).max(min_part);
+    let target_urgent_sms = if sm_info.total_sms - desired >= min_part {
+        desired
+    } else {
+        min_part
+    };
+    let split = ctrl.create_split(target_urgent_sms, false, true, None, true)?;
     let urgent_sms = split.urgent_sms();
     let background_sms = split.background_sms();
     let split_label = format!("green_{urgent_sms}u_{background_sms}b");
@@ -1013,21 +943,23 @@ fn run_exp(args: Args) -> std::result::Result<(), Box<dyn std::error::Error>> {
         }
         for idx in order {
             let (arm_name, arm_kind) = exp_a_arms[idx];
-            let rec = collect_gpu_lats(
+            let rec = run_triad_trial(
                 &ctrl,
                 &mut workloads,
-                urgent_stream,
-                bg_stream,
-                urgent_sms,
-                background_sms,
                 &mon,
-                "exp_a_dram_throttle",
-                arm_name,
-                arm_kind,
-                round_idx,
-                args.window_s,
-                &schedule,
-                solo.sla_ms,
+                &TriadTrialParams {
+                    urgent_stream,
+                    bg_stream,
+                    urgent_sms,
+                    background_sms,
+                    experiment: "exp_a_dram_throttle",
+                    arm_name,
+                    arm_kind,
+                    round_idx,
+                    window_s: args.window_s,
+                    schedule: &schedule,
+                    sla_ms: solo.sla_ms,
+                },
             )?;
             exp_a_records.push(rec);
         }
@@ -1123,21 +1055,23 @@ fn run_exp(args: Args) -> std::result::Result<(), Box<dyn std::error::Error>> {
                 )?;
             }
 
-            let rec = collect_gpu_lats(
+            let rec = run_triad_trial(
                 &ctrl,
                 &mut workloads,
-                urgent_stream,
-                bg_stream,
-                urgent_sms,
-                background_sms,
                 &mon,
-                "exp_b_l2_policy_window",
-                arm_name,
-                ArmKind::StandardTriad,
-                round_idx,
-                args.window_s,
-                &schedule,
-                solo.sla_ms,
+                &TriadTrialParams {
+                    urgent_stream,
+                    bg_stream,
+                    urgent_sms,
+                    background_sms,
+                    experiment: "exp_b_l2_policy_window",
+                    arm_name,
+                    arm_kind: ArmKind::StandardTriad,
+                    round_idx,
+                    window_s: args.window_s,
+                    schedule: &schedule,
+                    sla_ms: solo.sla_ms,
+                },
             )?;
             exp_b_records.push(rec);
         }

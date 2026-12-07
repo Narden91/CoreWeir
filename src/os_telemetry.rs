@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::_internal::stats::linear_quantile;
 use crate::error::{CoreWeirError, Result};
 
 /// Snapshot of a single active OS network adapter (`OperStatus == Up`).
@@ -182,19 +183,6 @@ impl OsTelemetryProvider {
             nics,
         })
     }
-}
-
-fn linear_quantile(sorted: &[f64], q: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    if sorted.len() == 1 {
-        return sorted[0];
-    }
-    let pos = q.clamp(0.0, 1.0) * ((sorted.len() - 1) as f64);
-    let lo = pos.floor() as usize;
-    let hi = pos.ceil() as usize;
-    sorted[lo] + (pos - (lo as f64)) * (sorted[hi] - sorted[lo])
 }
 
 /// Probes real local TCP loopback latency (`rtt_p50_ms`, `rtt_p95_ms`) and bulk throughput
@@ -444,6 +432,8 @@ mod platform {
         out_broadcast_octets: u64,
         out_q_len: u64,
     }
+
+    const _: () = assert!(std::mem::size_of::<MibIfRow2>() == 1352);
 
     #[repr(C)]
     struct MibIfTable2 {

@@ -1,0 +1,1585 @@
+//! Static `nvcc` C ABI wrappers (`--features cuda`).
+
+#![cfg(feature = "cuda")]
+
+use std::cell::Cell;
+use std::collections::BTreeSet;
+use std::ffi::CStr;
+use std::marker::PhantomData;
+use std::os::raw::c_char;
+
+use crate::error::{CoreWeirError, Result};
+use crate::nvml::GpuSnapshot;
+
+use super::safety::{
+    evaluate_nway_split_safety, evaluate_split_safety, CudaDeviceMeta, CudaPod, DeviceSmInfo,
+    MAX_GREEN_PARTITIONS,
+};
+
+// Marker making CUDA RAII wrappers `Send + !Sync` so handles owning mutable
+// C/driver state cannot race across concurrent `&T` references in safe Rust.
+type NotSync = PhantomData<Cell<()>>;
+
+extern "C" {
+    fn cw_error_string(code: i32, buf: *mut c_char, cap: i32) -> i32;
+    fn cw_device_count(out_count: *mut i32) -> i32;
+    fn cw_can_access_peer(dev_a: i32, dev_b: i32, out_can_access: *mut i32) -> i32;
+    fn cw_init_device(device_index: i32) -> i32;
+    fn cw_set_device(device_index: i32) -> i32;
+    fn cw_current_device(out_device_index: *mut i32) -> i32;
+    fn cw_query_sm_info(
+        device_index: i32,
+        out_total_sms: *mut i32,
+        out_min_partition: *mut i32,
+        out_cosched_align: *mut i32,
+        out_l2_bytes: *mut i32,
+        out_total_mem_bytes: *mut u64,
+        out_cc_major: *mut i32,
+        out_cc_minor: *mut i32,
+        out_name: *mut c_char,
+        name_cap: i32,
+    ) -> i32;
+    fn cw_query_capabilities(
+        device_index: i32,
+        out_supports_green_ctx: *mut i32,
+        out_supports_balanced_wq: *mut i32,
+        out_prio_least: *mut i32,
+        out_prio_greatest: *mut i32,
+        out_pci_bus_id: *mut c_char,
+        pci_cap: i32,
+    ) -> i32;
+    fn cw_create_green_split(
+        device_index: i32,
+        urgent_min_sms: i32,
+        ignore_coscheduling: i32,
+        enable_balanced_wq: i32,
+        out_urgent_sms: *mut i32,
+        out_bg_sms: *mut i32,
+        out_gctx_urgent: *mut u64,
+        out_stream_urgent: *mut u64,
+        out_gctx_bg: *mut u64,
+        out_stream_bg: *mut u64,
+    ) -> i32;
+    fn cw_destroy_green_split(
+        gctx_urgent: u64,
+        stream_urgent: u64,
+        gctx_bg: u64,
+        stream_bg: u64,
+    ) -> i32;
+    fn cw_create_green_n_split(
+        device_index: i32,
+        min_sms_per_partition: *const i32,
+        num_partitions: i32,
+        ignore_coscheduling: i32,
+        enable_balanced_wq: i32,
+        out_actual_sms: *mut i32,
+        out_gctxs: *mut u64,
+        out_streams: *mut u64,
+    ) -> i32;
+    fn cw_destroy_green_n_split(
+        num_partitions: i32,
+        gctxs: *const u64,
+        streams: *const u64,
+    ) -> i32;
+
+    fn cw_stream_priority_range(
+        device_index: i32,
+        out_least: *mut i32,
+        out_greatest: *mut i32,
+    ) -> i32;
+    fn cw_stream_create_with_priority(
+        device_index: i32,
+        priority: i32,
+        out_stream: *mut u64,
+    ) -> i32;
+    fn cw_stream_create(out_stream: *mut u64) -> i32;
+    fn cw_stream_destroy(stream: u64) -> i32;
+    fn cw_stream_synchronize(stream: u64) -> i32;
+    fn cw_device_synchronize() -> i32;
+
+    fn cw_event_create(enable_timing: i32, out_event: *mut u64) -> i32;
+    fn cw_event_destroy(event: u64) -> i32;
+    fn cw_event_record(event: u64, stream: u64) -> i32;
+    fn cw_event_query(event: u64, out_ready: *mut i32) -> i32;
+    fn cw_event_synchronize(event: u64) -> i32;
+    fn cw_event_elapsed_ms(start_ev: u64, end_ev: u64, out_ms: *mut f32) -> i32;
+
+    fn cw_malloc(bytes: u64, out_ptr: *mut u64) -> i32;
+    fn cw_free(ptr: u64) -> i32;
+    fn cw_memcpy_h2d(dst: u64, src: *const std::ffi::c_void, bytes: u64) -> i32;
+    fn cw_memcpy_d2h(dst: *mut std::ffi::c_void, src: u64, bytes: u64) -> i32;
+    fn cw_memset_i32(dst: u64, val: i32, count: i32) -> i32;
+
+    fn cw_launch_fill_f32(stream: u64, d_out: u64, n: i32, seed: u64) -> i32;
+    fn cw_launch_fill_f16(
+        stream: u64,
+        d_out: u64,
+        n: i32,
+        seed: u64,
+        half_range: f32,
+    ) -> i32;
+    fn cw_launch_probe_smids(
+        stream: u64,
+        d_smids: u64,
+        n_blocks: i32,
+        out_len: i32,
+        spin_cycles: u64,
+    ) -> i32;
+    fn cw_launch_fma_compute(
+        stream: u64,
+        d_out: u64,
+        n: i32,
+        iters: i32,
+        num_blocks: i32,
+    ) -> i32;
+    fn cw_launch_stream_triad(
+        stream: u64,
+        d_a: u64,
+        d_b: u64,
+        d_c: u64,
+        alpha: f32,
+        n_vec4: i32,
+        num_blocks: i32,
+    ) -> i32;
+    fn cw_launch_stream_triad_throttled(
+        stream: u64,
+        d_a: u64,
+        d_b: u64,
+        d_c: u64,
+        alpha: f32,
+        n_vec4: i32,
+        num_blocks: i32,
+        d_flag: u64,
+        throttle_ns: u32,
+        check_stride: i32,
+    ) -> i32;
+    fn cw_launch_set_flag(stream: u64, d_flag: u64, value: i32) -> i32;
+    fn cw_query_max_persisting_l2_bytes(
+        device_index: i32,
+        out_max_persisting_bytes: *mut i32,
+        out_max_window_bytes: *mut i32,
+    ) -> i32;
+    fn cw_set_persisting_l2_limit(bytes: u64) -> i32;
+    fn cw_stream_set_l2_access_policy(
+        stream: u64,
+        base_ptr: u64,
+        num_bytes: u64,
+        hit_ratio: f32,
+        hit_prop: i32,
+        miss_prop: i32,
+    ) -> i32;
+    fn cw_launch_urgent_reduce(
+        stream: u64,
+        d_in: u64,
+        d_out: u64,
+        n: i32,
+        fma_steps: i32,
+        num_blocks: i32,
+    ) -> i32;
+    fn cw_graph_capture_probe_smids(
+        capture_stream: u64,
+        d_smids: u64,
+        n_blocks: i32,
+        out_len: i32,
+        spin_cycles: u64,
+        out_graph_exec: *mut u64,
+    ) -> i32;
+    fn cw_graph_launch(graph_exec: u64, stream: u64) -> i32;
+    fn cw_graph_exec_destroy(graph_exec: u64) -> i32;
+
+    fn cw_cublas_create(
+        workspace_bytes: u64,
+        out_handle: *mut u64,
+        out_workspace: *mut u64,
+    ) -> i32;
+    fn cw_cublas_destroy(handle: u64, workspace: u64) -> i32;
+    fn cw_cublas_gemm_f16(
+        handle: u64,
+        stream: u64,
+        m: i32,
+        n: i32,
+        k: i32,
+        d_a: u64,
+        d_b: u64,
+        d_c: u64,
+    ) -> i32;
+}
+
+/// Converts any non-zero CoreWeir/CUDA/cuBLAS status code into [`CoreWeirError::Cuda`].
+pub fn check_cw(code: i32) -> Result<()> {
+    if code == 0 {
+        return Ok(());
+    }
+    let mut buf = [0u8; 512];
+    // SAFETY: `buf` is a valid writable stack buffer of length `buf.len()`.
+    let _ = unsafe { cw_error_string(code, buf.as_mut_ptr().cast::<c_char>(), buf.len() as i32) };
+    buf[buf.len() - 1] = 0;
+    // SAFETY: `buf` contains a NUL byte.
+    let message = unsafe { CStr::from_ptr(buf.as_ptr().cast::<c_char>()) }
+        .to_string_lossy()
+        .into_owned();
+    Err(CoreWeirError::Cuda { code, message })
+}
+
+/// Zero-cost lifetime-bound borrow of a live non-null CUDA or Green Context stream handle.
+///
+/// Safe Rust code can only obtain a `StreamRef<'a>` by borrowing an active [`CudaStream`],
+/// [`GreenContextSplit`], [`GreenContextNwaySplit`], or `GreenContextPool`, preventing
+/// arbitrary integer-to-pointer casts and use-after-close stream launches.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct StreamRef<'a> {
+    handle: u64,
+    _lt: PhantomData<&'a ()>,
+}
+
+impl<'a> StreamRef<'a> {
+    /// Raw opaque `CUstream` / `cudaStream_t` pointer value (`uint64_t`).
+    pub fn raw(self) -> u64 {
+        self.handle
+    }
+
+    /// Wraps a raw `CUstream` / `cudaStream_t` handle without lifetime tracking.
+    ///
+    /// # Safety
+    /// `handle` must be a valid, live CUDA stream handle on the target device that
+    /// remains undestroyed for the entire lifetime `'a` and is not concurrently
+    /// mutated/destroyed on another thread.
+    pub unsafe fn from_raw_unchecked(handle: u64) -> Self {
+        Self {
+            handle,
+            _lt: PhantomData,
+        }
+    }
+}
+
+/// Returns the number of visible CUDA devices (`Ok(0)` when no NVIDIA GPU is present).
+pub fn device_count() -> Result<i32> {
+    let mut count = 0i32;
+    // SAFETY: `count` is a valid mutable stack integer.
+    check_cw(unsafe { cw_device_count(&mut count) })?;
+    Ok(count)
+}
+
+/// Queries whether `dev_a` can directly access peer memory on `dev_b` via NVLink/PCIe P2P.
+pub fn can_access_peer(dev_a: i32, dev_b: i32) -> Result<bool> {
+    let mut can = 0i32;
+    // SAFETY: `can` is a valid mutable stack integer.
+    check_cw(unsafe { cw_can_access_peer(dev_a, dev_b, &mut can) })?;
+    Ok(can != 0)
+}
+
+/// Sets the calling host thread's active CUDA device (`cudaSetDevice`).
+pub fn set_device(device_index: i32) -> Result<()> {
+    // SAFETY: Sets thread-local active CUDA device ordinal.
+    check_cw(unsafe { cw_set_device(device_index) })
+}
+
+/// Queries the supported `(least_priority, greatest_priority)` stream priority bounds on `device_index`.
+///
+/// Note: CUDA defines numerically smaller values as higher scheduling priority (e.g. `(0, -5)`).
+pub fn stream_priority_range(device_index: i32) -> Result<(i32, i32)> {
+    let mut least = 0i32;
+    let mut greatest = 0i32;
+    // SAFETY: Output pointers are valid stack integers.
+    check_cw(unsafe { cw_stream_priority_range(device_index, &mut least, &mut greatest) })?;
+    Ok((least, greatest))
+}
+
+/// Queries full [`CudaDeviceMeta`] (SM geometry, Green Context & balanced workqueue support,
+/// stream priority bounds, and PCI bus ID) for `device_index`.
+pub fn query_device_meta(device_index: i32) -> Result<CudaDeviceMeta> {
+    let sm_info = query_sm_info_uncached(device_index)?;
+    let mut supports_green_ctx = 0i32;
+    let mut supports_balanced_wq = 0i32;
+    let mut prio_least = 0i32;
+    let mut prio_greatest = 0i32;
+    let mut pci_buf = [0u8; 64];
+
+    // SAFETY: All output pointers and `pci_buf` are valid stack allocations.
+    check_cw(unsafe {
+        cw_query_capabilities(
+            device_index,
+            &mut supports_green_ctx,
+            &mut supports_balanced_wq,
+            &mut prio_least,
+            &mut prio_greatest,
+            pci_buf.as_mut_ptr().cast::<c_char>(),
+            pci_buf.len() as i32,
+        )
+    })?;
+    pci_buf[pci_buf.len() - 1] = 0;
+    // SAFETY: `pci_buf` is NUL-terminated.
+    let pci_bus_id = unsafe { CStr::from_ptr(pci_buf.as_ptr().cast::<c_char>()) }
+        .to_string_lossy()
+        .into_owned();
+
+    Ok(CudaDeviceMeta {
+        device_index,
+        sm_info,
+        pci_bus_id,
+        supports_green_ctx: supports_green_ctx != 0,
+        supports_balanced_wq: supports_balanced_wq != 0,
+        stream_priority_least: prio_least,
+        stream_priority_greatest: prio_greatest,
+    })
+}
+
+/// RAII handle for a non-blocking CUDA stream (`Send + !Sync`).
+pub struct CudaStream {
+    handle: u64,
+    _not_sync: NotSync,
+}
+
+impl CudaStream {
+    /// Creates a `cudaStreamNonBlocking` stream on the active device.
+    pub fn new() -> Result<Self> {
+        let mut handle = 0u64;
+        // SAFETY: `handle` is a valid mutable pointer for the output stream handle.
+        check_cw(unsafe { cw_stream_create(&mut handle) })?;
+        Ok(Self {
+            handle,
+            _not_sync: PhantomData,
+        })
+    }
+
+    /// Creates a `cudaStreamNonBlocking` stream on `device_index` with hardware `priority`
+    /// (Tier-2 scheduling fallback for GPUs without Green Contexts).
+    pub fn new_with_priority(device_index: i32, priority: i32) -> Result<Self> {
+        let mut handle = 0u64;
+        // SAFETY: `handle` is a valid mutable pointer for the output stream handle.
+        check_cw(unsafe {
+            cw_stream_create_with_priority(device_index, priority, &mut handle)
+        })?;
+        Ok(Self {
+            handle,
+            _not_sync: PhantomData,
+        })
+    }
+
+    /// Lifetime-bound [`StreamRef`] for safe kernel launches and event recording.
+    pub fn stream_ref(&self) -> StreamRef<'_> {
+        StreamRef {
+            handle: self.handle,
+            _lt: PhantomData,
+        }
+    }
+
+    /// Raw opaque CUDA stream handle (`uint64_t`) for metadata/FFI inspection.
+    pub fn raw(&self) -> u64 {
+        self.handle
+    }
+
+    /// Synchronizes all work submitted to this stream.
+    pub fn synchronize(&self) -> Result<()> {
+        // SAFETY: `self.handle` is a live CUDA stream owned by `Self`.
+        check_cw(unsafe { cw_stream_synchronize(self.handle) })
+    }
+}
+
+impl<'a> From<&'a CudaStream> for StreamRef<'a> {
+    fn from(stream: &'a CudaStream) -> Self {
+        stream.stream_ref()
+    }
+}
+
+impl Drop for CudaStream {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            // SAFETY: Destroys stream once on drop.
+            unsafe {
+                let _ = cw_stream_destroy(self.handle);
+            }
+            self.handle = 0;
+        }
+    }
+}
+
+/// RAII handle for a CUDA event (`Send + !Sync`).
+pub struct CudaEvent {
+    handle: u64,
+    _not_sync: NotSync,
+}
+
+impl CudaEvent {
+    /// Creates a CUDA event (`enable_timing = false` disables timing overhead for ring polling).
+    pub fn new(enable_timing: bool) -> Result<Self> {
+        let mut handle = 0u64;
+        // SAFETY: `handle` is a valid mutable pointer for the output event handle.
+        check_cw(unsafe { cw_event_create(i32::from(enable_timing), &mut handle) })?;
+        Ok(Self {
+            handle,
+            _not_sync: PhantomData,
+        })
+    }
+
+    /// Raw opaque CUDA event handle.
+    pub fn raw(&self) -> u64 {
+        self.handle
+    }
+
+    /// Records the event on `stream`.
+    pub fn record(&self, stream: StreamRef<'_>) -> Result<()> {
+        // SAFETY: `self.handle` is a live CUDA event and `stream` borrows a live CUDA stream.
+        check_cw(unsafe { cw_event_record(self.handle, stream.raw()) })
+    }
+
+    /// Non-blocking completion check (`Ok(true)` when completed).
+    pub fn query(&self) -> Result<bool> {
+        let mut ready = 0i32;
+        // SAFETY: `self.handle` is valid and `ready` is writable.
+        check_cw(unsafe { cw_event_query(self.handle, &mut ready) })?;
+        Ok(ready != 0)
+    }
+
+    /// Blocks the calling host thread until the event completes.
+    pub fn synchronize(&self) -> Result<()> {
+        // SAFETY: `self.handle` is a live CUDA event.
+        check_cw(unsafe { cw_event_synchronize(self.handle) })
+    }
+
+    /// Computes elapsed GPU time in milliseconds from `self` (start) to `end`.
+    pub fn elapsed_ms(&self, end: &CudaEvent) -> Result<f32> {
+        let mut ms = 0.0f32;
+        // SAFETY: Both event handles are live CUDA events.
+        check_cw(unsafe { cw_event_elapsed_ms(self.handle, end.handle, &mut ms) })?;
+        Ok(ms)
+    }
+}
+
+impl Drop for CudaEvent {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            // SAFETY: Destroys event once on drop.
+            unsafe {
+                let _ = cw_event_destroy(self.handle);
+            }
+            self.handle = 0;
+        }
+    }
+}
+
+/// RAII device memory buffer allocated via `cudaMalloc` (`Send + !Sync`).
+pub struct CudaBuffer {
+    ptr: u64,
+    bytes: u64,
+    device_index: i32,
+    _not_sync: NotSync,
+}
+
+impl CudaBuffer {
+    /// Allocates `bytes` bytes on the active CUDA device (`bytes > 0`).
+    pub fn malloc_bytes(bytes: u64) -> Result<Self> {
+        let mut dev = 0i32;
+        // SAFETY: `dev` is a valid stack integer.
+        check_cw(unsafe { cw_current_device(&mut dev) })?;
+        let mut ptr = 0u64;
+        // SAFETY: `ptr` is a valid output pointer.
+        check_cw(unsafe { cw_malloc(bytes, &mut ptr) })?;
+        Ok(Self {
+            ptr,
+            bytes,
+            device_index: dev,
+            _not_sync: PhantomData,
+        })
+    }
+
+    /// Allocates device memory for `len` `f32` elements.
+    pub fn alloc_f32(len: usize) -> Result<Self> {
+        let bytes = (len as u64)
+            .checked_mul(std::mem::size_of::<f32>() as u64)
+            .ok_or_else(|| CoreWeirError::Cuda {
+                code: -1,
+                message: "alloc_f32 byte count overflow".to_string(),
+            })?;
+        Self::malloc_bytes(bytes)
+    }
+
+    /// Allocates device memory for `len` IEEE-754 `f16` elements (`u16` storage).
+    pub fn alloc_f16(len: usize) -> Result<Self> {
+        let bytes = (len as u64)
+            .checked_mul(2)
+            .ok_or_else(|| CoreWeirError::Cuda {
+                code: -1,
+                message: "alloc_f16 byte count overflow".to_string(),
+            })?;
+        Self::malloc_bytes(bytes)
+    }
+
+    /// Allocates device memory for `len` `i32` elements.
+    pub fn alloc_i32(len: usize) -> Result<Self> {
+        let bytes = (len as u64)
+            .checked_mul(std::mem::size_of::<i32>() as u64)
+            .ok_or_else(|| CoreWeirError::Cuda {
+                code: -1,
+                message: "alloc_i32 byte count overflow".to_string(),
+            })?;
+        Self::malloc_bytes(bytes)
+    }
+
+    /// Raw CUDA device pointer (`uint64_t`).
+    pub fn ptr(&self) -> u64 {
+        self.ptr
+    }
+
+    /// Allocation size in bytes.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Device ordinal on which this buffer was allocated.
+    pub fn device_index(&self) -> i32 {
+        self.device_index
+    }
+
+    /// Copies a plain-old-data (`CudaPod`) host slice to the start of this device buffer.
+    pub fn copy_from_slice_h2d<T: CudaPod>(&mut self, src: &[T]) -> Result<()> {
+        let copy_bytes = std::mem::size_of_val(src) as u64;
+        if copy_bytes > self.bytes {
+            return Err(CoreWeirError::Cuda {
+                code: -4,
+                message: format!(
+                    "H2D copy of {copy_bytes} bytes exceeds buffer size {} bytes",
+                    self.bytes
+                ),
+            });
+        }
+        // SAFETY: Ensures active CUDA device matches buffer owner before H2D copy.
+        check_cw(unsafe { cw_set_device(self.device_index) })?;
+        // SAFETY: `self.ptr` owns at least `copy_bytes` on device and `src` is a valid Pod slice.
+        check_cw(unsafe { cw_memcpy_h2d(self.ptr, src.as_ptr().cast(), copy_bytes) })
+    }
+
+    /// Copies device bytes from the start of this buffer into a plain-old-data (`CudaPod`) `dst`.
+    pub fn copy_to_slice_d2h<T: CudaPod>(&self, dst: &mut [T]) -> Result<()> {
+        let copy_bytes = std::mem::size_of_val(dst) as u64;
+        if copy_bytes > self.bytes {
+            return Err(CoreWeirError::Cuda {
+                code: -4,
+                message: format!(
+                    "D2H copy of {copy_bytes} bytes exceeds buffer size {} bytes",
+                    self.bytes
+                ),
+            });
+        }
+        // SAFETY: Ensures active CUDA device matches buffer owner before D2H copy.
+        check_cw(unsafe { cw_set_device(self.device_index) })?;
+        // SAFETY: `self.ptr` owns at least `copy_bytes` on device and `dst` is a valid writable `CudaPod` slice.
+        check_cw(unsafe { cw_memcpy_d2h(dst.as_mut_ptr().cast(), self.ptr, copy_bytes) })
+    }
+
+    /// Fills `count` `i32` elements with `val` synchronously.
+    pub fn memset_i32(&mut self, val: i32, count: i32) -> Result<()> {
+        if count < 0 || (count as u64) * 4 > self.bytes {
+            return Err(CoreWeirError::Cuda {
+                code: -1,
+                message: format!(
+                    "memset_i32 count {count} out of range for {} bytes",
+                    self.bytes
+                ),
+            });
+        }
+        // SAFETY: Ensures active CUDA device matches buffer owner before memset/launch.
+        check_cw(unsafe { cw_set_device(self.device_index) })?;
+        // SAFETY: `self.ptr` is device-allocated and bounds-checked above.
+        check_cw(unsafe { cw_memset_i32(self.ptr, val, count) })
+    }
+
+    /// Deterministic zero-mean bounded `f32` fill in `[-0.5, 0.5]` on `stream`.
+    pub fn fill_f32(&mut self, stream: StreamRef<'_>, n: i32, seed: u64) -> Result<()> {
+        if n <= 0 || (n as u64) * 4 > self.bytes {
+            return Err(CoreWeirError::Cuda {
+                code: -1,
+                message: format!("fill_f32 n={n} out of range for {} bytes", self.bytes),
+            });
+        }
+        // SAFETY: Ensures active CUDA device matches buffer owner.
+        check_cw(unsafe { cw_set_device(self.device_index) })?;
+        // SAFETY: `stream` borrows a live stream and `self.ptr` bounds are checked above.
+        check_cw(unsafe { cw_launch_fill_f32(stream.raw(), self.ptr, n, seed) })
+    }
+
+    /// Deterministic zero-mean bounded `f16` fill in `[-half_range, half_range]` on `stream`.
+    pub fn fill_f16(
+        &mut self,
+        stream: StreamRef<'_>,
+        n: i32,
+        seed: u64,
+        half_range: f32,
+    ) -> Result<()> {
+        if n <= 0 || (n as u64) * 2 > self.bytes {
+            return Err(CoreWeirError::Cuda {
+                code: -1,
+                message: format!("fill_f16 n={n} out of range for {} bytes", self.bytes),
+            });
+        }
+        // SAFETY: Ensures active CUDA device matches buffer owner.
+        check_cw(unsafe { cw_set_device(self.device_index) })?;
+        // SAFETY: `stream` borrows a live stream and `self.ptr` bounds are checked above.
+        check_cw(unsafe { cw_launch_fill_f16(stream.raw(), self.ptr, n, seed, half_range) })
+    }
+}
+
+impl Drop for CudaBuffer {
+    fn drop(&mut self) {
+        if self.ptr != 0 {
+            // SAFETY: Selects owning device and frees device pointer once on drop.
+            unsafe {
+                let _ = cw_set_device(self.device_index);
+                let _ = cw_free(self.ptr);
+            }
+            self.ptr = 0;
+        }
+    }
+}
+
+/// RAII handle for an instantiated CUDA executable graph (`CUgraphExec`, `Send + !Sync`).
+pub struct CudaGraphExec {
+    handle: u64,
+    device_index: i32,
+    closed: bool,
+    _not_sync: NotSync,
+}
+
+impl CudaGraphExec {
+    /// Captures `kernel_probe_smids` on `stream` and instantiates a reusable executable graph.
+    pub fn capture_probe_smids(
+        stream: StreamRef<'_>,
+        smids: &mut CudaBuffer,
+        num_blocks: i32,
+        spin_cycles: u64,
+    ) -> Result<Self> {
+        if num_blocks <= 0 || (num_blocks as u64) * 4 > smids.bytes() {
+            return Err(CoreWeirError::Cuda {
+                code: -4,
+                message: format!(
+                    "capture_probe_smids buffer too small or invalid num_blocks={num_blocks} (bytes={})",
+                    smids.bytes()
+                ),
+            });
+        }
+        // SAFETY: Ensures active CUDA device matches buffer owner before stream capture.
+        check_cw(unsafe { cw_set_device(smids.device_index()) })?;
+        let mut handle = 0u64;
+        // SAFETY: `stream` borrows a live CUDA stream, `smids` owns at least `num_blocks * 4`
+        // bytes on device, and `handle` is a valid mutable stack pointer.
+        check_cw(unsafe {
+            cw_graph_capture_probe_smids(
+                stream.raw(),
+                smids.ptr(),
+                num_blocks,
+                num_blocks,
+                spin_cycles,
+                &mut handle,
+            )
+        })?;
+        Ok(Self {
+            handle,
+            device_index: smids.device_index(),
+            closed: false,
+            _not_sync: PhantomData,
+        })
+    }
+
+    /// Raw opaque `CUgraphExec` handle (`0` after `close()`).
+    pub fn raw(&self) -> u64 {
+        self.handle
+    }
+
+    /// Returns `true` if [`Self::close`] has already been called.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Enqueues this executable graph onto `stream`.
+    pub fn launch(&self, stream: StreamRef<'_>) -> Result<()> {
+        if self.closed || self.handle == 0 {
+            return Err(CoreWeirError::Cuda {
+                code: -1,
+                message: "CudaGraphExec is closed".to_string(),
+            });
+        }
+        // SAFETY: `self.handle` is a live `CUgraphExec` and `stream` borrows a live CUDA stream.
+        check_cw(unsafe { cw_graph_launch(self.handle, stream.raw()) })
+    }
+
+    /// Destroys the underlying `CUgraphExec` handle and zeroes it.
+    pub fn close(&mut self) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        let handle = std::mem::replace(&mut self.handle, 0);
+        // SAFETY: Ensures owning device is active and destroys `CUgraphExec` once.
+        unsafe {
+            let _ = cw_set_device(self.device_index);
+        }
+        check_cw(unsafe { cw_graph_exec_destroy(handle) })
+    }
+}
+
+impl Drop for CudaGraphExec {
+    fn drop(&mut self) {
+        if !self.closed {
+            let _ = self.close();
+        }
+    }
+}
+
+/// Dedicated per-stream cuBLAS context + pre-allocated workspace (`Send + !Sync`).
+pub struct CublasGemm {
+    handle: u64,
+    workspace: u64,
+    _not_sync: NotSync,
+}
+
+impl CublasGemm {
+    /// Creates a dedicated cuBLAS context and pre-allocates `workspace_bytes` on the active device.
+    pub fn new(workspace_bytes: u64) -> Result<Self> {
+        let mut handle = 0u64;
+        let mut workspace = 0u64;
+        // SAFETY: Output pointers are valid stack references.
+        check_cw(unsafe { cw_cublas_create(workspace_bytes, &mut handle, &mut workspace) })?;
+        Ok(Self {
+            handle,
+            workspace,
+            _not_sync: PhantomData,
+        })
+    }
+
+    /// Executes row-major `C[m,n] = A[m,k] * B[k,n]` in FP16 with FP32 Tensor Core accumulation.
+    ///
+    /// Takes `&mut self` because `cublasSetStream` + `cublasSetWorkspace` mutate the underlying
+    /// cuBLAS context, and `c: &mut CudaBuffer` so `C` cannot alias `A` or `B` in safe Rust.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_f16(
+        &mut self,
+        stream: StreamRef<'_>,
+        m: i32,
+        n: i32,
+        k: i32,
+        a: &CudaBuffer,
+        b: &CudaBuffer,
+        c: &mut CudaBuffer,
+    ) -> Result<()> {
+        if m <= 0 || n <= 0 || k <= 0 {
+            return Err(CoreWeirError::Cuda {
+                code: -1,
+                message: format!("gemm_f16 dimensions must be positive (m={m}, n={n}, k={k})"),
+            });
+        }
+        let need_a = (m as u64) * (k as u64) * 2;
+        let need_b = (k as u64) * (n as u64) * 2;
+        let need_c = (m as u64) * (n as u64) * 2;
+        if a.bytes() < need_a || b.bytes() < need_b || c.bytes() < need_c {
+            return Err(CoreWeirError::Cuda {
+                code: -4,
+                message: format!(
+                    "gemm_f16 buffer too small (need A={need_a}, B={need_b}, C={need_c}; got {}, {}, {})",
+                    a.bytes(),
+                    b.bytes(),
+                    c.bytes()
+                ),
+            });
+        }
+        // SAFETY: Exclusive `&mut self`, live `stream`, and validated non-aliasing buffer bounds.
+        check_cw(unsafe {
+            cw_cublas_gemm_f16(
+                self.handle,
+                stream.raw(),
+                m,
+                n,
+                k,
+                a.ptr(),
+                b.ptr(),
+                c.ptr(),
+            )
+        })
+    }
+}
+
+impl Drop for CublasGemm {
+    fn drop(&mut self) {
+        if self.handle != 0 || self.workspace != 0 {
+            // SAFETY: Destroys context and frees workspace once on drop.
+            unsafe {
+                let _ = cw_cublas_destroy(self.handle, self.workspace);
+            }
+            self.handle = 0;
+            self.workspace = 0;
+        }
+    }
+}
+
+/// RAII handle for two hardware-isolated CUDA Green Context SM partitions (`Send + !Sync`).
+pub struct GreenContextSplit {
+    urgent_sms: i32,
+    background_sms: i32,
+    gctx_urgent: u64,
+    stream_urgent: u64,
+    gctx_bg: u64,
+    stream_bg: u64,
+    closed: bool,
+    _not_sync: NotSync,
+}
+
+impl GreenContextSplit {
+    /// Returns `true` if [`Self::close`] has already been called.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// SMs assigned to the urgent partition (`0` after `close()`).
+    pub fn urgent_sms(&self) -> i32 {
+        self.urgent_sms
+    }
+
+    /// Remainder SMs assigned to the background partition (`0` after `close()`).
+    pub fn background_sms(&self) -> i32 {
+        self.background_sms
+    }
+
+    /// Raw urgent CUDA stream handle (`0` after `close()`).
+    pub fn urgent_stream(&self) -> u64 {
+        self.stream_urgent
+    }
+
+    /// Raw background CUDA stream handle (`0` after `close()`).
+    pub fn background_stream(&self) -> u64 {
+        self.stream_bg
+    }
+
+    /// Lifetime-bound borrow of the urgent Green Context stream (`Err` if closed).
+    pub fn urgent_stream_ref(&self) -> Result<StreamRef<'_>> {
+        if self.closed || self.stream_urgent == 0 {
+            return Err(CoreWeirError::Cuda {
+                code: -1,
+                message: "GreenContextSplit is closed; urgent stream unavailable".to_string(),
+            });
+        }
+        Ok(StreamRef {
+            handle: self.stream_urgent,
+            _lt: PhantomData,
+        })
+    }
+
+    /// Lifetime-bound borrow of the background Green Context stream (`Err` if closed).
+    pub fn background_stream_ref(&self) -> Result<StreamRef<'_>> {
+        if self.closed || self.stream_bg == 0 {
+            return Err(CoreWeirError::Cuda {
+                code: -1,
+                message: "GreenContextSplit is closed; background stream unavailable".to_string(),
+            });
+        }
+        Ok(StreamRef {
+            handle: self.stream_bg,
+            _lt: PhantomData,
+        })
+    }
+
+    /// Explicitly synchronizes both Green Context streams, destroys handles, and zeroes all fields.
+    pub fn close(&mut self) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        let g_u = std::mem::replace(&mut self.gctx_urgent, 0);
+        let s_u = std::mem::replace(&mut self.stream_urgent, 0);
+        let g_b = std::mem::replace(&mut self.gctx_bg, 0);
+        let s_b = std::mem::replace(&mut self.stream_bg, 0);
+        self.urgent_sms = 0;
+        self.background_sms = 0;
+
+        // SAFETY: Synchronizes both Green Context streams before destroying streams & contexts.
+        check_cw(unsafe { cw_destroy_green_split(g_u, s_u, g_b, s_b) })
+    }
+}
+
+impl Drop for GreenContextSplit {
+    fn drop(&mut self) {
+        if !self.closed {
+            let _ = self.close();
+        }
+    }
+}
+
+/// RAII handle for `k` (`2 <= k <= 8`) disjoint hardware CUDA Green Context SM partitions (`Send + !Sync`).
+pub struct GreenContextNwaySplit {
+    sm_counts: Vec<i32>,
+    gctxs: Vec<u64>,
+    streams: Vec<u64>,
+    closed: bool,
+    _not_sync: NotSync,
+}
+
+impl GreenContextNwaySplit {
+    /// Returns `true` if [`Self::close`] has already been called.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Number of disjoint Green Context partitions in this split (`0` after `close()`).
+    pub fn partition_count(&self) -> usize {
+        self.sm_counts.len()
+    }
+
+    /// Actual hardware SM count assigned to each partition (`len == partition_count()`).
+    pub fn sm_counts(&self) -> &[i32] {
+        &self.sm_counts
+    }
+
+    /// Raw non-blocking CUDA stream handles bound to each partition (`empty` after `close()`).
+    pub fn streams(&self) -> &[u64] {
+        &self.streams
+    }
+
+    /// Returns the raw stream handle for `index`, if open and in bounds.
+    pub fn stream(&self, index: usize) -> Option<u64> {
+        self.streams.get(index).copied()
+    }
+
+    /// Lifetime-bound borrow of partition `index`'s CUDA stream (`Err` if closed or out of bounds).
+    pub fn stream_ref(&self, index: usize) -> Result<StreamRef<'_>> {
+        if self.closed {
+            return Err(CoreWeirError::Cuda {
+                code: -1,
+                message: "GreenContextNwaySplit is closed".to_string(),
+            });
+        }
+        let handle = self
+            .streams
+            .get(index)
+            .copied()
+            .filter(|&h| h != 0)
+            .ok_or_else(|| CoreWeirError::Cuda {
+                code: -1,
+                message: format!(
+                    "Partition stream index {index} out of bounds (0..{})",
+                    self.streams.len()
+                ),
+            })?;
+        Ok(StreamRef {
+            handle,
+            _lt: PhantomData,
+        })
+    }
+
+    /// Synchronizes every partition stream, destroys all handles, and clears stored state.
+    pub fn close(&mut self) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        let mut gctxs = std::mem::take(&mut self.gctxs);
+        let mut streams = std::mem::take(&mut self.streams);
+        self.sm_counts.clear();
+
+        // SAFETY: `gctxs` and `streams` have equal length `<= MAX_GREEN_PARTITIONS`.
+        let res = check_cw(unsafe {
+            cw_destroy_green_n_split(gctxs.len() as i32, gctxs.as_ptr(), streams.as_ptr())
+        });
+        gctxs.fill(0);
+        streams.fill(0);
+        res
+    }
+}
+
+impl Drop for GreenContextNwaySplit {
+    fn drop(&mut self) {
+        if !self.closed {
+            let _ = self.close();
+        }
+    }
+}
+
+/// Native CUDA silicon controller caching device SM info and launching multi-arch kernels (`Send + !Sync`).
+pub struct SiliconController {
+    device_index: i32,
+    sm_info: DeviceSmInfo,
+    _not_sync: NotSync,
+}
+
+impl SiliconController {
+    /// Initializes CUDA on `device_index` once and caches [`DeviceSmInfo`].
+    pub fn new(device_index: i32) -> Result<Self> {
+        // SAFETY: Initializes CUDA driver/runtime primary context on `device_index`.
+        check_cw(unsafe { cw_init_device(device_index) })?;
+        let sm_info = query_sm_info_uncached(device_index)?;
+        Ok(Self {
+            device_index,
+            sm_info,
+            _not_sync: PhantomData,
+        })
+    }
+
+    /// Ensures the calling host thread's active CUDA device is `self.device_index`.
+    pub fn bind_device(&self) -> Result<()> {
+        // SAFETY: Calls `cudaSetDevice(self.device_index)`.
+        check_cw(unsafe { cw_set_device(self.device_index) })
+    }
+
+    /// Device index controlled by this instance.
+    pub fn device_index(&self) -> i32 {
+        self.device_index
+    }
+
+    /// Cached device SM partitioning and memory metadata.
+    pub fn sm_info(&self) -> &DeviceSmInfo {
+        &self.sm_info
+    }
+
+    /// Queries full [`CudaDeviceMeta`] for this controller's device.
+    pub fn query_meta(&self) -> Result<CudaDeviceMeta> {
+        query_device_meta(self.device_index)
+    }
+
+    /// Creates a 2-way hardware Green Context SM split with optional balanced workqueue isolation.
+    pub fn create_split(
+        &self,
+        urgent_min_sms: i32,
+        ignore_coscheduling: bool,
+        enable_balanced_wq: bool,
+        snapshot: Option<&GpuSnapshot>,
+        enforce_safety: bool,
+    ) -> Result<GreenContextSplit> {
+        if enforce_safety {
+            let verdict = evaluate_split_safety(
+                &self.sm_info,
+                urgent_min_sms,
+                snapshot,
+                ignore_coscheduling,
+                8.0,
+                true,
+            );
+            if !verdict.passed {
+                return Err(CoreWeirError::Cuda {
+                    code: -3,
+                    message: format!(
+                        "Silicon safety check rejected SM split: {}",
+                        verdict.reasons.join("; ")
+                    ),
+                });
+            }
+        }
+
+        let mut u_sms = 0i32;
+        let mut b_sms = 0i32;
+        let mut g_u = 0u64;
+        let mut s_u = 0u64;
+        let mut g_b = 0u64;
+        let mut s_b = 0u64;
+
+        // SAFETY: All output pointers are valid mutable stack references.
+        check_cw(unsafe {
+            cw_create_green_split(
+                self.device_index,
+                urgent_min_sms,
+                i32::from(ignore_coscheduling),
+                i32::from(enable_balanced_wq),
+                &mut u_sms,
+                &mut b_sms,
+                &mut g_u,
+                &mut s_u,
+                &mut g_b,
+                &mut s_b,
+            )
+        })?;
+
+        Ok(GreenContextSplit {
+            urgent_sms: u_sms,
+            background_sms: b_sms,
+            gctx_urgent: g_u,
+            stream_urgent: s_u,
+            gctx_bg: g_b,
+            stream_bg: s_b,
+            closed: false,
+            _not_sync: PhantomData,
+        })
+    }
+
+    /// Creates an N-way (`2 <= k <= 8`) hardware Green Context SM split.
+    pub fn create_nway_split(
+        &self,
+        min_sms_per_partition: &[i32],
+        ignore_coscheduling: bool,
+        enable_balanced_wq: bool,
+        snapshot: Option<&GpuSnapshot>,
+        enforce_safety: bool,
+    ) -> Result<GreenContextNwaySplit> {
+        let k = min_sms_per_partition.len();
+        if !(2..=MAX_GREEN_PARTITIONS).contains(&k) {
+            return Err(CoreWeirError::Cuda {
+                code: -1,
+                message: format!(
+                    "create_nway_split requires 2..={MAX_GREEN_PARTITIONS} partitions, got {k}"
+                ),
+            });
+        }
+        if enforce_safety {
+            let verdict = evaluate_nway_split_safety(
+                &self.sm_info,
+                min_sms_per_partition,
+                snapshot,
+                ignore_coscheduling,
+                8.0,
+                true,
+            );
+            if !verdict.passed {
+                return Err(CoreWeirError::Cuda {
+                    code: -3,
+                    message: format!(
+                        "Silicon safety check rejected N-way SM split: {}",
+                        verdict.reasons.join("; ")
+                    ),
+                });
+            }
+        }
+
+        let mut actual_sms = vec![0i32; k];
+        let mut gctxs = vec![0u64; k];
+        let mut streams = vec![0u64; k];
+
+        // SAFETY: Input and output slices all have length `k` (`2 <= k <= MAX_GREEN_PARTITIONS`).
+        check_cw(unsafe {
+            cw_create_green_n_split(
+                self.device_index,
+                min_sms_per_partition.as_ptr(),
+                k as i32,
+                i32::from(ignore_coscheduling),
+                i32::from(enable_balanced_wq),
+                actual_sms.as_mut_ptr(),
+                gctxs.as_mut_ptr(),
+                streams.as_mut_ptr(),
+            )
+        })?;
+
+        Ok(GreenContextNwaySplit {
+            sm_counts: actual_sms,
+            gctxs,
+            streams,
+            closed: false,
+            _not_sync: PhantomData,
+        })
+    }
+
+    /// Launches `num_blocks` single-warp probes on `stream` and returns observed `%smid`s.
+    ///
+    /// Returns an error if any block reports `-1` (intra-kernel SM migration or unlaunched slot).
+    pub fn probe_sm_ids(
+        &self,
+        stream: StreamRef<'_>,
+        num_blocks: i32,
+        spin_cycles: u64,
+    ) -> Result<BTreeSet<i32>> {
+        if num_blocks <= 0 {
+            return Err(CoreWeirError::Cuda {
+                code: -1,
+                message: format!("num_blocks must be positive, got {num_blocks}"),
+            });
+        }
+        self.bind_device()?;
+        let mut buf = CudaBuffer::alloc_i32(num_blocks as usize)?;
+        buf.memset_i32(-1, num_blocks)?;
+        // SAFETY: `stream` borrows a live stream and `buf` holds `num_blocks` `i32` slots.
+        check_cw(unsafe {
+            cw_launch_probe_smids(
+                stream.raw(),
+                buf.ptr(),
+                num_blocks,
+                num_blocks,
+                spin_cycles,
+            )
+        })?;
+        self.stream_synchronize(stream)?;
+
+        let mut host = vec![-1i32; num_blocks as usize];
+        buf.copy_to_slice_d2h(&mut host)?;
+
+        let mut smids = BTreeSet::new();
+        for (block_idx, &smid) in host.iter().enumerate() {
+            if smid < 0 {
+                return Err(CoreWeirError::Cuda {
+                    code: -3,
+                    message: format!(
+                        "SM probe block {block_idx} reported -1 (intra-kernel SM migration or incomplete execution)"
+                    ),
+                });
+            }
+            smids.insert(smid);
+        }
+        Ok(smids)
+    }
+
+    /// Concurrently launches `%smid` probes across all `k` streams of `split`, verifies
+    /// zero intra-kernel SM migration, and enforces pairwise SM disjointness across partitions.
+    pub fn probe_nway_sm_ids(
+        &self,
+        split: &GreenContextNwaySplit,
+        num_blocks: i32,
+        spin_cycles: u64,
+    ) -> Result<Vec<BTreeSet<i32>>> {
+        if split.is_closed() {
+            return Err(CoreWeirError::Cuda {
+                code: -1,
+                message: "probe_nway_sm_ids rejected closed GreenContextNwaySplit".to_string(),
+            });
+        }
+        let k = split.partition_count();
+        if k < 2 {
+            return Err(CoreWeirError::Cuda {
+                code: -1,
+                message: "probe_nway_sm_ids requires an active N-way split".to_string(),
+            });
+        }
+        if num_blocks <= 0 {
+            return Err(CoreWeirError::Cuda {
+                code: -1,
+                message: format!("num_blocks must be positive, got {num_blocks}"),
+            });
+        }
+
+        self.bind_device()?;
+        let mut bufs = Vec::with_capacity(k);
+        for _ in 0..k {
+            let mut buf = CudaBuffer::alloc_i32(num_blocks as usize)?;
+            buf.memset_i32(-1, num_blocks)?;
+            bufs.push(buf);
+        }
+
+        // Launch all k partition probes concurrently before synchronizing so active
+        // blocks occupy their respective Green Contexts simultaneously on silicon.
+        for (i, buf) in bufs.iter().enumerate() {
+            let s_ref = split.stream_ref(i)?;
+            // SAFETY: `s_ref` borrows `split` and `buf` owns `num_blocks` `i32` slots.
+            check_cw(unsafe {
+                cw_launch_probe_smids(
+                    s_ref.raw(),
+                    buf.ptr(),
+                    num_blocks,
+                    num_blocks,
+                    spin_cycles,
+                )
+            })?;
+        }
+        for i in 0..k {
+            self.stream_synchronize(split.stream_ref(i)?)?;
+        }
+
+        let mut sets = Vec::with_capacity(k);
+        let mut host = vec![-1i32; num_blocks as usize];
+        for (part_idx, buf) in bufs.iter().enumerate() {
+            buf.copy_to_slice_d2h(&mut host)?;
+            let mut smids = BTreeSet::new();
+            for (block_idx, &smid) in host.iter().enumerate() {
+                if smid < 0 {
+                    return Err(CoreWeirError::Cuda {
+                        code: -3,
+                        message: format!(
+                            "Partition {part_idx} SM probe block {block_idx} reported -1 (SM migration or incomplete execution)"
+                        ),
+                    });
+                }
+                smids.insert(smid);
+            }
+            let cap = split.sm_counts()[part_idx] as usize;
+            if smids.len() > cap {
+                return Err(CoreWeirError::Cuda {
+                    code: -3,
+                    message: format!(
+                        "Partition {part_idx} observed {} distinct SMs exceeding allocated {} SMs",
+                        smids.len(),
+                        cap
+                    ),
+                });
+            }
+            sets.push(smids);
+        }
+
+        for i in 0..k {
+            for j in (i + 1)..k {
+                if !sets[i].is_disjoint(&sets[j]) {
+                    return Err(CoreWeirError::Cuda {
+                        code: -3,
+                        message: format!(
+                            "Partitions {i} and {j} share hardware SMs ({:?} vs {:?})",
+                            sets[i], sets[j]
+                        ),
+                    });
+                }
+            }
+        }
+
+        Ok(sets)
+    }
+
+    /// Launches the compute-bound FP32 FMA kernel on `stream`.
+    pub fn launch_fma_compute(
+        &self,
+        stream: StreamRef<'_>,
+        out: &mut CudaBuffer,
+        n: i32,
+        iters: i32,
+        num_blocks: i32,
+    ) -> Result<()> {
+        if n <= 0 || (n as u64) * 4 > out.bytes() {
+            return Err(CoreWeirError::Cuda {
+                code: -4,
+                message: format!("fma_compute buffer too small for n={n}"),
+            });
+        }
+        self.bind_device()?;
+        // SAFETY: `stream` is live and pointer/bounds are validated above.
+        check_cw(unsafe { cw_launch_fma_compute(stream.raw(), out.ptr(), n, iters, num_blocks) })
+    }
+
+    /// Launches the `float4` streaming triad kernel (`c = a + alpha * b`) on `stream`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_stream_triad(
+        &self,
+        stream: StreamRef<'_>,
+        a: &CudaBuffer,
+        b: &CudaBuffer,
+        c: &mut CudaBuffer,
+        alpha: f32,
+        n_vec4: i32,
+        num_blocks: i32,
+    ) -> Result<()> {
+        let need_bytes = (n_vec4.max(0) as u64) * 16;
+        if n_vec4 <= 0
+            || a.bytes() < need_bytes
+            || b.bytes() < need_bytes
+            || c.bytes() < need_bytes
+        {
+            return Err(CoreWeirError::Cuda {
+                code: -4,
+                message: format!("stream_triad buffer too small for n_vec4={n_vec4}"),
+            });
+        }
+        self.bind_device()?;
+        // SAFETY: `stream` is live; pointers, alignment, and dimensions validated in C ABI and above.
+        check_cw(unsafe {
+            cw_launch_stream_triad(
+                stream.raw(),
+                a.ptr(),
+                b.ptr(),
+                c.ptr(),
+                alpha,
+                n_vec4,
+                num_blocks,
+            )
+        })
+    }
+
+    /// Launches the cooperative DRAM-throttled `float4` streaming triad kernel on `stream`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_stream_triad_throttled(
+        &self,
+        stream: StreamRef<'_>,
+        a: &CudaBuffer,
+        b: &CudaBuffer,
+        c: &mut CudaBuffer,
+        alpha: f32,
+        n_vec4: i32,
+        num_blocks: i32,
+        flag: &CudaBuffer,
+        throttle_ns: u32,
+        check_stride: i32,
+    ) -> Result<()> {
+        let need_bytes = (n_vec4.max(0) as u64) * 16;
+        if n_vec4 <= 0
+            || a.bytes() < need_bytes
+            || b.bytes() < need_bytes
+            || c.bytes() < need_bytes
+            || flag.bytes() < 4
+        {
+            return Err(CoreWeirError::Cuda {
+                code: -4,
+                message: format!("stream_triad_throttled buffer too small for n_vec4={n_vec4}"),
+            });
+        }
+        self.bind_device()?;
+        // SAFETY: `stream` is live; pointers, alignment, and bounds validated above and in C ABI.
+        check_cw(unsafe {
+            cw_launch_stream_triad_throttled(
+                stream.raw(),
+                a.ptr(),
+                b.ptr(),
+                c.ptr(),
+                alpha,
+                n_vec4,
+                num_blocks,
+                flag.ptr(),
+                throttle_ns,
+                check_stride,
+            )
+        })
+    }
+
+    /// Writes an `i32` flag on `stream` (L2-visible via `__threadfence`).
+    pub fn launch_set_flag(
+        &self,
+        stream: StreamRef<'_>,
+        flag: &mut CudaBuffer,
+        value: i32,
+    ) -> Result<()> {
+        if flag.bytes() < 4 {
+            return Err(CoreWeirError::Cuda {
+                code: -4,
+                message: format!("launch_set_flag requires >= 4 bytes, got {}", flag.bytes()),
+            });
+        }
+        self.bind_device()?;
+        // SAFETY: `stream` is live and `flag` owns at least 4 bytes on device.
+        check_cw(unsafe { cw_launch_set_flag(stream.raw(), flag.ptr(), value) })
+    }
+
+    /// Queries `(max_persisting_l2_bytes, max_access_policy_window_bytes)` for this device.
+    pub fn query_max_persisting_l2_bytes(&self) -> Result<(i32, i32)> {
+        let mut max_persist = 0i32;
+        let mut max_window = 0i32;
+        // SAFETY: Output pointers are valid stack integers.
+        check_cw(unsafe {
+            cw_query_max_persisting_l2_bytes(
+                self.device_index,
+                &mut max_persist,
+                &mut max_window,
+            )
+        })?;
+        Ok((max_persist, max_window))
+    }
+
+    /// Sets `CU_LIMIT_PERSISTING_L2_CACHE_SIZE` on this controller's active CUDA context (`0` to release).
+    pub fn set_persisting_l2_limit(&self, bytes: u64) -> Result<()> {
+        self.bind_device()?;
+        // SAFETY: Active CUDA context is bound to this thread above.
+        check_cw(unsafe { cw_set_persisting_l2_limit(bytes) })
+    }
+
+    /// Applies `CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW` to `stream` (`num_bytes == 0` resets).
+    pub fn stream_set_l2_access_policy(
+        &self,
+        stream: StreamRef<'_>,
+        base_ptr: u64,
+        num_bytes: u64,
+        hit_ratio: f32,
+        hit_prop: i32,
+        miss_prop: i32,
+    ) -> Result<()> {
+        self.bind_device()?;
+        // SAFETY: `stream` borrows a live CUDA stream and arguments are validated in C ABI.
+        check_cw(unsafe {
+            cw_stream_set_l2_access_policy(
+                stream.raw(),
+                base_ptr,
+                num_bytes,
+                hit_ratio,
+                hit_prop,
+                miss_prop,
+            )
+        })
+    }
+
+    /// Captures `kernel_probe_smids` on `stream` and instantiates a reusable [`CudaGraphExec`].
+    pub fn graph_capture_probe_smids(
+        &self,
+        stream: StreamRef<'_>,
+        smids: &mut CudaBuffer,
+        num_blocks: i32,
+        spin_cycles: u64,
+    ) -> Result<CudaGraphExec> {
+        self.bind_device()?;
+        CudaGraphExec::capture_probe_smids(stream, smids, num_blocks, spin_cycles)
+    }
+
+    /// Launches the latency-critical warp-shuffle reduction kernel on `stream`.
+    pub fn launch_urgent_reduce(
+        &self,
+        stream: StreamRef<'_>,
+        input: &CudaBuffer,
+        out: &mut CudaBuffer,
+        n: i32,
+        fma_steps: i32,
+        num_blocks: i32,
+    ) -> Result<()> {
+        if n <= 0
+            || num_blocks <= 0
+            || (n as u64) * 4 > input.bytes()
+            || (num_blocks as u64) * 4 > out.bytes()
+        {
+            return Err(CoreWeirError::Cuda {
+                code: -4,
+                message: format!(
+                    "urgent_reduce buffer too small for n={n}, num_blocks={num_blocks}"
+                ),
+            });
+        }
+        self.bind_device()?;
+        // SAFETY: `stream` is live and buffer sizes are validated above.
+        check_cw(unsafe {
+            cw_launch_urgent_reduce(
+                stream.raw(),
+                input.ptr(),
+                out.ptr(),
+                n,
+                fma_steps,
+                num_blocks,
+            )
+        })
+    }
+
+    /// Synchronizes a specific CUDA or Green Context stream.
+    pub fn stream_synchronize(&self, stream: StreamRef<'_>) -> Result<()> {
+        self.bind_device()?;
+        // SAFETY: `stream` borrows a live CUDA stream.
+        check_cw(unsafe { cw_stream_synchronize(stream.raw()) })
+    }
+
+    /// Synchronizes all work on this controller's CUDA device.
+    pub fn device_synchronize(&self) -> Result<()> {
+        self.bind_device()?;
+        // SAFETY: Calls `cudaDeviceSynchronize`.
+        check_cw(unsafe { cw_device_synchronize() })
+    }
+}
+
+fn query_sm_info_uncached(device_index: i32) -> Result<DeviceSmInfo> {
+    let mut total_sms = 0i32;
+    let mut min_partition = 0i32;
+    let mut cosched_align = 0i32;
+    let mut l2_bytes = 0i32;
+    let mut total_mem_bytes = 0u64;
+    let mut cc_major = 0i32;
+    let mut cc_minor = 0i32;
+    let mut name_buf = [0u8; 256];
+
+    // SAFETY: All output pointers and `name_buf` are valid stack allocations.
+    check_cw(unsafe {
+        cw_query_sm_info(
+            device_index,
+            &mut total_sms,
+            &mut min_partition,
+            &mut cosched_align,
+            &mut l2_bytes,
+            &mut total_mem_bytes,
+            &mut cc_major,
+            &mut cc_minor,
+            name_buf.as_mut_ptr().cast::<c_char>(),
+            name_buf.len() as i32,
+        )
+    })?;
+    name_buf[name_buf.len() - 1] = 0;
+    // SAFETY: `name_buf` is NUL-terminated.
+    let device_name = unsafe { CStr::from_ptr(name_buf.as_ptr().cast::<c_char>()) }
+        .to_string_lossy()
+        .into_owned();
+
+    Ok(DeviceSmInfo {
+        device_index,
+        device_name,
+        compute_capability: format!("{cc_major}.{cc_minor}"),
+        total_sms,
+        min_partition_size: min_partition,
+        coscheduled_alignment: cosched_align,
+        l2_cache_mb: f64::from(l2_bytes) / (1024.0 * 1024.0),
+        total_memory_mb: (total_mem_bytes as f64) / (1024.0 * 1024.0),
+    })
+}

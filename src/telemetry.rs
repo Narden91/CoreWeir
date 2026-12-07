@@ -23,7 +23,7 @@ use crate::backend::DeviceCapabilities;
 use crate::backend::GpuVendor;
 use crate::error::{CoreWeirError, Result};
 #[cfg(all(feature = "nvml", any(feature = "cuda", feature = "driver")))]
-use crate::nvml::normalize_pci_bus_id;
+use crate::_internal::pci::normalize_pci_bus_id;
 use crate::nvml::{
     compute_energy_window_with_bounds, EnergyWindow, GpuSnapshot,
 };
@@ -772,7 +772,7 @@ impl Drop for GenericPowerSampler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nvml::normalize_pci_bus_id;
+    use crate::_internal::pci::normalize_pci_bus_id;
 
     fn assert_send_sync<T: Send + Sync>() {}
 

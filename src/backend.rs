@@ -134,9 +134,9 @@ mod cuda_backends {
     use std::time::Instant;
 
     use super::*;
+    use crate::_internal::pci::find_matching_device_index;
     use crate::controller::GreenContextPool;
     use crate::error::CoreWeirError;
-    use crate::nvml::normalize_pci_bus_id;
     use crate::silicon::{query_device_meta, CudaDeviceMeta, CudaEvent, CudaStream, SiliconController};
     use crate::telemetry::TelemetryProvider;
 
@@ -183,20 +183,12 @@ mod cuda_backends {
     ) {
         if let Some(prov) = telemetry {
             let count = prov.device_count();
-            let target_pci = caps.pci_bus_id.as_deref().and_then(normalize_pci_bus_id);
-            let matched_idx = (0..count).find(|&idx| {
-                if let Some(ref want) = target_pci {
-                    prov.device_capabilities(idx)
-                        .ok()
-                        .and_then(|c| c.pci_bus_id)
-                        .as_deref()
-                        .and_then(normalize_pci_bus_id)
-                        .as_deref()
-                        == Some(want.as_str())
-                } else {
-                    count == 1 && idx == caps.device_index
-                }
-            });
+            let matched_idx = find_matching_device_index(
+                caps.pci_bus_id.as_deref(),
+                count,
+                Some(caps.device_index),
+                |idx| prov.device_capabilities(idx).ok().and_then(|c| c.pci_bus_id),
+            );
             if let Some(t_idx) = matched_idx {
                 if let Ok(tcaps) = prov.device_capabilities(t_idx) {
                     caps.supports_power_cap = tcaps.supports_power_cap;

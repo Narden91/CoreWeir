@@ -79,6 +79,33 @@ inline CUresult query_workqueue_template(CUdevice dev, CUdevResource* out_wq) {
     }
     return r_wq;
 }
+
+inline bool query_balanced_workqueue_template(CUdevice dev, CUdevResource* out_wq) {
+    CUdevResource wq_query;
+    if (query_workqueue_template(dev, &wq_query) != CUDA_SUCCESS ||
+        wq_query.type != CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG ||
+        wq_query.wqConfig.wqConcurrencyLimit < 1u) {
+        return false;
+    }
+    const unsigned int clamped_limit =
+        std::min(4u, std::max(1u, wq_query.wqConfig.wqConcurrencyLimit));
+    *out_wq = wq_query;
+    out_wq->type = CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG;
+    out_wq->wqConfig.device = dev;
+    out_wq->wqConfig.wqConcurrencyLimit = clamped_limit;
+    out_wq->wqConfig.sharingScope = CU_WORKQUEUE_SCOPE_GREEN_CTX_BALANCED;
+    return true;
+}
+
+inline void configure_balanced_workqueue(
+    CUdevResource out_pair[2],
+    const CUdevResource& sm_res,
+    const CUdevResource& wq_template
+) {
+    std::memset(out_pair, 0, sizeof(CUdevResource) * 2);
+    out_pair[0] = sm_res;
+    out_pair[1] = wq_template;
+}
 #endif
 
 }  // namespace
@@ -430,20 +457,10 @@ CW_EXPORT int32_t cw_query_capabilities(
 
 #if defined(CUDA_VERSION) && (CUDA_VERSION >= 13010)
             if (*out_supports_green_ctx != 0) {
-                CUdevResource wq_query;
-                if (query_workqueue_template(dev, &wq_query) == CUDA_SUCCESS &&
-                    wq_query.type == CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG &&
-                    wq_query.wqConfig.wqConcurrencyLimit >= 1u) {
-                    const unsigned int clamped_limit =
-                        std::min(4u, std::max(1u, wq_query.wqConfig.wqConcurrencyLimit));
+                CUdevResource wq_template;
+                if (query_balanced_workqueue_template(dev, &wq_template)) {
                     CUdevResource pair_res[2];
-                    std::memset(pair_res, 0, sizeof(pair_res));
-                    pair_res[0] = u_res;
-                    pair_res[1] = wq_query;
-                    pair_res[1].type = CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG;
-                    pair_res[1].wqConfig.device = dev;
-                    pair_res[1].wqConfig.wqConcurrencyLimit = clamped_limit;
-                    pair_res[1].wqConfig.sharingScope = CU_WORKQUEUE_SCOPE_GREEN_CTX_BALANCED;
+                    configure_balanced_workqueue(pair_res, u_res, wq_template);
 
                     CUdevResourceDesc desc_wq = nullptr;
                     if (cuDevResourceGenerateDesc(&desc_wq, pair_res, 2) == CUDA_SUCCESS) {
@@ -565,28 +582,12 @@ CW_EXPORT int32_t cw_create_green_split(
 
 #if defined(CUDA_VERSION) && (CUDA_VERSION >= 13010)
     if (enable_balanced_wq != 0) {
-        CUdevResource wq_query;
-        const CUresult r_wq = query_workqueue_template(dev, &wq_query);
-        if (r_wq == CUDA_SUCCESS &&
-            wq_query.type == CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG &&
-            wq_query.wqConfig.wqConcurrencyLimit >= 1u) {
-            const unsigned int queried_limit = wq_query.wqConfig.wqConcurrencyLimit;
-            const unsigned int clamped_limit = std::min(4u, std::max(1u, queried_limit));
-
+        CUdevResource wq_template;
+        if (query_balanced_workqueue_template(dev, &wq_template)) {
             CUdevResource urgent_resources[2];
             CUdevResource bg_resources[2];
-            std::memset(urgent_resources, 0, sizeof(urgent_resources));
-            std::memset(bg_resources, 0, sizeof(bg_resources));
-
-            urgent_resources[0] = urgent_res;
-            urgent_resources[1] = wq_query;
-            urgent_resources[1].type = CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG;
-            urgent_resources[1].wqConfig.device = dev;
-            urgent_resources[1].wqConfig.wqConcurrencyLimit = clamped_limit;
-            urgent_resources[1].wqConfig.sharingScope = CU_WORKQUEUE_SCOPE_GREEN_CTX_BALANCED;
-
-            bg_resources[0] = bg_res;
-            bg_resources[1] = urgent_resources[1];
+            configure_balanced_workqueue(urgent_resources, urgent_res, wq_template);
+            configure_balanced_workqueue(bg_resources, bg_res, wq_template);
 
             CUdevResourceDesc desc_urgent = nullptr;
             CUdevResourceDesc desc_bg = nullptr;
@@ -953,24 +954,13 @@ CW_EXPORT int32_t cw_create_green_n_split(
     bool created_contexts = false;
 #if defined(CUDA_VERSION) && (CUDA_VERSION >= 13010)
     if (enable_balanced_wq != 0) {
-        CUdevResource wq_query;
-        const CUresult r_wq = query_workqueue_template(dev, &wq_query);
-        if (r_wq == CUDA_SUCCESS &&
-            wq_query.type == CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG &&
-            wq_query.wqConfig.wqConcurrencyLimit >= 1u) {
-            const unsigned int clamped_limit =
-                std::min(4u, std::max(1u, wq_query.wqConfig.wqConcurrencyLimit));
+        CUdevResource wq_template;
+        if (query_balanced_workqueue_template(dev, &wq_template)) {
             CUresult r_bwq = CUDA_SUCCESS;
 
             for (int32_t i = 0; i < num_partitions; ++i) {
                 CUdevResource res_pair[2];
-                std::memset(res_pair, 0, sizeof(res_pair));
-                res_pair[0] = part_res[i];
-                res_pair[1] = wq_query;
-                res_pair[1].type = CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG;
-                res_pair[1].wqConfig.device = dev;
-                res_pair[1].wqConfig.wqConcurrencyLimit = clamped_limit;
-                res_pair[1].wqConfig.sharingScope = CU_WORKQUEUE_SCOPE_GREEN_CTX_BALANCED;
+                configure_balanced_workqueue(res_pair, part_res[i], wq_template);
 
                 CUdevResourceDesc desc = nullptr;
                 r_bwq = cuDevResourceGenerateDesc(&desc, res_pair, 2);

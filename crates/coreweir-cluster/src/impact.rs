@@ -13,7 +13,7 @@ use serde::Serialize;
 use coreweir::error::{CoreWeirError, Result};
 use crate::routing::{network_waste, Graph, RoutePlans, PFC_CEILING};
 use crate::soh::GpuRecord;
-use crate::twin::{ControllerRun, PlanCheck};
+use crate::twin::{compute_effective_time_loss, ControllerRun, PlanCheck};
 
 /// Hours in a 365-day year.
 pub const HOURS_PER_YEAR: f64 = 8760.0;
@@ -132,6 +132,35 @@ pub struct SiteImpact {
     pub nordic_water_l: f64,
 }
 
+fn validate_site_assumptions(site: &SiteAssumptions) -> Result<()> {
+    let non_neg_fields = [
+        ("kw_per_gpu", site.kw_per_gpu),
+        ("wue_l_per_kwh", site.wue_l_per_kwh),
+        ("eur_per_gpu_h", site.eur_per_gpu_h),
+        ("nordic_wue_l_per_kwh", site.nordic_wue_l_per_kwh),
+    ];
+    for (name, val) in non_neg_fields {
+        if !val.is_finite() || val < 0.0 {
+            return Err(CoreWeirError::Placement(format!(
+                "{name} must be finite and >= 0, got {val}"
+            )));
+        }
+    }
+    if !site.burst_duty.is_finite() || !(0.0..=1.0).contains(&site.burst_duty) {
+        return Err(CoreWeirError::Placement(format!(
+            "burst_duty must be in [0, 1], got {}",
+            site.burst_duty
+        )));
+    }
+    if !site.nordic_shift_share.is_finite() || !(0.0..=1.0).contains(&site.nordic_shift_share) {
+        return Err(CoreWeirError::Placement(format!(
+            "nordic_shift_share must be in [0, 1], got {}",
+            site.nordic_shift_share
+        )));
+    }
+    Ok(())
+}
+
 /// Computes yearly GPU-hour waste by cause using precomputed `burst_routes`.
 pub fn waste_breakdown(
     check: &PlanCheck,
@@ -139,12 +168,7 @@ pub fn waste_breakdown(
     comm_share: f64,
     site: &SiteAssumptions,
 ) -> Result<WasteBreakdown> {
-    if !site.burst_duty.is_finite() || !(0.0..=1.0).contains(&site.burst_duty) {
-        return Err(CoreWeirError::Placement(format!(
-            "burst_duty must be in [0, 1], got {}",
-            site.burst_duty
-        )));
-    }
+    validate_site_assumptions(site)?;
     let burst_route = burst_routes.get(&check.route.plan_id).ok_or_else(|| {
         CoreWeirError::Routing(format!(
             "missing burst route '{}' in cached RoutePlans",
@@ -171,11 +195,11 @@ fn annualized_effective_time_loss(
         ))
     })?;
     let burst_stretch = network_waste(burst_route.peak_load, comm_share);
-    let effective_net = 1.0 + site.burst_duty * burst_stretch;
-    let loss = 1.0
-        - (1.0 - check.placement.rollback_share).max(0.0)
-            / (check.placement.straggler_slowdown * effective_net);
-    Ok(loss.clamp(0.0, 1.0))
+    Ok(compute_effective_time_loss(
+        check.placement.rollback_share,
+        check.placement.straggler_slowdown,
+        site.burst_duty * burst_stretch,
+    ))
 }
 
 /// Computes yearly site savings for `run.selected` vs `run.baseline` using cached `burst_routes`.
@@ -365,5 +389,23 @@ mod tests {
         assert_eq!(payload.training_gpus.len(), 8);
         let json = payload.to_json_pretty().unwrap();
         assert!(json.contains("coreweir"));
+
+        let bad_kw = SiteAssumptions {
+            kw_per_gpu: -0.1,
+            ..site
+        };
+        assert!(site_impact(&run, &burst_routes, &bad_kw).is_err());
+
+        let bad_shift = SiteAssumptions {
+            nordic_shift_share: 1.5,
+            ..site
+        };
+        assert!(site_impact(&run, &burst_routes, &bad_shift).is_err());
+
+        let bad_wue = SiteAssumptions {
+            wue_l_per_kwh: f64::NAN,
+            ..site
+        };
+        assert!(site_impact(&run, &burst_routes, &bad_wue).is_err());
     }
 }

@@ -124,3 +124,34 @@ fn federation_validates_peer_addresses() {
         poll_and_build_federated_cluster(&[], &model, false, Duration::from_secs(1)).is_err()
     );
 }
+
+#[test]
+fn node_agent_rejects_oversized_policy_body_with_413() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let agent = spawn_node_agent(&NodeAgentConfig {
+        bind_addr: "127.0.0.1:0".to_string(),
+        node_id: "node-413-test".to_string(),
+    })
+    .expect("spawn_node_agent");
+
+    let mut stream = TcpStream::connect(agent.local_addr()).expect("connect node agent");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set timeout");
+    let req = format!(
+        "POST /api/node/policy HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        agent.local_addr(),
+        256 * 1024 + 1
+    );
+    stream.write_all(req.as_bytes()).expect("write request");
+    stream.flush().expect("flush");
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    assert!(
+        resp.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
+        "expected 413 response, got: {resp}"
+    );
+    agent.shutdown();
+}

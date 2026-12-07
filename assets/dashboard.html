@@ -348,6 +348,11 @@
       flex-wrap: wrap;
     }
     .banner.visible { display: flex; }
+    .banner-ok {
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      background: var(--accent-primary-dim);
+      color: #a7f3d0;
+    }
     .banner-info {
       border: 1px solid rgba(56, 189, 248, 0.3);
       background: rgba(56, 189, 248, 0.08);
@@ -762,6 +767,21 @@
       flex-direction: column;
       gap: 8px;
     }
+    .canvas-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 6px;
+      flex-wrap: wrap;
+      padding: 6px 8px;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+    }
+    .canvas-toolbar .btn-sm {
+      padding: 4px 8px;
+      font-size: 11px;
+    }
     .canvas-3d-stage {
       position: relative;
       width: 100%;
@@ -781,22 +801,33 @@
     .canvas-3d.dragging { cursor: grabbing; }
     .canvas-3d:focus { outline: none; }
     .canvas-3d:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
-    .canvas-3d-hud {
-      position: absolute;
-      top: 10px;
-      right: 10px;
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      z-index: 4;
-      flex-wrap: wrap;
-      justify-content: flex-end;
+    details.cam-details {
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 6px 10px;
     }
-    .canvas-3d-hud .btn-sm {
-      padding: 4px 8px;
-      font-size: 11px;
-      background: rgba(18, 20, 23, 0.86);
-      backdrop-filter: blur(6px);
+    details.cam-details > summary {
+      cursor: pointer;
+      font-size: 12px;
+      color: var(--text-secondary);
+      user-select: none;
+      list-style-position: inside;
+    }
+    details.cam-details > summary:hover { color: var(--text-primary); }
+    details.cam-details > summary:focus-visible {
+      outline: 2px solid var(--accent-primary);
+      outline-offset: 2px;
+      border-radius: var(--radius-sm);
+    }
+    details.cam-details[open] > summary {
+      margin-bottom: 8px;
+      color: var(--text-primary);
+    }
+    details.cam-details .cam-bar {
+      border: none;
+      padding: 4px 0 2px;
+      background: transparent;
     }
     .canvas-3d-hint {
       position: absolute;
@@ -1314,6 +1345,10 @@
       <span id="error-text"></span>
       <button class="btn btn-sm" id="btn-dismiss-err" type="button" aria-label="Dismiss error">Dismiss</button>
     </div>
+    <div class="banner banner-info" id="toast-banner" role="status" aria-live="polite">
+      <span id="toast-text"></span>
+      <button class="btn btn-sm" id="btn-dismiss-toast" type="button" aria-label="Dismiss notification">Dismiss</button>
+    </div>
 
     <!-- =================================================================== -->
     <!-- VIEW 1: GPU LIVE                                                    -->
@@ -1355,23 +1390,31 @@
       </div>
 
       <div class="ctrl-strip" aria-label="Live hardware GPU controllers">
-        <div class="ctrl-box">
+        <div class="ctrl-box" id="ctrl-slice-card">
           <div class="ctrl-head">
             <span class="ctrl-title">Green Context SM Slice Controller</span>
-            <span class="tag tag-neutral" id="ctrl-sm-status">UNPARTITIONED</span>
+            <span class="tag tag-neutral" id="ctrl-sm-status">UNPARTITIONED (shared)</span>
+          </div>
+          <div class="ctrl-row" style="flex-wrap:wrap;">
+            <button class="btn btn-sm btn-toggle" id="btn-slice-toggle" type="button" aria-pressed="false">Enable SM Slicing</button>
+            <div class="seg-group" role="group" aria-label="Urgent SM slice presets">
+              <button class="seg-btn mono" type="button" data-split="8" aria-pressed="false">8 SMs</button>
+              <button class="seg-btn mono" type="button" data-split="16" aria-pressed="true">16 SMs</button>
+              <button class="seg-btn mono" type="button" data-split="24" aria-pressed="false">24 SMs</button>
+            </div>
           </div>
           <div class="ctrl-row">
             <input type="range" class="ctrl-slider" id="ctrl-sm-slider" min="8" max="52" step="8" value="16" aria-label="Target urgent SM slice count" />
             <span class="ctrl-readout mono" id="ctrl-sm-val">16 SMs</span>
-            <button class="btn btn-primary btn-sm" id="btn-apply-sm" type="button">Apply split</button>
+            <button class="btn btn-primary btn-sm" id="btn-apply-sm" type="button">Apply Split</button>
           </div>
           <div class="ctrl-foot mono">
             <span id="ctrl-sm-bounds">Range: 8–52 SMs (step 8)</span>
-            <span>Live `POST /api/slice`</span>
+            <span id="ctrl-sm-note">Live POST /api/slice</span>
           </div>
         </div>
 
-        <div class="ctrl-box">
+        <div class="ctrl-box" id="ctrl-power-card">
           <div class="ctrl-head">
             <span class="ctrl-title">Live NVML Power Cap Controller</span>
             <span class="tag tag-neutral" id="ctrl-power-status">STANDBY</span>
@@ -1379,7 +1422,8 @@
           <div class="ctrl-row">
             <input type="range" class="ctrl-slider" id="ctrl-power-slider" min="15" max="130" step="1" value="55" aria-label="Target GPU board power cap in Watts" />
             <span class="ctrl-readout mono" id="ctrl-power-val">55 W</span>
-            <button class="btn btn-sm" id="btn-apply-power" type="button">Apply cap</button>
+            <button class="btn btn-sm" id="btn-apply-power" type="button">Apply Cap</button>
+            <button class="btn btn-sm btn-ghost" id="btn-reset-power" type="button" disabled>Reset</button>
           </div>
           <div class="ctrl-foot mono">
             <span id="ctrl-power-bounds">Hardware bounds: awaiting NVML…</span>
@@ -1451,48 +1495,45 @@
                 <button class="seg-btn" type="button" id="btn-die-mode-3d" aria-pressed="true">3D Die</button>
                 <button class="seg-btn" type="button" id="btn-die-mode-2d" aria-pressed="false">2D Grid</button>
               </div>
-              <button class="btn btn-sm btn-toggle" id="btn-slice-toggle" type="button" aria-pressed="false">SLICE OFF</button>
-              <div class="seg-group" role="group" aria-label="Urgent SM slice size">
-                <button class="seg-btn mono" type="button" data-split="8" aria-pressed="false">8 SMs</button>
-                <button class="seg-btn mono" type="button" data-split="16" aria-pressed="true">16 SMs</button>
-                <button class="seg-btn mono" type="button" data-split="24" aria-pressed="false">24 SMs</button>
-              </div>
             </div>
           </div>
           <div class="card-body">
-            <p class="note-text" style="margin-bottom:10px;"><strong>SLICE ON</strong> assigns disjoint Green Context SMs to urgent vs background streams; <strong>SLICE OFF</strong> shares all SMs across both streams.</p>
+            <p class="note-text" id="sm-device-note" style="margin-bottom:10px;"><strong>Enable SM Slicing</strong> assigns disjoint Green Context SMs to urgent vs background streams; when disabled, all SMs are shared.</p>
             <div class="canvas-3d-wrap" id="sm-die-3d-wrap">
+              <div class="canvas-toolbar" role="toolbar" aria-label="3D Die camera presets">
+                <button class="btn btn-sm" id="btn-die-iso" type="button" title="Isometric view">Iso</button>
+                <button class="btn btn-sm" id="btn-die-top" type="button" title="Top-down die view">Top</button>
+                <button class="btn btn-sm" id="btn-die-front" type="button" title="Front elevation">Front</button>
+                <button class="btn btn-sm" id="btn-die-side" type="button" title="Side elevation">Side</button>
+                <button class="btn btn-sm btn-toggle" id="btn-die-orbit" type="button" aria-pressed="false" title="Toggle slow turntable orbit">Orbit</button>
+                <button class="btn btn-sm btn-toggle" id="btn-die-expand" type="button" aria-pressed="false" title="Expand viewport height">Expand</button>
+                <button class="btn btn-sm" id="btn-die-reset" type="button" title="Reset camera (or double-click canvas)">Reset</button>
+              </div>
               <div class="canvas-3d-stage">
                 <canvas class="canvas-3d" id="die-3d-canvas" tabindex="0" aria-label="Interactive 3D GPU SM silicon die map; left-drag to orbit, right-drag or Shift-drag to pan, scroll to zoom, hover pillars to inspect SMs"></canvas>
-                <div class="canvas-3d-hud">
-                  <button class="btn btn-sm" id="btn-die-iso" type="button" title="Isometric view">Iso</button>
-                  <button class="btn btn-sm" id="btn-die-top" type="button" title="Top-down die view">Top</button>
-                  <button class="btn btn-sm" id="btn-die-front" type="button" title="Front elevation">Front</button>
-                  <button class="btn btn-sm" id="btn-die-side" type="button" title="Side elevation">Side</button>
-                  <button class="btn btn-sm btn-toggle" id="btn-die-orbit" type="button" aria-pressed="false" title="Toggle slow turntable orbit">Orbit</button>
-                  <button class="btn btn-sm btn-toggle" id="btn-die-expand" type="button" aria-pressed="false" title="Expand viewport height">Expand</button>
-                  <button class="btn btn-sm" id="btn-die-reset" type="button" title="Reset camera (or double-click canvas)">Reset</button>
-                </div>
                 <span class="canvas-3d-hint mono">Left-drag orbit · Right/Shift-drag pan · Scroll zoom · Double-click reset</span>
               </div>
-              <div class="cam-bar mono" aria-label="3D Die camera controls">
-                <label class="cam-ctl">
-                  <span class="cam-ctl-head"><span>Yaw</span><span class="cam-ctl-val" id="die-yaw-val">36°</span></span>
-                  <input type="range" id="die-yaw-slider" min="-180" max="180" step="1" value="36" />
-                </label>
-                <label class="cam-ctl">
-                  <span class="cam-ctl-head"><span>Elevation</span><span class="cam-ctl-val" id="die-pitch-val">34°</span></span>
-                  <input type="range" id="die-pitch-slider" min="5" max="88" step="1" value="34" />
-                </label>
-                <label class="cam-ctl">
-                  <span class="cam-ctl-head"><span>Zoom</span><span class="cam-ctl-val" id="die-zoom-val">1.00×</span></span>
-                  <input type="range" id="die-zoom-slider" min="50" max="240" step="5" value="100" />
-                </label>
-                <label class="cam-ctl">
-                  <span class="cam-ctl-head"><span>Pillar height</span><span class="cam-ctl-val" id="die-hscale-val">1.00×</span></span>
-                  <input type="range" id="die-hscale-slider" min="30" max="200" step="5" value="100" />
-                </label>
-              </div>
+              <details class="cam-details" id="die-cam-details">
+                <summary id="die-cam-summary">Camera fine-tuning</summary>
+                <div class="cam-bar mono" aria-label="3D Die camera controls">
+                  <label class="cam-ctl">
+                    <span class="cam-ctl-head"><span>Yaw</span><span class="cam-ctl-val" id="die-yaw-val">36°</span></span>
+                    <input type="range" id="die-yaw-slider" min="-180" max="180" step="1" value="36" />
+                  </label>
+                  <label class="cam-ctl">
+                    <span class="cam-ctl-head"><span>Elevation</span><span class="cam-ctl-val" id="die-pitch-val">34°</span></span>
+                    <input type="range" id="die-pitch-slider" min="5" max="88" step="1" value="34" />
+                  </label>
+                  <label class="cam-ctl">
+                    <span class="cam-ctl-head"><span>Zoom</span><span class="cam-ctl-val" id="die-zoom-val">1.00×</span></span>
+                    <input type="range" id="die-zoom-slider" min="50" max="240" step="5" value="100" />
+                  </label>
+                  <label class="cam-ctl">
+                    <span class="cam-ctl-head"><span>Pillar height</span><span class="cam-ctl-val" id="die-hscale-val">1.00×</span></span>
+                    <input type="range" id="die-hscale-slider" min="30" max="200" step="5" value="100" />
+                  </label>
+                </div>
+              </details>
             </div>
             <div class="sm-grid-wrap mono" id="sm-die-grid" style="display:none;" aria-label="Streaming multiprocessor allocation grid"></div>
             <div class="sm-inspector mono" id="sm-tile-inspector">
@@ -1538,16 +1579,16 @@
         <div class="seg-group" id="bench-regime-group" role="group" aria-label="Measured workload"></div>
         <div class="toolbar-group">
           <span class="panel-sub mono" id="bench-meta">Not loaded</span>
-          <button class="btn btn-sm" id="btn-reload-bench" type="button">Reload data</button>
+          <button class="btn btn-sm" id="btn-reload-bench" type="button">Reload Data</button>
         </div>
       </div>
 
       <div class="card" id="bench-empty" style="display:none;">
         <h2 class="panel-title">No benchmark report found</h2>
-        <p class="note-text" style="margin-top:8px;">Generate <code class="mono" translate="no">outputs/rtx5080_silicon_bench.json</code> on an NVIDIA GPU host (or start the monitor with <code class="mono" translate="no">--bench-json &lt;path&gt;</code>), then click Reload data.</p>
+        <p class="note-text" style="margin-top:8px;">Generate <code class="mono" translate="no">outputs/rtx5080_silicon_bench.json</code> on an NVIDIA GPU host (or start the monitor with <code class="mono" translate="no">--bench-json &lt;path&gt;</code>), then click Reload Data.</p>
         <div class="cmd-box">
           <code class="mono" id="bench-cmd-text" translate="no">cargo run --release -- bench --rounds 4 --window-s 1.6</code>
-          <button class="btn btn-sm copy-cmd" type="button" data-copy-target="bench-cmd-text">Copy</button>
+          <button class="btn btn-sm copy-cmd" type="button" data-copy-target="bench-cmd-text">Copy Command</button>
         </div>
       </div>
 
@@ -1576,31 +1617,34 @@
             </div>
             <div class="card-body">
               <div class="canvas-3d-wrap" id="pareto-3d-wrap">
+                <div class="canvas-toolbar" role="toolbar" aria-label="3D Pareto camera presets">
+                  <button class="btn btn-sm" id="btn-pareto-iso" type="button">Iso</button>
+                  <button class="btn btn-sm" id="btn-pareto-top" type="button">Top</button>
+                  <button class="btn btn-sm" id="btn-pareto-front" type="button">Front</button>
+                  <button class="btn btn-sm btn-toggle" id="btn-pareto-expand" type="button" aria-pressed="false">Expand</button>
+                  <button class="btn btn-sm" id="btn-pareto-reset" type="button">Reset</button>
+                </div>
                 <div class="canvas-3d-stage">
                   <canvas class="canvas-3d" id="pareto-3d-canvas" tabindex="0" aria-label="Interactive 3D Pareto plot of background retained, urgent SLA met, and goodput per Joule"></canvas>
-                  <div class="canvas-3d-hud">
-                    <button class="btn btn-sm" id="btn-pareto-iso" type="button">Iso</button>
-                    <button class="btn btn-sm" id="btn-pareto-top" type="button">Top</button>
-                    <button class="btn btn-sm" id="btn-pareto-front" type="button">Front</button>
-                    <button class="btn btn-sm btn-toggle" id="btn-pareto-expand" type="button" aria-pressed="false">Expand</button>
-                    <button class="btn btn-sm" id="btn-pareto-reset" type="button">Reset</button>
-                  </div>
                   <span class="canvas-3d-hint mono">Left-drag rotate · Right/Shift-drag pan · Scroll zoom · Click sphere to pin</span>
                 </div>
-                <div class="cam-bar cam-bar-3 mono" aria-label="3D Pareto camera controls">
-                  <label class="cam-ctl">
-                    <span class="cam-ctl-head"><span>Yaw</span><span class="cam-ctl-val" id="pareto-yaw-val">40°</span></span>
-                    <input type="range" id="pareto-yaw-slider" min="-180" max="180" step="1" value="40" />
-                  </label>
-                  <label class="cam-ctl">
-                    <span class="cam-ctl-head"><span>Elevation</span><span class="cam-ctl-val" id="pareto-pitch-val">26°</span></span>
-                    <input type="range" id="pareto-pitch-slider" min="5" max="88" step="1" value="26" />
-                  </label>
-                  <label class="cam-ctl">
-                    <span class="cam-ctl-head"><span>Zoom</span><span class="cam-ctl-val" id="pareto-zoom-val">1.00×</span></span>
-                    <input type="range" id="pareto-zoom-slider" min="55" max="220" step="5" value="100" />
-                  </label>
-                </div>
+                <details class="cam-details" id="pareto-cam-details">
+                  <summary id="pareto-cam-summary">Camera fine-tuning</summary>
+                  <div class="cam-bar cam-bar-3 mono" aria-label="3D Pareto camera controls">
+                    <label class="cam-ctl">
+                      <span class="cam-ctl-head"><span>Yaw</span><span class="cam-ctl-val" id="pareto-yaw-val">40°</span></span>
+                      <input type="range" id="pareto-yaw-slider" min="-180" max="180" step="1" value="40" />
+                    </label>
+                    <label class="cam-ctl">
+                      <span class="cam-ctl-head"><span>Elevation</span><span class="cam-ctl-val" id="pareto-pitch-val">26°</span></span>
+                      <input type="range" id="pareto-pitch-slider" min="5" max="88" step="1" value="26" />
+                    </label>
+                    <label class="cam-ctl">
+                      <span class="cam-ctl-head"><span>Zoom</span><span class="cam-ctl-val" id="pareto-zoom-val">1.00×</span></span>
+                      <input type="range" id="pareto-zoom-slider" min="55" max="220" step="5" value="100" />
+                    </label>
+                  </div>
+                </details>
               </div>
               <svg class="pareto-svg" id="pareto-svg" style="display:none;" viewBox="0 0 640 248" role="img" aria-label="Pareto plot of urgent SLA met versus background throughput retained"></svg>
             </div>
@@ -1685,19 +1729,12 @@
     <!-- VIEW 3: CLUSTER & FABRIC CONTROL                                    -->
     <!-- =================================================================== -->
     <section class="view-panel" id="panel-sim" role="tabpanel" aria-labelledby="tab-sim">
-      <div class="banner banner-info visible" role="note">
-        <div class="banner-left">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-          <span><strong>Live Measured Host &amp; Fabric:</strong> solves Safety-Twin LP routing &amp; health-aware placement over measured OS NIC/loopback and NVML telemetry, and runs 4-tier L3→L0 control on live GPU hardware.</span>
-        </div>
-      </div>
-
       <div class="banner banner-warn" id="sim-unavailable-banner" role="status">
         <div class="banner-left">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="12" x2="12" y2="8"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
           <span id="sim-unavailable-text">Cluster &amp; fabric control is hosted in <code class="mono" translate="no">coreweir-cluster</code>. Run <code class="mono" id="cluster-cmd-text" translate="no">cargo run -p coreweir-cluster -- monitor</code> to enable Tab 3 controls.</span>
         </div>
-        <button class="btn btn-sm copy-cmd" type="button" data-copy-text="cargo run -p coreweir-cluster -- monitor">Copy command</button>
+        <button class="btn btn-sm copy-cmd" type="button" data-copy-text="cargo run -p coreweir-cluster -- monitor">Copy Command</button>
       </div>
 
       <!-- SUB-SECTION A: SAFETY TWIN & FABRIC ROUTING -->
@@ -1720,7 +1757,7 @@
           <input type="checkbox" id="plan-burst" checked hidden />
           <input type="checkbox" id="plan-offline" hidden />
         </div>
-        <button class="btn btn-primary btn-sm" id="btn-run-plan" type="button">Run safety check</button>
+        <button class="btn btn-primary btn-sm" id="btn-run-plan" type="button">Run Safety Check</button>
         <div class="field-error" id="plan-error" role="alert"></div>
       </div>
 
@@ -1728,7 +1765,7 @@
         <div class="card">
           <div class="panel-head">
             <h2 class="panel-title">Candidate plan verification</h2>
-            <span class="panel-sub mono" id="plan-meta">Running…</span>
+            <span class="panel-sub mono" id="plan-meta">Idle — click 'Run Safety Check'</span>
           </div>
           <div class="card-body">
             <div class="table-wrap">
@@ -1745,7 +1782,7 @@
                   </tr>
                 </thead>
                 <tbody id="plan-tbody" class="mono">
-                  <tr><td colspan="7"><span class="skel skel-row" aria-hidden="true"></span></td></tr>
+                  <tr><td colspan="7" class="val-muted">Idle — click 'Run Safety Check' to evaluate Safety Twin &amp; fabric plans.</td></tr>
                 </tbody>
               </table>
             </div>
@@ -1762,9 +1799,7 @@
           </div>
           <div class="card-body">
             <div class="fabric-list" id="fabric-bars">
-              <span class="skel skel-row" aria-hidden="true"></span>
-              <span class="skel skel-row" aria-hidden="true"></span>
-              <span class="skel skel-row" aria-hidden="true"></span>
+              <p class="note-text">Idle — run a safety check to measure fabric link load.</p>
             </div>
           </div>
           <div class="card-foot">
@@ -1794,22 +1829,22 @@
         <div class="tier-flow">
           <div class="tier-node">
             <div class="tier-head"><span>L3 Site budget</span><span class="mono">minutes+</span></div>
-            <div class="tier-stat mono" id="tier-l3-stat"><span class="skel" aria-hidden="true"></span></div>
+            <div class="tier-stat mono" id="tier-l3-stat">—</div>
             <div class="tier-sub mono" id="tier-l3-sub">Site power &amp; batch shift</div>
           </div>
           <div class="tier-node">
             <div class="tier-head"><span>L2 Cluster safety</span><span class="mono">1–60 s</span></div>
-            <div class="tier-stat mono" id="tier-l2-stat"><span class="skel" aria-hidden="true"></span></div>
+            <div class="tier-stat mono" id="tier-l2-stat">—</div>
             <div class="tier-sub mono" id="tier-l2-sub">Safety Twin checked plans</div>
           </div>
           <div class="tier-node">
             <div class="tier-head"><span>L1 Node failover</span><span class="mono">0.1–1 s</span></div>
-            <div class="tier-stat mono" id="tier-l1-stat"><span class="skel" aria-hidden="true"></span></div>
+            <div class="tier-stat mono" id="tier-l1-stat">—</div>
             <div class="tier-sub mono" id="tier-l1-sub">Thermal shedding &amp; migration</div>
           </div>
           <div class="tier-node">
             <div class="tier-head"><span>L0 SM switching</span><span class="mono">&lt;100 ms</span></div>
-            <div class="tier-stat mono" id="tier-l0-stat"><span class="skel" aria-hidden="true"></span></div>
+            <div class="tier-stat mono" id="tier-l0-stat">—</div>
             <div class="tier-sub mono" id="tier-l0-sub">Roofline partition + DVFS</div>
           </div>
         </div>
@@ -1826,7 +1861,7 @@
               <input type="number" id="hier-window-s" name="window_s" min="0.2" max="5.0" step="0.1" value="0.8" inputmode="decimal" autocomplete="off" />
             </label>
           </div>
-          <button class="btn btn-primary btn-sm" id="btn-run-hier" type="button">Run live 4-tier ablation</button>
+          <button class="btn btn-primary btn-sm" id="btn-run-hier" type="button">Run Live 4-Tier Ablation</button>
           <div class="field-error" id="hier-error" role="alert"></div>
         </div>
 
@@ -1834,12 +1869,11 @@
           <div class="card">
             <div class="panel-head">
               <h2 class="panel-title">Goodput per Joule (higher is better)</h2>
-              <span class="panel-sub mono" id="hier-meta">Running…</span>
+              <span class="panel-sub mono" id="hier-meta">Idle — click 'Run Live 4-Tier Ablation'</span>
             </div>
             <div class="card-body">
               <div class="bar-list" id="hier-bars-eta">
-                <span class="skel skel-row" aria-hidden="true"></span>
-                <span class="skel skel-row" aria-hidden="true"></span>
+                <p class="note-text">Idle — click 'Run Live 4-Tier Ablation' to measure goodput/J across 4 control arms.</p>
               </div>
             </div>
           </div>
@@ -1851,8 +1885,7 @@
             </div>
             <div class="card-body">
               <div class="bar-list" id="hier-bars-bg">
-                <span class="skel skel-row" aria-hidden="true"></span>
-                <span class="skel skel-row" aria-hidden="true"></span>
+                <p class="note-text">Idle — waiting for ablation run.</p>
               </div>
             </div>
           </div>
@@ -1878,7 +1911,7 @@
                 </tr>
               </thead>
               <tbody id="hier-tbody" class="mono">
-                <tr><td colspan="8"><span class="skel skel-row" aria-hidden="true"></span></td></tr>
+                <tr><td colspan="8" class="val-muted">Idle — click 'Run Live 4-Tier Ablation' to run paired hardware comparison.</td></tr>
               </tbody>
             </table>
           </div>
@@ -1925,7 +1958,14 @@
 
       const state = {
         paused: false,
+        gpuInitialized: false,
         selectedGpu: 0,
+        monitoredDeviceIndex: 0,
+        latestDevices: null,
+        lastConnText: "Connected",
+        lastConnDotClass: "dot pulse",
+        hasBenchJson: null,
+        clusterEnabled: null,
         windowSize: 60,
         sliceEnabled: false,
         urgentTargetSms: 16,
@@ -1948,9 +1988,12 @@
         smidEs: null,
         lastGpuUtil: 0,
         lastTempC: 45,
+        lastPowerLimitW: null,
+        smSliderTouched: false,
         powerSliderTouched: false,
         dieViewMode: "3d",
         paretoViewMode: "3d",
+        dieRafId: null,
       };
 
       const $ = (id) => document.getElementById(id);
@@ -1968,6 +2011,31 @@
         $("error-banner").classList.add("visible");
       };
       $("btn-dismiss-err").addEventListener("click", () => $("error-banner").classList.remove("visible"));
+
+      let toastTimer = null;
+      const showToast = (msg, level = "info", durationMs = 4000) => {
+        const banner = $("toast-banner");
+        const safeLevel = ["ok", "info", "warn", "danger"].includes(level) ? level : "info";
+        $("toast-text").textContent = msg;
+        banner.className = `banner banner-${safeLevel} visible`;
+        if (toastTimer) {
+          clearTimeout(toastTimer);
+          toastTimer = null;
+        }
+        if (durationMs > 0) {
+          toastTimer = setTimeout(() => {
+            banner.classList.remove("visible");
+            toastTimer = null;
+          }, durationMs);
+        }
+      };
+      $("btn-dismiss-toast").addEventListener("click", () => {
+        if (toastTimer) {
+          clearTimeout(toastTimer);
+          toastTimer = null;
+        }
+        $("toast-banner").classList.remove("visible");
+      });
 
       function renderEvents() {
         $("event-count").textContent = `${state.events.length} event${state.events.length === 1 ? "" : "s"}`;
@@ -1997,7 +2065,8 @@
           const targetId = btn.dataset.copyTarget;
           const text = btn.dataset.copyText || (targetId && $(targetId) ? $(targetId).textContent : "");
           if (!text) return;
-          const orig = btn.textContent;
+          const orig = btn.dataset.origLabel || btn.textContent;
+          btn.dataset.origLabel = orig;
           try {
             if (navigator.clipboard && navigator.clipboard.writeText) {
               await navigator.clipboard.writeText(text);
@@ -2012,8 +2081,10 @@
               document.body.removeChild(ta);
             }
             btn.textContent = "Copied";
+            showToast(`Copied command: ${text}`, "ok");
           } catch (_) {
             btn.textContent = "Copy failed";
+            showToast("Clipboard unavailable — copy the command manually from the box.", "warn");
           }
           setTimeout(() => { btn.textContent = orig; }, 1600);
         });
@@ -2025,7 +2096,60 @@
         { btn: $("tab-bench"), panel: $("panel-bench"), key: "bench" },
         { btn: $("tab-sim"), panel: $("panel-sim"), key: "cluster" },
       ];
-      let simBooted = false;
+      let simPlanBooted = false;
+      async function refreshSnapshotMeta() {
+        try {
+          const res = await fetch("/api/snapshot");
+          if (!res.ok) return null;
+          const payload = await res.json();
+          onTick(payload);
+          return payload;
+        } catch (_) {
+          return null;
+        }
+      }
+
+      function syncClusterAvailability() {
+        const disabled = state.clusterEnabled === false;
+        const banner = $("sim-unavailable-banner");
+        if (state.clusterEnabled === false) {
+          banner.classList.add("visible");
+          if (!$("btn-run-plan").dataset.busy) {
+            $("plan-meta").textContent = "Requires coreweir-cluster";
+          }
+          if (!$("btn-run-hier").dataset.busy) {
+            $("hier-meta").textContent = "Requires coreweir-cluster";
+          }
+        } else if (state.clusterEnabled === true) {
+          banner.classList.remove("visible");
+        }
+        [
+          "preset-normal",
+          "preset-burst",
+          "preset-offline",
+          "plan-gpus",
+          "btn-run-plan",
+          "hier-workers",
+          "hier-rounds",
+          "hier-window-s",
+          "btn-run-hier",
+        ].forEach((id) => {
+          const el = $(id);
+          if (el && !el.dataset.busy) el.disabled = disabled;
+        });
+      }
+
+      async function initClusterTab() {
+        if (state.clusterEnabled === null) {
+          await refreshSnapshotMeta();
+        }
+        syncClusterAvailability();
+        if (state.clusterEnabled === true && !simPlanBooted) {
+          simPlanBooted = true;
+          runPlan();
+        }
+      }
+
       function activateTab(idx, focusBtn = false) {
         const t = tabs[idx];
         if (!t) return;
@@ -2041,12 +2165,12 @@
           url.searchParams.set("tab", t.key);
           history.replaceState(null, "", url.toString());
         } catch (_) {}
-        if (t.key === "bench" && !state.benchData) loadBench();
-        if (t.key === "cluster" && !simBooted) {
-          simBooted = true;
-          runPlan();
-          runHierarchy();
+        if (t.key === "live" && state.dieViewMode === "3d") requestDieRender();
+        if (t.key === "bench") {
+          if (!state.benchData) loadBench(false);
+          else if (state.paretoViewMode === "3d") renderPareto3D();
         }
+        if (t.key === "cluster") initClusterTab();
       }
       tabs.forEach((t, i) => {
         t.btn.addEventListener("click", () => activateTab(i));
@@ -2070,14 +2194,29 @@
         $("btn-pause").setAttribute("aria-pressed", String(state.paused));
         $("btn-pause").querySelector("span").textContent = state.paused ? "Resume" : "Pause";
         setPauseIcon(state.paused);
-        $("conn-dot").className = state.paused ? "dot paused" : "dot pulse";
-        if (state.paused) $("conn-text").textContent = "Paused";
+        if (state.paused) {
+          $("conn-dot").className = "dot paused";
+          $("conn-text").textContent = "Paused";
+          showToast("Live display paused.", "info");
+        } else {
+          $("conn-dot").className = state.lastConnDotClass || "dot pulse";
+          $("conn-text").textContent = state.lastConnText || "Connected";
+          if (state.latestDevices && state.latestDevices.length) {
+            if (state.selectedGpu >= state.latestDevices.length) state.selectedGpu = 0;
+            renderDeviceRail(state.latestDevices);
+            renderTelemetry(state.latestDevices[state.selectedGpu]);
+          }
+          renderChart();
+          renderSmMap();
+          if (state.dieViewMode === "3d") requestDieRender();
+          showToast("Live display resumed.", "ok");
+        }
         pushEvent(state.paused ? "Stream display paused" : "Stream display resumed", "info");
       }
       $("btn-pause").addEventListener("click", togglePause);
 
       document.addEventListener("keydown", (e) => {
-        if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
+        if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT" || e.target.isContentEditable)) return;
         if (e.metaKey || e.ctrlKey || e.altKey) return;
         if (e.key === "1") activateTab(0);
         else if (e.key === "2") activateTab(1);
@@ -2085,6 +2224,8 @@
         else if (e.key === " ") { e.preventDefault(); togglePause(); }
         else if (e.key === "Escape") {
           $("error-banner").classList.remove("visible");
+          if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }
+          $("toast-banner").classList.remove("visible");
           if (state.hoverIdx != null) { state.hoverIdx = null; renderChart(); }
           if (state.pinnedCond != null) { state.pinnedCond = null; setHighlight(null); }
         }
@@ -2113,30 +2254,41 @@
         el.style.transform = `scaleX(${clamped.toFixed(4)})`;
       }
 
+      function syncSplitPresetsPressed(val) {
+        document.querySelectorAll("[data-split]").forEach((b) => {
+          b.setAttribute("aria-pressed", String(Number(b.dataset.split) === val));
+        });
+      }
+
       function updateSlicePresets() {
         const total = state.totalSms;
         const minPart = Math.max(state.minPart, 1);
+        const step = Math.max(state.alignSms || minPart, 1);
+        const maxU = Math.max(minPart, Math.floor((total - minPart) / step) * step);
         const cap = state.partitionCapability;
-        const unsupported = cap != null && cap !== "HardwareGreenContext";
+        const unsupported = total === 0 || (cap != null && cap !== "HardwareGreenContext");
         document.querySelectorAll("[data-split]").forEach((btn) => {
           const target = Number(btn.dataset.split) || 0;
           let reason = "";
           if (total === 0) {
             reason = "Disabled: device reports 0 compute units / unknown SM count";
-          } else if (unsupported) {
+          } else if (cap != null && cap !== "HardwareGreenContext") {
             reason = `Disabled: hardware Green Context partitioning unsupported (${cap})`;
-          } else if (target > total - minPart) {
-            reason = `Disabled: ${target} urgent SMs leaves fewer than ${minPart} background SMs on ${total}-SM GPU`;
+          } else if (target < minPart || target > maxU) {
+            reason = `Disabled: ${target} urgent SMs outside valid split range ${minPart}–${maxU} on ${total}-SM GPU`;
           }
           btn.disabled = Boolean(reason);
           btn.title = reason || `Reserve ${target} SMs for urgent work`;
         });
+        $("btn-slice-toggle").disabled = unsupported;
+        $("ctrl-sm-slider").disabled = unsupported;
+        $("btn-apply-sm").disabled = unsupported;
         $("sm-align-note").textContent = state.minPart > 0
           ? `Granularity: min ${state.minPart} SMs · step ${state.alignSms || state.minPart} SMs`
           : "-";
       }
 
-      // Live Hardware %smid Die Map + SLICE ON/OFF Toggle (/api/smid + /api/slice)
+      // Live Hardware %smid Die Map (/api/smid + /api/slice)
       function describeSmRole(smIdx) {
         const frame = state.smidFrame;
         if (!frame) return `SM ${smIdx} · awaiting live %smid probe`;
@@ -2158,7 +2310,17 @@
         const bSet = new Set((frame && frame.bg_smids) || []);
         const cSet = new Set((frame && frame.collision_smids) || []);
 
-        let html = "";
+        if (grid.children.length !== total) {
+          const frag = document.createDocumentFragment();
+          for (let i = 0; i < total; i++) {
+            const tile = document.createElement("div");
+            tile.dataset.sm = String(i);
+            tile.tabIndex = 0;
+            tile.textContent = String(i);
+            frag.appendChild(tile);
+          }
+          grid.replaceChildren(frag);
+        }
         for (let i = 0; i < total; i++) {
           let cls = "shared";
           let role = "Idle";
@@ -2167,35 +2329,37 @@
             else if (uSet.has(i)) { cls = "urgent"; role = "Urgent slice"; }
             else if (bSet.has(i)) { cls = "bg"; role = "Background remainder"; }
           }
-          html += `<div class="sm-tile ${cls}" data-sm="${i}" tabindex="0" title="SM ${i}: ${role}" aria-label="SM ${i}: ${role}">${i}</div>`;
+          const tile = grid.children[i];
+          const nextClass = `sm-tile ${cls}`;
+          const nextTitle = `SM ${i}: ${role}`;
+          if (tile.className !== nextClass) tile.className = nextClass;
+          if (tile.title !== nextTitle) {
+            tile.title = nextTitle;
+            tile.setAttribute("aria-label", nextTitle);
+          }
         }
-        grid.innerHTML = html;
 
-        const btn = $("btn-slice-toggle");
         const pill = $("smid-status-pill");
-        const enabled = frame ? Boolean(frame.slice_enabled) : state.sliceEnabled;
-        btn.setAttribute("aria-pressed", String(enabled));
-        btn.textContent = enabled ? "SLICE ON" : "SLICE OFF";
-
         if (!frame) {
           pill.className = "tag tag-neutral";
           pill.textContent = "PENDING";
           $("sm-map-meta").textContent = `${total} total SMs · awaiting /api/smid…`;
           $("sm-geometry-note").textContent = "-";
-          return;
+        } else {
+          if (frame.disjoint) {
+            pill.className = "tag tag-pass";
+            pill.textContent = "DISJOINT";
+          } else {
+            pill.className = "tag tag-fail";
+            pill.textContent = "COLLIDING";
+          }
+          $("sm-map-meta").textContent = `${total} total SMs · source: ${frame.probe_source} · target ${frame.urgent_sms_target} urgent SMs`;
+          $("sm-geometry-note").textContent = frame.disjoint
+            ? `Urgent ${frame.urgent_smids.length} SMs · BG ${frame.bg_smids.length} SMs · 0 collisions`
+            : `Collision across ${frame.collision_smids.length} SMs (urgent ${frame.urgent_smids.length} ∩ bg ${frame.bg_smids.length})`;
         }
 
-        if (frame.disjoint) {
-          pill.className = "tag tag-pass";
-          pill.textContent = "DISJOINT";
-        } else {
-          pill.className = "tag tag-fail";
-          pill.textContent = "COLLIDING";
-        }
-        $("sm-map-meta").textContent = `${total} total SMs · source: ${frame.probe_source} · target ${frame.urgent_sms_target} urgent SMs`;
-        $("sm-geometry-note").textContent = frame.disjoint
-          ? `Urgent ${frame.urgent_smids.length} SMs · BG ${frame.bg_smids.length} SMs · 0 collisions`
-          : `Collision across ${frame.collision_smids.length} SMs (urgent ${frame.urgent_smids.length} ∩ bg ${frame.bg_smids.length})`;
+        if (state.dieViewMode === "3d") requestDieRender();
       }
 
       $("sm-die-grid").addEventListener("mouseover", (e) => {
@@ -2211,8 +2375,10 @@
       });
 
       async function postSlice(enabled, urgentSms) {
-        const btn = $("btn-slice-toggle");
-        btn.disabled = true;
+        const toggleBtn = $("btn-slice-toggle");
+        const applyBtn = $("btn-apply-sm");
+        toggleBtn.disabled = true;
+        applyBtn.disabled = true;
         try {
           const res = await fetch("/api/slice", {
             method: "POST",
@@ -2221,31 +2387,45 @@
           });
           const data = await res.json();
           if (!res.ok) throw new Error(data.error || "Failed to toggle SM slice");
+          state.smSliderTouched = false;
           onSmid(data, true);
+          const summary = data.slice_enabled
+            ? `SM slicing enabled (${data.urgent_sms_target} urgent / ${Math.max(0, data.total_sms - data.urgent_sms_target)} bg SMs · ${data.disjoint ? "DISJOINT" : "COLLIDING"}).`
+            : "SM slicing disabled (all SMs shared).";
+          showToast(summary, !data.slice_enabled || data.disjoint ? "ok" : "warn");
           pushEvent(
             `SM slice ${data.slice_enabled ? "ENABLED" : "DISABLED"} (target ${data.urgent_sms_target} SMs, ${data.disjoint ? "DISJOINT" : "COLLIDING"})`,
-            data.disjoint ? "ok" : "warn"
+            !data.slice_enabled || data.disjoint ? "ok" : "warn"
           );
         } catch (err) {
           showError(String(err));
+          showToast(String(err), "danger");
           pushEvent(`SM slice error: ${err}`, "danger");
         } finally {
-          btn.disabled = false;
+          updateSlicePresets();
+          syncHardwareControllers(null, null);
         }
       }
 
       $("btn-slice-toggle").addEventListener("click", () => {
-        postSlice(!state.sliceEnabled, state.urgentTargetSms);
+        const target = !state.sliceEnabled
+          ? (Number($("ctrl-sm-slider").value) || state.urgentTargetSms)
+          : state.urgentTargetSms;
+        postSlice(!state.sliceEnabled, target);
       });
 
       document.querySelectorAll("[data-split]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const target = Number(btn.dataset.split) || 16;
           state.urgentTargetSms = target;
-          document.querySelectorAll("[data-split]").forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
+          state.smSliderTouched = true;
+          $("ctrl-sm-slider").value = String(target);
+          $("ctrl-sm-val").textContent = `${target} SMs`;
+          syncSplitPresetsPressed(target);
           if (state.sliceEnabled) {
             postSlice(true, target);
           } else {
+            showToast(`Target split set to ${target} SMs. Click "Enable SM Slicing" or "Apply Split" to activate.`, "info");
             renderSmMap();
           }
         });
@@ -2254,11 +2434,14 @@
       function onSmid(frame, forceRender = false) {
         if (!frame) return;
         state.sliceEnabled = Boolean(frame.slice_enabled);
-        if (frame.urgent_sms_target) state.urgentTargetSms = frame.urgent_sms_target;
+        if (frame.urgent_sms_target && !state.smSliderTouched) {
+          state.urgentTargetSms = frame.urgent_sms_target;
+        }
         state.smidFrame = frame;
-        document.querySelectorAll("[data-split]").forEach((b) => {
-          b.setAttribute("aria-pressed", String(Number(b.dataset.split) === state.urgentTargetSms));
-        });
+        if (!state.smSliderTouched) {
+          syncSplitPresetsPressed(state.urgentTargetSms);
+        }
+        syncHardwareControllers(null, null);
         if (!state.paused || forceRender) {
           renderSmMap();
         }
@@ -2287,9 +2470,13 @@
           b.textContent = `GPU ${d.capabilities.device_index}: ${d.capabilities.name}`;
           b.addEventListener("click", () => {
             state.selectedGpu = idx;
+            state.smSliderTouched = false;
+            state.powerSliderTouched = false;
             renderDeviceRail(devices);
             renderTelemetry(devices[idx]);
             renderChart();
+            renderSmMap();
+            showToast(`Switched telemetry view to GPU ${d.capabilities.device_index}: ${d.capabilities.name}.`, "info");
           });
           rail.appendChild(b);
         });
@@ -2429,6 +2616,14 @@
           `<li class="kv-row"><span class="kv-key">${escHtml(k)}</span><span class="kv-val mono">${isRaw ? v : v}</span></li>`
         ).join("");
         $("dev-hw-energy").textContent = `HW energy: ${cap.supports_hw_energy ? "active" : "trapezoid"}`;
+        const noteEl = $("sm-device-note");
+        if (state.latestDevices && state.latestDevices.length > 1 && state.selectedGpu !== state.monitoredDeviceIndex) {
+          noteEl.innerHTML = `<strong>Note:</strong> Viewing telemetry for GPU ${escHtml(cap.device_index)}, while live <span class="mono">%smid</span> probing monitors GPU ${escHtml(state.monitoredDeviceIndex)}.`;
+        } else {
+          noteEl.innerHTML = `<strong>Enable SM Slicing</strong> assigns disjoint Green Context SMs to urgent vs background streams; when disabled, all SMs are shared.`;
+        }
+        syncHardwareControllers(cap, s);
+        if (state.dieViewMode === "3d") requestDieRender();
       }
 
       function renderChart() {
@@ -2549,9 +2744,24 @@
       function onTick(payload) {
         $("app-version").textContent = `v${payload.version}`;
         $("dev-sample-rate").textContent = `Polling: ${payload.interval_ms} ms`;
+        state.latestDevices = payload.devices || [];
+        state.hasBenchJson = Boolean(payload.has_bench_json);
+        state.clusterEnabled = Boolean(payload.cluster_enabled);
+        state.monitoredDeviceIndex = Number.isInteger(payload.monitored_device_index) ? payload.monitored_device_index : 0;
+        syncClusterAvailability();
+
+        if (!state.gpuInitialized && state.latestDevices.length > 0) {
+          state.gpuInitialized = true;
+          if (state.monitoredDeviceIndex >= 0 && state.monitoredDeviceIndex < state.latestDevices.length) {
+            state.selectedGpu = state.monitoredDeviceIndex;
+          }
+        }
+
+        state.lastConnDotClass = "dot pulse";
+        state.lastConnText = `Live ${payload.backend.toUpperCase()} (${payload.devices.length})`;
         if (!state.paused) {
-          $("conn-dot").className = "dot pulse";
-          $("conn-text").textContent = `Live ${payload.backend.toUpperCase()} (${payload.devices.length})`;
+          $("conn-dot").className = state.lastConnDotClass;
+          $("conn-text").textContent = state.lastConnText;
         }
 
         payload.devices.forEach((d, idx) => {
@@ -2656,6 +2866,7 @@
           el.classList.toggle("highlighted", match);
           el.classList.toggle("pinned", state.pinnedCond != null && el.dataset.cond === state.pinnedCond);
         });
+        if (state.paretoViewMode === "3d") renderPareto3D();
       }
 
       document.querySelectorAll("[data-bmetric]").forEach((btn) => {
@@ -2666,16 +2877,29 @@
         });
       });
 
-      async function loadBench() {
+      async function loadBench(explicitClick = false) {
         const btn = $("btn-reload-bench");
         btn.disabled = true;
         btn.innerHTML = `<span class="spinner" aria-hidden="true"></span> Loading…`;
         try {
+          if (explicitClick || state.hasBenchJson !== true) {
+            await refreshSnapshotMeta();
+          }
+          if (state.hasBenchJson !== true) {
+            $("bench-empty").style.display = "block";
+            $("bench-content").style.display = "none";
+            $("bench-meta").textContent = "No benchmark report";
+            if (explicitClick) {
+              showToast("No benchmark report found on disk yet.", "info");
+            }
+            return;
+          }
           const res = await fetch("/api/bench");
           if (!res.ok) {
             $("bench-empty").style.display = "block";
             $("bench-content").style.display = "none";
-            $("bench-meta").textContent = "No benchmark file";
+            $("bench-meta").textContent = "No benchmark report";
+            showToast("Benchmark report could not be loaded.", "warn");
             return;
           }
           const data = await res.json();
@@ -2687,11 +2911,15 @@
           $("bench-empty").style.display = "none";
           $("bench-content").style.display = "block";
           renderBench();
+          if (explicitClick) {
+            showToast("Benchmark report reloaded.", "ok");
+          }
         } catch (err) {
           showError(`Failed to load benchmark JSON: ${err}`);
+          showToast(`Failed to load benchmark JSON: ${err}`, "danger");
         } finally {
           btn.disabled = false;
-          btn.textContent = "Reload data";
+          btn.textContent = "Reload Data";
         }
       }
 
@@ -2718,12 +2946,13 @@
           : "Higher is better at fixed offered rate; evaluate alongside BG retention.";
 
         const maxVal = isP99
-          ? Math.max(...rows.map((r) => Math.max(r.m.urgent_p99_ms, (r.m.urgent_p99_ci95 || [0, 0])[1])), 0.001)
-          : Math.max(...rows.map((r) => Math.max(r.m.eta_cw, (r.m.eta_cw_ci95 || [0, 0])[1])), 1);
+          ? Math.max(...rows.map((r) => Math.max(Number(r.m?.urgent_p99_ms) || 0, Number(r.m?.urgent_p99_ci95?.[1]) || 0)), 0.001)
+          : Math.max(...rows.map((r) => Math.max(Number(r.m?.eta_cw) || 0, Number(r.m?.eta_cw_ci95?.[1]) || 0)), 1);
 
         $("bench-metric-bars").innerHTML = rows.map(({ key, m }) => {
-          const val = isP99 ? m.urgent_p99_ms : m.eta_cw;
-          const ci = isP99 ? (m.urgent_p99_ci95 || [val, val]) : (m.eta_cw_ci95 || [val, val]);
+          const val = Number(isP99 ? m?.urgent_p99_ms : m?.eta_cw) || 0;
+          const rawCi = isP99 ? m?.urgent_p99_ci95 : m?.eta_cw_ci95;
+          const ci = Array.isArray(rawCi) && rawCi.length >= 2 ? [Number(rawCi[0]) || 0, Number(rawCi[1]) || 0] : [val, val];
           const w = Math.min(100, (100 * val) / maxVal);
           const c0 = Math.min(100, (100 * ci[0]) / maxVal);
           const c1 = Math.min(100, (100 * ci[1]) / maxVal);
@@ -2771,32 +3000,48 @@
           grp.appendChild(b);
         });
 
-        const solo = data.solos[state.benchRegime];
+        const solo = (data.solos || {})[state.benchRegime];
         const probe = data.nway_split_probe;
-        $("bench-meta").textContent = `${data.device.device_name} · ${data.rounds} ABBA rounds`;
-        $("bench-method-left").textContent = `Measured on ${data.device.device_name} · ${data.rounds} mirrored ABBA rounds · open-loop fixed arrivals · uncensored tails · Student-t 95% CIs`;
-        $("bench-probe-meta").textContent = probe ? `3-way probe [${probe.actual_sms.join(",")}] disjoint=${probe.pairwise_disjoint}` : "";
-        $("bench-sla-meta").textContent = solo ? `Solo SLA ${solo.sla_ms.toFixed(3)} ms (${solo.mean_sm_clock_mhz.toFixed(0)} MHz)` : "-";
-        $("bench-arrival-meta").textContent = `Workload ID: ${state.benchRegime} · bg_ring_depth=${data.bg_ring_depth} · meter=${(data.energy_sources_observed || []).join(",")}`;
+        const devName = (data.device && data.device.device_name) || "GPU";
+        const roundsStr = data.rounds != null ? `${data.rounds} ABBA rounds` : "ABBA benchmark";
+        $("bench-meta").textContent = `${devName} · ${roundsStr}`;
+        $("bench-method-left").textContent = `Measured on ${devName} · ${data.rounds ?? "-"} mirrored ABBA rounds · open-loop fixed arrivals · uncensored tails · Student-t 95% CIs`;
+        $("bench-probe-meta").textContent = probe && Array.isArray(probe.actual_sms) ? `3-way probe [${probe.actual_sms.join(",")}] disjoint=${probe.pairwise_disjoint}` : "";
+        const soloSlaStr = solo && Number.isFinite(solo.sla_ms) ? solo.sla_ms.toFixed(3) : "-";
+        const soloClkStr = solo && Number.isFinite(solo.mean_sm_clock_mhz) ? solo.mean_sm_clock_mhz.toFixed(0) : "-";
+        $("bench-sla-meta").textContent = solo ? `Solo SLA ${soloSlaStr} ms (${soloClkStr} MHz)` : "-";
+        $("bench-arrival-meta").textContent = `Workload ID: ${state.benchRegime} · bg_ring_depth=${data.bg_ring_depth ?? "-"} · meter=${(data.energy_sources_observed || []).join(",") || "-"}`;
 
-        const conds = data.summary[state.benchRegime] || {};
+        const conds = (data.summary || {})[state.benchRegime] || {};
         const rows = currentBenchRows();
         const unp = conds["unpartitioned"];
-        const bestEta = rows.reduce((a, b) => (b.m.eta_cw > a.m.eta_cw ? b : a), rows[0]);
+        const bestEta = rows.length ? rows.reduce((a, b) => ((b.m?.eta_cw ?? -1) > (a.m?.eta_cw ?? -1) ? b : a), rows[0]) : null;
         const vsStatic = (data.paired_abba_vs_static || {})[state.benchRegime];
+        const preregKey = data.preregistered_static_split;
 
-        if (state.benchRegime === "phase_shift_mixed" && vsStatic && data.preregistered_static_split && vsStatic[data.preregistered_static_split]) {
-          const p = vsStatic[data.preregistered_static_split];
+        if (state.benchRegime === "phase_shift_mixed" && vsStatic && preregKey && vsStatic[preregKey] && conds["adaptive_roofline"] && conds[preregKey]) {
+          const p = vsStatic[preregKey];
           const ad = conds["adaptive_roofline"];
-          const st = conds[data.preregistered_static_split];
+          const st = conds[preregKey];
+          const bgDelta = p.bg_retention_delta && Number.isFinite(p.bg_retention_delta.median) ? p.bg_retention_delta.median.toFixed(1) : "-";
+          const etaDelta = p.eta_cw_delta && Number.isFinite(p.eta_cw_delta.median) ? p.eta_cw_delta.median.toFixed(2) : "-";
+          const adBg = Number.isFinite(ad.bg_throughput_retention_pct) ? ad.bg_throughput_retention_pct.toFixed(1) + "%" : "-";
+          const stBg = Number.isFinite(st.bg_throughput_retention_pct) ? st.bg_throughput_retention_pct.toFixed(1) + "%" : "-";
           $("bench-verdict").innerHTML =
-            `<strong>Observed tradeoff:</strong> Adaptive Roofline keeps <strong>+${p.bg_retention_delta.median.toFixed(1)} pp</strong> more background throughput than pre-registered ${escHtml(labelPolicy(p.condition, null))} (${ad.bg_throughput_retention_pct.toFixed(1)}% vs ${st.bg_throughput_retention_pct.toFixed(1)}%), while trailing by <span class="mono">${p.eta_cw_delta.median.toFixed(2)} U/J</span> on urgent goodput due to per-phase probe windows inside a ${escHtml(data.window_s)} s run.`;
+            `<strong>Observed tradeoff:</strong> Adaptive Roofline keeps <strong>+${escHtml(bgDelta)} pp</strong> more background throughput than pre-registered ${escHtml(labelPolicy(p.condition || preregKey, null))} (${escHtml(adBg)} vs ${escHtml(stBg)}), while trailing by <span class="mono">${escHtml(etaDelta)} U/J</span> on urgent goodput due to per-phase probe windows inside a ${escHtml(data.window_s ?? "-")} s run.`;
         } else if (state.benchRegime === "memory_bound_triad") {
           $("bench-verdict").innerHTML =
-            `<strong>Negative control:</strong> all splits complete 100% of offered arrivals at 0.0% SLA against the ${solo.sla_ms.toFixed(3)} ms solo SLA because streaming 384 MB saturates shared GDDR7 memory channels.`;
-        } else if (unp && bestEta) {
+            `<strong>Negative control:</strong> all splits complete 100% of offered arrivals at 0.0% SLA against the ${escHtml(soloSlaStr)} ms solo SLA because streaming 384 MB saturates shared GDDR7 memory channels.`;
+        } else if (unp && bestEta && bestEta.m) {
+          const unpP99 = Number.isFinite(unp.urgent_p99_ms) ? unp.urgent_p99_ms.toFixed(3) : "-";
+          const bestP99 = Number.isFinite(bestEta.m.urgent_p99_ms) ? bestEta.m.urgent_p99_ms.toFixed(3) : "-";
+          const unpSla = Number.isFinite(unp.sla_compliance_rate) ? (100 * unp.sla_compliance_rate).toFixed(1) : "-";
+          const bestSla = Number.isFinite(bestEta.m.sla_compliance_rate) ? (100 * bestEta.m.sla_compliance_rate).toFixed(1) : "-";
+          const bestBg = Number.isFinite(bestEta.m.bg_throughput_retention_pct) ? bestEta.m.bg_throughput_retention_pct.toFixed(1) : "100.0";
           $("bench-verdict").innerHTML =
-            `<strong>Measured result:</strong> ${escHtml(labelPolicy(bestEta.key, null))} cuts p99 from <span class="mono">${unp.urgent_p99_ms.toFixed(3)} ms</span> to <span class="mono">${bestEta.m.urgent_p99_ms.toFixed(3)} ms</span> and raises SLA from <span class="mono">${(100 * unp.sla_compliance_rate).toFixed(1)}%</span> to <span class="mono">${(100 * bestEta.m.sla_compliance_rate).toFixed(1)}%</span> while retaining <span class="mono">${(bestEta.m.bg_throughput_retention_pct ?? 100).toFixed(1)}%</span> background throughput.`;
+            `<strong>Measured result:</strong> ${escHtml(labelPolicy(bestEta.key, null))} cuts p99 from <span class="mono">${escHtml(unpP99)} ms</span> to <span class="mono">${escHtml(bestP99)} ms</span> and raises SLA from <span class="mono">${escHtml(unpSla)}%</span> to <span class="mono">${escHtml(bestSla)}%</span> while retaining <span class="mono">${escHtml(bestBg)}%</span> background throughput.`;
+        } else {
+          $("bench-verdict").textContent = "Benchmark metrics loaded.";
         }
 
         // Pareto SVG with shaded target zone (SLA >= 80%, BG >= 80%) and non-overlapping labels
@@ -2863,34 +3108,46 @@
         }
 
         $("bench-tbody").innerHTML = rows.map(({ key, m }) => {
-          const ci = m.eta_cw_ci95 || [m.eta_cw, m.eta_cw];
-          const sw = m.adaptive_switches_median != null ? ` (${m.adaptive_switches_median.toFixed(1)} sw/rd)` : "";
+          const eta = Number.isFinite(m?.eta_cw) ? m.eta_cw : 0;
+          const rawCi = m?.eta_cw_ci95;
+          const ci = Array.isArray(rawCi) && rawCi.length >= 2
+            ? [Number.isFinite(rawCi[0]) ? rawCi[0] : eta, Number.isFinite(rawCi[1]) ? rawCi[1] : eta]
+            : [eta, eta];
+          const sw = Number.isFinite(m?.adaptive_switches_median) ? ` (${m.adaptive_switches_median.toFixed(1)} sw/rd)` : "";
+          const p50 = Number.isFinite(m?.urgent_p50_ms) ? m.urgent_p50_ms.toFixed(3) : "-";
+          const p99 = Number.isFinite(m?.urgent_p99_ms) ? m.urgent_p99_ms.toFixed(3) : "-";
+          const comp = Number.isFinite(m?.completion_rate) ? `${(100 * m.completion_rate).toFixed(1)}%` : "100.0%";
+          const sla = Number.isFinite(m?.sla_compliance_rate) ? `${(100 * m.sla_compliance_rate).toFixed(1)}%` : "-";
+          const bgRate = Number.isFinite(m?.bg_throughput) ? `${m.bg_throughput.toFixed(2)} ${escHtml(m?.bg_throughput_unit || "")}` : "-";
+          const bgRet = Number.isFinite(m?.bg_throughput_retention_pct) ? `${m.bg_throughput_retention_pct.toFixed(1)}%` : "-";
+          const pwr = Number.isFinite(m?.mean_power_w) ? m.mean_power_w.toFixed(1) : "-";
           return `<tr data-cond="${escHtml(key)}">
             <td>${escHtml(labelPolicy(key, data.preregistered_static_split))}${escHtml(sw)}</td>
-            <td class="num">${m.urgent_sms}/${m.background_sms}</td>
-            <td class="num">${m.urgent_p50_ms.toFixed(3)}</td>
-            <td class="num">${m.urgent_p99_ms.toFixed(3)}</td>
-            <td class="num">${(100 * (m.completion_rate ?? 1)).toFixed(1)}%</td>
-            <td class="num">${(100 * m.sla_compliance_rate).toFixed(1)}%</td>
-            <td class="num">${m.bg_throughput.toFixed(2)} ${escHtml(m.bg_throughput_unit)}</td>
-            <td class="num">${m.bg_throughput_retention_pct != null ? m.bg_throughput_retention_pct.toFixed(1) + "%" : "-"}</td>
-            <td class="num">${m.mean_power_w.toFixed(1)}</td>
-            <td class="num">${m.eta_cw.toFixed(2)} [${ci[0].toFixed(2)}, ${ci[1].toFixed(2)}]</td>
+            <td class="num">${escHtml(m?.urgent_sms ?? "-")}/${escHtml(m?.background_sms ?? "-")}</td>
+            <td class="num">${p50}</td>
+            <td class="num">${p99}</td>
+            <td class="num">${comp}</td>
+            <td class="num">${sla}</td>
+            <td class="num">${bgRate}</td>
+            <td class="num">${bgRet}</td>
+            <td class="num">${pwr}</td>
+            <td class="num">${eta.toFixed(2)} [${ci[0].toFixed(2)}, ${ci[1].toFixed(2)}]</td>
           </tr>`;
         }).join("");
 
         wireCrossHighlight();
         setHighlight(null);
 
-        if (vsStatic && data.preregistered_static_split && vsStatic[data.preregistered_static_split]) {
-          const p = vsStatic[data.preregistered_static_split];
+        if (vsStatic && preregKey && vsStatic[preregKey] && vsStatic[preregKey].p99_delta_ms && vsStatic[preregKey].bg_retention_delta && vsStatic[preregKey].eta_cw_delta) {
+          const p = vsStatic[preregKey];
           $("bench-paired-note").textContent =
-            `Paired ABBA (Adaptive minus pre-registered ${labelPolicy(p.condition, null)}, n=${data.rounds}): Δp99 ${p.p99_delta_ms.median >= 0 ? "+" : ""}${p.p99_delta_ms.median.toFixed(3)} ms [${p.p99_delta_ms.ci95_low.toFixed(3)}, ${p.p99_delta_ms.ci95_high.toFixed(3)}] · ΔBG ${p.bg_retention_delta.median >= 0 ? "+" : ""}${p.bg_retention_delta.median.toFixed(1)} pp [${p.bg_retention_delta.ci95_low.toFixed(1)}, ${p.bg_retention_delta.ci95_high.toFixed(1)}] · Δη ${p.eta_cw_delta.median >= 0 ? "+" : ""}${p.eta_cw_delta.median.toFixed(2)} [${p.eta_cw_delta.ci95_low.toFixed(2)}, ${p.eta_cw_delta.ci95_high.toFixed(2)}] U/J.`;
+            `Paired ABBA (Adaptive minus pre-registered ${labelPolicy(p.condition || preregKey, null)}, n=${data.rounds ?? "-"}): Δp99 ${p.p99_delta_ms.median >= 0 ? "+" : ""}${p.p99_delta_ms.median.toFixed(3)} ms [${p.p99_delta_ms.ci95_low.toFixed(3)}, ${p.p99_delta_ms.ci95_high.toFixed(3)}] · ΔBG ${p.bg_retention_delta.median >= 0 ? "+" : ""}${p.bg_retention_delta.median.toFixed(1)} pp [${p.bg_retention_delta.ci95_low.toFixed(1)}, ${p.bg_retention_delta.ci95_high.toFixed(1)}] · Δη ${p.eta_cw_delta.median >= 0 ? "+" : ""}${p.eta_cw_delta.median.toFixed(2)} [${p.eta_cw_delta.ci95_low.toFixed(2)}, ${p.eta_cw_delta.ci95_high.toFixed(2)}] U/J.`;
         } else {
           $("bench-paired-note").textContent = "Compare Goodput / J alongside BG Retained and Completed% under matched power limits.";
         }
+        if (state.paretoViewMode === "3d") renderPareto3D();
       }
-      $("btn-reload-bench").addEventListener("click", loadBench);
+      $("btn-reload-bench").addEventListener("click", () => loadBench(true));
 
       // ===================================================================
       // VIEW 3: CLUSTER & FABRIC CONTROL
@@ -2922,12 +3179,14 @@
         if (msg) {
           errEl.textContent = msg;
           errEl.classList.add("visible");
+          showToast(msg, "warn");
           gpusEl.focus();
           return;
         }
         errEl.classList.remove("visible");
 
         const btn = $("btn-run-plan");
+        btn.dataset.busy = "1";
         btn.disabled = true;
         btn.innerHTML = `<span class="spinner" aria-hidden="true"></span> Checking…`;
         try {
@@ -2942,11 +3201,13 @@
           });
           const data = await res.json();
           if (res.status === 501 || res.status === 503) {
+            if (res.status === 501) state.clusterEnabled = false;
             $("sim-unavailable-text").textContent = data.error || "Cluster & fabric control requires coreweir-cluster.";
             $("sim-unavailable-banner").classList.add("visible");
             $("plan-meta").textContent = res.status === 501 ? "Requires coreweir-cluster" : "Live telemetry unavailable";
             $("plan-tbody").innerHTML = `<tr><td colspan="7" class="val-muted">Start monitor via coreweir-cluster to run live Safety-Twin checks.</td></tr>`;
             $("fabric-bars").innerHTML = `<p class="note-text">Waiting for coreweir-cluster host fabric measurements.</p>`;
+            showToast(data.error || "Cluster handler unavailable.", "warn");
             return;
           }
           if (!res.ok) throw new Error(data.error || "Safety twin check failed");
@@ -2994,12 +3255,16 @@
           const fleetTag = data.fleet_source ? ` · Fleet: ${data.fleet_source}` : "";
           $("plan-impact-note").textContent =
             `Reference 1024-GPU site projection: ${imp.saved_mwh.toFixed(1)} MWh/yr saved · ${intFmt.format(Math.round(imp.saved_water_l))} L/yr direct water (+${intFmt.format(Math.round(imp.nordic_water_l))} L/yr Nordic shift) · €${intFmt.format(Math.round(imp.saved_eur))}/yr${fleetTag}.`;
+          showToast(`Safety Twin selected ${labelPlan(data.selected.plan_id)} (${data.controller_ms.toFixed(2)} ms).`, "ok");
           pushEvent(`Cluster twin (${data.burst ? "burst" : "normal"}, ${data.offline ? "offline" : "online"}) → ${data.selected.plan_id}`, "ok");
         } catch (err) {
+          $("plan-meta").textContent = "Safety check failed";
           showError(String(err));
+          showToast(String(err), "danger");
         } finally {
-          btn.disabled = false;
-          btn.textContent = "Run safety check";
+          delete btn.dataset.busy;
+          btn.textContent = "Run Safety Check";
+          syncClusterAvailability();
         }
       }
 
@@ -3014,6 +3279,7 @@
         if (firstErr) {
           errEl.textContent = firstErr;
           errEl.classList.add("visible");
+          showToast(firstErr, "warn");
           const invalid = [wEl, rEl, winEl].find((el) => el.getAttribute("aria-invalid") === "true");
           if (invalid) invalid.focus();
           return;
@@ -3021,8 +3287,10 @@
         errEl.classList.remove("visible");
 
         const btn = $("btn-run-hier");
+        btn.dataset.busy = "1";
         btn.disabled = true;
         btn.innerHTML = `<span class="spinner" aria-hidden="true"></span> Running…`;
+        $("hier-meta").textContent = "Running live 4-tier ablation…";
         try {
           const workers = Number(wEl.value);
           const rounds = Number(rEl.value);
@@ -3034,10 +3302,14 @@
           });
           const r = await res.json();
           if (res.status === 501 || res.status === 503) {
+            if (res.status === 501) state.clusterEnabled = false;
             $("sim-unavailable-text").textContent = r.error || "Live GPU/NVML hardware unavailable for 4-tier control.";
             $("sim-unavailable-banner").classList.add("visible");
             $("hier-meta").textContent = res.status === 501 ? "Requires coreweir-cluster" : "Live GPU/NVML unavailable";
+            $("hier-bars-eta").innerHTML = `<p class="note-text">Live 4-tier ablation unavailable on this host.</p>`;
+            $("hier-bars-bg").innerHTML = `<p class="note-text">Live 4-tier ablation unavailable on this host.</p>`;
             $("hier-tbody").innerHTML = `<tr><td colspan="8" class="val-muted">Start monitor via coreweir-cluster on a CUDA/NVML host to run live 4-tier ablations.</td></tr>`;
+            showToast(r.error || "4-tier ablation unavailable.", "warn");
             return;
           }
           if (!res.ok) throw new Error(r.error || "Hierarchy ablation failed");
@@ -3113,17 +3385,32 @@
           const bgDrop = 100 * (1 - r.coreweir.bg_shortfall / Math.max(r.ablation_static_split.bg_shortfall, 1));
           $("hier-summary-note").textContent =
             `CoreWeir vs Baseline: +${r.eta_cw_gain_pct.toFixed(1)}% goodput/J [${r.eta_cw_gain_pct_ci95[0].toFixed(1)}%, ${r.eta_cw_gain_pct_ci95[1].toFixed(1)}%], +${r.sla_gain_pct_pts.toFixed(1)} pp SLA, -${(100 * r.effective_time_loss_reduction).toFixed(2)} pp effective loss · vs Static Split: ${r.eta_cw_vs_static_split_pct >= 0 ? "+" : ""}${r.eta_cw_vs_static_split_pct.toFixed(1)}% urgent goodput/J, ${bgDrop.toFixed(0)}% less background shortfall, and ${r.coreweir.unsafe_plans_executed} unsafe plans.`;
+          showToast(`4-tier ablation complete (${r.config.n_workers} workers × ${r.config.rounds} rounds).`, "ok");
           pushEvent(`Live 4-tier ablation complete (${r.config.n_workers} workers × ${r.config.rounds} rounds)`, "ok");
         } catch (err) {
+          $("hier-meta").textContent = "Ablation failed";
+          $("hier-bars-eta").innerHTML = `<p class="note-text">Ablation failed — see error banner.</p>`;
+          $("hier-bars-bg").innerHTML = `<p class="note-text">Ablation failed — see error banner.</p>`;
+          $("hier-tbody").innerHTML = `<tr><td colspan="8" class="val-muted">Ablation failed — see error banner for details.</td></tr>`;
           showError(String(err));
+          showToast(String(err), "danger");
         } finally {
-          btn.disabled = false;
-          btn.textContent = "Run live 4-tier ablation";
+          delete btn.dataset.busy;
+          btn.textContent = "Run Live 4-Tier Ablation";
+          syncClusterAvailability();
         }
       }
 
       $("btn-run-plan").addEventListener("click", runPlan);
       $("btn-run-hier").addEventListener("click", runHierarchy);
+      $("plan-gpus").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") { e.preventDefault(); runPlan(); }
+      });
+      ["hier-workers", "hier-rounds", "hier-window-s"].forEach((id) => {
+        $(id).addEventListener("keydown", (e) => {
+          if (e.key === "Enter") { e.preventDefault(); runHierarchy(); }
+        });
+      });
 
       // ===================================================================
       // LIVE HARDWARE CONTROLLERS (SM Slice Slider & NVML Power Cap Slider)
@@ -3133,55 +3420,77 @@
         const total = Math.max(8, state.totalSms || 60);
         const minP = Math.max(1, state.minPart || 8);
         const step = Math.max(1, state.alignSms || minP);
-        const maxU = Math.max(minP, total - minP);
+        const maxU = Math.max(minP, Math.floor((total - minP) / step) * step);
         smSlider.min = String(minP);
         smSlider.max = String(maxU);
         smSlider.step = String(step);
-        const clampedU = Math.max(minP, Math.min(maxU, state.urgentTargetSms));
-        smSlider.value = String(clampedU);
-        $("ctrl-sm-val").textContent = `${clampedU} SMs`;
+        if (!state.smSliderTouched) {
+          const clampedU = Math.max(minP, Math.min(maxU, state.urgentTargetSms));
+          smSlider.value = String(clampedU);
+          $("ctrl-sm-val").textContent = `${clampedU} SMs`;
+          syncSplitPresetsPressed(clampedU);
+        }
         $("ctrl-sm-bounds").textContent = `Range: ${minP}–${maxU} SMs (step ${step}) · total ${total}`;
-        const unsupported = cap && cap.partition_capability && cap.partition_capability !== "HardwareGreenContext";
+        const capName = (cap && cap.partition_capability) || state.partitionCapability;
+        const unsupported = state.totalSms === 0 || (capName != null && capName !== "HardwareGreenContext");
         smSlider.disabled = Boolean(unsupported);
         $("btn-apply-sm").disabled = Boolean(unsupported);
+        $("btn-slice-toggle").disabled = Boolean(unsupported);
+        $("btn-slice-toggle").setAttribute("aria-pressed", String(state.sliceEnabled));
+        $("btn-slice-toggle").textContent = state.sliceEnabled ? "Disable SM Slicing" : "Enable SM Slicing";
+
+        const activeU = (state.smidFrame && state.smidFrame.urgent_sms_target) || state.urgentTargetSms;
         const smSt = $("ctrl-sm-status");
         if (state.sliceEnabled) {
           smSt.className = "tag tag-pass";
-          smSt.textContent = `ACTIVE (${state.urgentTargetSms}/${total - state.urgentTargetSms})`;
+          smSt.textContent = `SLICED (${activeU}u / ${Math.max(0, total - activeU)}b)`;
         } else {
           smSt.className = "tag tag-neutral";
-          smSt.textContent = "UNPARTITIONED";
+          smSt.textContent = "UNPARTITIONED (shared)";
         }
 
         if (cap && snap) {
           state.lastGpuUtil = snap.gpu_util_pct ?? state.lastGpuUtil;
           state.lastTempC = snap.temp_c ?? state.lastTempC;
+          state.lastPowerLimitW = snap.power_limit_w ?? state.lastPowerLimitW;
           const pSlider = $("ctrl-power-slider");
+          const pApply = $("btn-apply-power");
+          const pReset = $("btn-reset-power");
           const bounds = Array.isArray(cap.power_bounds_w) && cap.power_bounds_w.length === 2 ? cap.power_bounds_w : null;
           if (bounds) {
             pSlider.min = String(Math.ceil(bounds[0]));
             pSlider.max = String(Math.floor(bounds[1]));
-            $("ctrl-power-bounds").textContent = `NVML bounds: ${bounds[0].toFixed(0)}–${bounds[1].toFixed(0)} W`;
-          } else {
-            $("ctrl-power-bounds").textContent = "NVML bounds: unavailable";
           }
+          const supportsCap = Boolean(cap.supports_power_cap);
+          pSlider.disabled = !supportsCap;
+          pApply.disabled = !supportsCap;
+          pReset.disabled = !supportsCap || !state.powerSliderTouched;
+
+          if (supportsCap) {
+            $("ctrl-power-bounds").textContent = bounds
+              ? `NVML bounds: ${bounds[0].toFixed(0)}–${bounds[1].toFixed(0)} W`
+              : "NVML bounds: unavailable";
+          } else {
+            $("ctrl-power-bounds").textContent = bounds
+              ? `Read-only VBIOS (${bounds[0].toFixed(0)}–${bounds[1].toFixed(0)} W fixed)`
+              : "Read-only VBIOS (power limit write unsupported)";
+            const pst = $("ctrl-power-status");
+            pst.className = "tag tag-warn";
+            pst.textContent = "READ-ONLY VBIOS";
+          }
+
           if (!state.powerSliderTouched && snap.power_limit_w != null) {
             pSlider.value = String(Math.round(snap.power_limit_w));
             $("ctrl-power-val").textContent = `${Math.round(snap.power_limit_w)} W`;
-          }
-          if (!cap.supports_power_cap) {
-            const pst = $("ctrl-power-status");
-            if (pst.textContent === "STANDBY") {
-              pst.className = "tag tag-warn";
-              pst.textContent = "READ-ONLY";
-            }
           }
         }
       }
 
       $("ctrl-sm-slider").addEventListener("input", (e) => {
         const v = Number(e.target.value) || 16;
+        state.smSliderTouched = true;
         $("ctrl-sm-val").textContent = `${v} SMs`;
+        syncSplitPresetsPressed(v);
       });
       $("btn-apply-sm").addEventListener("click", () => {
         const target = Number($("ctrl-sm-slider").value) || 16;
@@ -3190,7 +3499,18 @@
       });
       $("ctrl-power-slider").addEventListener("input", (e) => {
         state.powerSliderTouched = true;
+        $("btn-reset-power").disabled = false;
         $("ctrl-power-val").textContent = `${Number(e.target.value).toFixed(0)} W`;
+      });
+      $("btn-reset-power").addEventListener("click", () => {
+        if (state.lastPowerLimitW != null) {
+          const w = Math.round(state.lastPowerLimitW);
+          $("ctrl-power-slider").value = String(w);
+          $("ctrl-power-val").textContent = `${w} W`;
+        }
+        state.powerSliderTouched = false;
+        $("btn-reset-power").disabled = true;
+        showToast("Power cap slider reset to active hardware limit.", "info");
       });
       $("btn-apply-power").addEventListener("click", async () => {
         const btn = $("btn-apply-power");
@@ -3206,37 +3526,30 @@
           });
           const data = await res.json();
           if (!res.ok) throw new Error(data.error || "Power cap request failed");
+          state.powerSliderTouched = false;
+          if (data.active_limit_w != null) state.lastPowerLimitW = data.active_limit_w;
           if (data.applied) {
             st.className = "tag tag-pass";
             st.textContent = `APPLIED ${watts.toFixed(0)} W`;
+            showToast(data.message || `Applied ${watts.toFixed(0)} W power cap.`, "ok");
             pushEvent(data.message || `Applied ${watts.toFixed(0)} W power cap`, "ok");
           } else {
             st.className = "tag tag-warn";
             st.textContent = "PRIVILEGE / RO";
+            showToast(data.message || "Power cap write unsupported or requires admin privileges.", "warn");
             pushEvent(data.message || "Power cap write unsupported or needs admin", "warn");
           }
-          state.powerSliderTouched = false;
         } catch (err) {
           st.className = "tag tag-fail";
           st.textContent = "ERROR";
           showError(String(err));
+          showToast(String(err), "danger");
         } finally {
           btn.disabled = false;
-          btn.textContent = "Apply cap";
+          btn.textContent = "Apply Cap";
+          $("btn-reset-power").disabled = !state.powerSliderTouched;
         }
       });
-
-      // Hook live controller sync into renderTelemetry & onSmid cleanly
-      const _origRenderTelemetry = renderTelemetry;
-      renderTelemetry = function (frame) {
-        _origRenderTelemetry(frame);
-        if (frame) syncHardwareControllers(frame.capabilities, frame.snapshot);
-      };
-      const _origOnSmid = onSmid;
-      onSmid = function (frame, forceRender = false) {
-        _origOnSmid(frame, forceRender);
-        syncHardwareControllers(null, null);
-      };
 
       // ===================================================================
       // INTERACTIVE 3D ENGINE (Right-Handed Look-At Camera + Lambert Shading)
@@ -3496,13 +3809,14 @@
         dieCam.autoOrbit = false;
         $("btn-die-orbit").setAttribute("aria-pressed", "false");
         syncDieSliders();
+        requestDieRender();
       }
 
       function renderDie3D() {
         const canvas = $("die-3d-canvas");
-        if (!canvas || state.dieViewMode !== "3d" || !$("panel-live").classList.contains("active")) return;
+        if (!canvas || state.dieViewMode !== "3d" || !$("panel-live").classList.contains("active")) return false;
         const rect = canvas.getBoundingClientRect();
-        if (rect.width < 10 || rect.height < 10) return;
+        if (rect.width < 10 || rect.height < 10) return false;
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
         const cw = rect.width, ch = rect.height;
         if (canvas.width !== Math.round(cw * dpr) || canvas.height !== Math.round(ch * dpr)) {
@@ -3552,6 +3866,7 @@
         // Compute heights and sort SM pillars strictly far -> near from eye
         const hScale = dieCam.heightScale;
         const pillars = [];
+        let converging = false;
         for (let i = 0; i < total; i++) {
           const r = Math.floor(i / cols);
           const c = i % cols;
@@ -3566,7 +3881,13 @@
             else { role = "idle"; baseH = 0.22; }
           }
           const targetH = Math.max(0.12, baseH * hScale);
-          dieHeights[i] += (targetH - dieHeights[i]) * (reducedMotion ? 1.0 : 0.2);
+          const delta = targetH - dieHeights[i];
+          if (Math.abs(delta) > 0.004) {
+            dieHeights[i] += delta * (reducedMotion ? 1.0 : 0.2);
+            if (Math.abs(targetH - dieHeights[i]) > 0.004) converging = true;
+          } else {
+            dieHeights[i] = targetH;
+          }
           const h = dieHeights[i];
           pillars.push({ i, cx, cz, h, role, d2: proj.dist2(cx, h * 0.5, cz) });
         }
@@ -3613,6 +3934,7 @@
           }
         }
         drawAxisGizmo(ctx, proj, cw, ch);
+        return converging;
       }
 
       wireOrbitCanvas(
@@ -3631,6 +3953,7 @@
             $("sm-hover-detail").textContent = hit >= 0
               ? describeSmRole(hit)
               : "Hover or focus any SM pillar/tile to inspect assignment";
+            requestDieRender();
           }
         },
         null,
@@ -3638,6 +3961,7 @@
           dieCam.autoOrbit = false;
           $("btn-die-orbit").setAttribute("aria-pressed", "false");
           syncDieSliders();
+          requestDieRender();
         },
         () => setDiePreset(36, 34, 1.0)
       );
@@ -3647,18 +3971,22 @@
         $("btn-die-orbit").setAttribute("aria-pressed", "false");
         dieCam.yaw = Number(e.target.value) * DEG;
         $("die-yaw-val").textContent = `${e.target.value}°`;
+        requestDieRender();
       });
       $("die-pitch-slider").addEventListener("input", (e) => {
         dieCam.pitch = Number(e.target.value) * DEG;
         $("die-pitch-val").textContent = `${e.target.value}°`;
+        requestDieRender();
       });
       $("die-zoom-slider").addEventListener("input", (e) => {
         dieCam.zoom = Number(e.target.value) / 100;
         $("die-zoom-val").textContent = `${dieCam.zoom.toFixed(2)}×`;
+        requestDieRender();
       });
       $("die-hscale-slider").addEventListener("input", (e) => {
         dieCam.heightScale = Number(e.target.value) / 100;
         $("die-hscale-val").textContent = `${dieCam.heightScale.toFixed(2)}×`;
+        requestDieRender();
       });
 
       $("btn-die-iso").addEventListener("click", () => setDiePreset(36, 34, 1.0));
@@ -3668,11 +3996,13 @@
       $("btn-die-orbit").addEventListener("click", () => {
         dieCam.autoOrbit = !dieCam.autoOrbit;
         $("btn-die-orbit").setAttribute("aria-pressed", String(dieCam.autoOrbit));
+        if (dieCam.autoOrbit) requestDieRender();
       });
       $("btn-die-expand").addEventListener("click", () => {
         const exp = $("die-3d-canvas").classList.toggle("expanded");
         $("btn-die-expand").setAttribute("aria-pressed", String(exp));
         $("btn-die-expand").textContent = exp ? "Compact" : "Expand";
+        setTimeout(requestDieRender, 200);
       });
       $("btn-die-reset").addEventListener("click", () => {
         dieCam.heightScale = 1.0;
@@ -3685,6 +4015,7 @@
         $("btn-die-mode-2d").setAttribute("aria-pressed", String(mode === "2d"));
         $("sm-die-3d-wrap").style.display = mode === "3d" ? "flex" : "none";
         $("sm-die-grid").style.display = mode === "2d" ? "grid" : "none";
+        if (mode === "3d") requestDieRender();
       }
       $("btn-die-mode-3d").addEventListener("click", () => setDieViewMode("3d"));
       $("btn-die-mode-2d").addEventListener("click", () => setDieViewMode("2d"));
@@ -3916,30 +4247,28 @@
       $("btn-pareto-3d").addEventListener("click", () => setParetoViewMode("3d"));
       $("btn-pareto-2d").addEventListener("click", () => setParetoViewMode("2d"));
 
-      const _origRenderBench = renderBench;
-      renderBench = function () {
-        _origRenderBench();
-        renderPareto3D();
-      };
-      const _origSetHighlight = setHighlight;
-      setHighlight = function (condKey) {
-        _origSetHighlight(condKey);
-        if (state.paretoViewMode === "3d") renderPareto3D();
-      };
-
       syncDieSliders();
       syncParetoSliders();
 
-      // Smooth 3D animation loop (renders only when visible tab uses 3D)
+      // Demand-driven 3D render loop (runs only on interaction, data change, convergence, or active autoOrbit)
       function tick3D() {
-        if (!reducedMotion && dieCam.autoOrbit && $("panel-live").classList.contains("active") && state.dieViewMode === "3d") {
+        state.dieRafId = null;
+        const activeLive3D = $("panel-live").classList.contains("active") && state.dieViewMode === "3d";
+        const orbiting = !reducedMotion && dieCam.autoOrbit && activeLive3D;
+        if (orbiting) {
           dieCam.yaw += 0.0055;
           syncDieSliders();
         }
-        renderDie3D();
-        requestAnimationFrame(tick3D);
+        const converging = renderDie3D();
+        if (orbiting || converging) {
+          requestDieRender();
+        }
       }
-      requestAnimationFrame(tick3D);
+      function requestDieRender() {
+        if (!state.dieRafId) {
+          state.dieRafId = requestAnimationFrame(tick3D);
+        }
+      }
 
       // Restore initial tab from ?tab= query parameter if present
       try {
@@ -3950,7 +4279,8 @@
 
       updateSlicePresets();
       renderSmMap();
-      fetch("/api/snapshot").then((r) => r.json()).then(onTick).catch(() => {});
+      requestDieRender();
+      refreshSnapshotMeta();
       connectStream();
     })();
   </script>

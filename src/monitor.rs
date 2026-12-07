@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 #[cfg(any(feature = "driver", test))]
 use std::fs;
 #[cfg(any(feature = "driver", test))]
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 #[cfg(any(feature = "driver", test))]
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -23,9 +23,15 @@ use std::sync::{Condvar, Mutex};
 #[cfg(any(feature = "driver", test))]
 use std::thread;
 #[cfg(any(feature = "driver", test))]
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+
+#[cfg(any(feature = "driver", test))]
+use crate::_internal::http_util::{
+    epoch_ms, parse_http_request, write_http_response, write_json_error,
+    write_json_error_with_headers, HttpParseError,
+};
 
 #[cfg(any(feature = "driver", test))]
 use crate::backend::DeviceCapabilities;
@@ -87,6 +93,8 @@ struct MonitorSnapshotPayload {
     timestamp_ms: u64,
     uptime_s: f64,
     has_bench_json: bool,
+    pub cluster_enabled: bool,
+    pub monitored_device_index: i32,
     devices: Vec<DeviceTelemetryFrame>,
 }
 
@@ -286,6 +294,7 @@ struct MonitorState {
     cluster: Option<Arc<dyn ClusterMonitorHandler>>,
     smid: Arc<SmidCoordinator>,
     interval_ms: u64,
+    monitored_device_index: i32,
     bench_json_path: PathBuf,
     started_at: Instant,
 }
@@ -303,14 +312,6 @@ fn infer_regime_hint(snap: &GpuSnapshot) -> &'static str {
     } else {
         "mixed"
     }
-}
-
-#[cfg(any(feature = "driver", test))]
-fn epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 #[cfg(any(feature = "driver", test))]
@@ -345,106 +346,10 @@ fn build_snapshot_payload(state: &MonitorState) -> Result<MonitorSnapshotPayload
         timestamp_ms: epoch_ms(),
         uptime_s,
         has_bench_json: state.bench_json_path.is_file(),
+        cluster_enabled: state.cluster.is_some(),
+        monitored_device_index: state.monitored_device_index,
         devices,
     })
-}
-
-#[cfg(any(feature = "driver", test))]
-#[derive(Debug, PartialEq, Eq)]
-struct HttpRequest {
-    method: String,
-    path: String,
-    body: Vec<u8>,
-}
-
-#[cfg(any(feature = "driver", test))]
-fn parse_http_request<R: BufRead>(reader: &mut R) -> Option<HttpRequest> {
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).ok()? == 0 {
-        return None;
-    }
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next()?.to_string();
-    let raw_target = parts.next()?;
-    let path = raw_target
-        .split('?')
-        .next()
-        .unwrap_or(raw_target)
-        .to_string();
-
-    let mut content_length: usize = 0;
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).ok()? == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") {
-                if let Ok(len) = v.trim().parse::<usize>() {
-                    content_length = len.min(MAX_BODY_BYTES);
-                }
-            }
-        }
-    }
-
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 && reader.read_exact(&mut body).is_err() {
-        return None;
-    }
-    Some(HttpRequest { method, path, body })
-}
-
-#[cfg(any(feature = "driver", test))]
-fn write_http_response_with_headers(
-    stream: &mut TcpStream,
-    status: &str,
-    content_type: &str,
-    extra_headers: &str,
-    body: &[u8],
-) -> std::io::Result<()> {
-    let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra_headers}Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(header.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()
-}
-
-#[cfg(any(feature = "driver", test))]
-fn write_http_response(
-    stream: &mut TcpStream,
-    status: &str,
-    content_type: &str,
-    body: &[u8],
-) -> std::io::Result<()> {
-    write_http_response_with_headers(stream, status, content_type, "", body)
-}
-
-#[cfg(any(feature = "driver", test))]
-fn write_json_error_with_headers(
-    stream: &mut TcpStream,
-    status: &str,
-    extra_headers: &str,
-    msg: &str,
-) {
-    let body = serde_json::json!({ "error": msg }).to_string();
-    let _ = write_http_response_with_headers(
-        stream,
-        status,
-        "application/json; charset=utf-8",
-        extra_headers,
-        body.as_bytes(),
-    );
-}
-
-#[cfg(any(feature = "driver", test))]
-fn write_json_error(stream: &mut TcpStream, status: &str, msg: &str) {
-    write_json_error_with_headers(stream, status, "", msg);
 }
 
 #[cfg(any(feature = "driver", test))]
@@ -479,9 +384,13 @@ fn handle_client(mut stream: TcpStream, state: Arc<MonitorState>) {
 
     let req = {
         let mut reader = BufReader::new(&stream);
-        match parse_http_request(&mut reader) {
-            Some(r) => r,
-            None => return,
+        match parse_http_request(&mut reader, MAX_BODY_BYTES) {
+            Ok(r) => r,
+            Err(err @ HttpParseError::BodyTooLarge { .. }) => {
+                write_json_error(&mut stream, "413 Payload Too Large", &err.to_string());
+                return;
+            }
+            Err(_) => return,
         }
     };
 
@@ -844,6 +753,7 @@ pub fn serve_monitor_with_cluster(
             cluster,
             smid,
             interval_ms,
+            monitored_device_index: cfg.device_index,
             bench_json_path: cfg.bench_json_path.clone(),
             started_at: Instant::now(),
         });
@@ -1083,7 +993,7 @@ mod tests {
     fn http_request_parser_extracts_method_path_and_body() {
         let raw = b"POST /api/plan?debug=1 HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nContent-Length: 14\r\n\r\n{\"burst\":true}";
         let mut cursor = Cursor::new(&raw[..]);
-        let req = parse_http_request(&mut cursor).expect("request must parse");
+        let req = parse_http_request(&mut cursor, MAX_BODY_BYTES).expect("request must parse");
         assert_eq!(req.method, "POST");
         assert_eq!(req.path, "/api/plan");
         assert_eq!(req.body, br#"{"burst":true}"#);
@@ -1159,6 +1069,7 @@ mod tests {
             cluster: None,
             smid: Arc::clone(&smid),
             interval_ms: 500,
+            monitored_device_index: 0,
             bench_json_path: PathBuf::from("outputs/nonexistent_bench.json"),
             started_at: Instant::now(),
         });
@@ -1229,6 +1140,7 @@ mod tests {
             cluster: Some(Arc::new(StubCluster { fail_503: true })),
             smid: Arc::clone(&smid),
             interval_ms: 500,
+            monitored_device_index: 0,
             bench_json_path: PathBuf::from("outputs/nonexistent_bench.json"),
             started_at: Instant::now(),
         });
@@ -1258,6 +1170,7 @@ mod tests {
             cluster: Some(Arc::new(StubCluster { fail_503: false })),
             smid: Arc::clone(&smid),
             interval_ms: 500,
+            monitored_device_index: 0,
             bench_json_path: PathBuf::from("outputs/nonexistent_bench.json"),
             started_at: Instant::now(),
         });
@@ -1354,6 +1267,65 @@ mod tests {
             handle.join().unwrap();
             assert!(resp.starts_with("HTTP/1.1 400 Bad Request\r\n"));
         }
+
+        // Oversized Content-Length > MAX_BODY_BYTES returns HTTP 413 Payload Too Large.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_state = Arc::clone(&state);
+            let handle = thread::spawn(move || {
+                if let Ok((stream, _)) = listener.accept() {
+                    handle_client(stream, server_state);
+                }
+            });
+            let req = format!(
+                "POST /api/plan HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+                MAX_BODY_BYTES + 1
+            );
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).unwrap();
+            handle.join().unwrap();
+            assert!(resp.starts_with("HTTP/1.1 413 Payload Too Large\r\n"), "resp={resp}");
+            assert!(resp.contains("\"error\""));
+        }
+    }
+
+    #[test]
+    fn snapshot_payload_includes_cluster_enabled_and_monitored_device_index() {
+        let smid = Arc::new(SmidCoordinator::new(60, 8, 8).unwrap());
+        let state_no_cluster = MonitorState {
+            provider: Arc::new(UnavailableTelemetryProvider),
+            cluster: None,
+            smid: Arc::clone(&smid),
+            interval_ms: 500,
+            monitored_device_index: 2,
+            bench_json_path: PathBuf::from("outputs/nonexistent_bench.json"),
+            started_at: Instant::now(),
+        };
+        let payload_off = build_snapshot_payload(&state_no_cluster).unwrap();
+        assert!(!payload_off.cluster_enabled);
+        assert_eq!(payload_off.monitored_device_index, 2);
+        let json_off = serde_json::to_string(&payload_off).unwrap();
+        assert!(json_off.contains("\"cluster_enabled\":false"));
+        assert!(json_off.contains("\"monitored_device_index\":2"));
+
+        let state_with_cluster = MonitorState {
+            provider: Arc::new(UnavailableTelemetryProvider),
+            cluster: Some(Arc::new(StubCluster { fail_503: false })),
+            smid,
+            interval_ms: 500,
+            monitored_device_index: 1,
+            bench_json_path: PathBuf::from("outputs/nonexistent_bench.json"),
+            started_at: Instant::now(),
+        };
+        let payload_on = build_snapshot_payload(&state_with_cluster).unwrap();
+        assert!(payload_on.cluster_enabled);
+        assert_eq!(payload_on.monitored_device_index, 1);
+        let json_on = serde_json::to_string(&payload_on).unwrap();
+        assert!(json_on.contains("\"cluster_enabled\":true"));
+        assert!(json_on.contains("\"monitored_device_index\":1"));
     }
 
     #[cfg(feature = "driver")]
@@ -1400,6 +1372,7 @@ mod tests {
             cluster: None,
             smid: Arc::clone(&smid),
             interval_ms: 500,
+            monitored_device_index: 0,
             bench_json_path: PathBuf::from("outputs/nonexistent_bench.json"),
             started_at: Instant::now(),
         });

@@ -76,14 +76,34 @@ fn resolve_gencode_args() -> Vec<String> {
     args
 }
 
-fn find_cuda_root_windows() -> PathBuf {
+fn find_cuda_root_env(nvcc_name: &str) -> Option<PathBuf> {
     for var in ["CUDA_PATH", "CUDA_HOME", "CUDA_ROOT"] {
         if let Ok(cuda_path) = env::var(var) {
             let p = PathBuf::from(&cuda_path);
-            if p.join("bin").join("nvcc.exe").is_file() {
-                return p;
+            if p.join("bin").join(nvcc_name).is_file() {
+                return Some(p);
             }
         }
+    }
+    None
+}
+
+fn find_cuda_root_path(nvcc_name: &str) -> Option<PathBuf> {
+    if let Some(path_os) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_os) {
+            if dir.join(nvcc_name).is_file() {
+                if let Some(root) = dir.parent() {
+                    return Some(root.to_path_buf());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_cuda_root_windows() -> PathBuf {
+    if let Some(p) = find_cuda_root_env("nvcc.exe") {
+        return p;
     }
 
     let default_v13_1 =
@@ -104,15 +124,8 @@ fn find_cuda_root_windows() -> PathBuf {
         }
     }
 
-    if let Some(path_os) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_os) {
-            let nvcc = dir.join("nvcc.exe");
-            if nvcc.is_file() {
-                if let Some(root) = dir.parent() {
-                    return root.to_path_buf();
-                }
-            }
-        }
+    if let Some(p) = find_cuda_root_path("nvcc.exe") {
+        return p;
     }
 
     panic!(
@@ -414,13 +427,8 @@ fn build_cuda_windows(
 }
 
 fn find_cuda_root_unix() -> PathBuf {
-    for var in ["CUDA_PATH", "CUDA_HOME", "CUDA_ROOT"] {
-        if let Ok(cuda_path) = env::var(var) {
-            let p = PathBuf::from(&cuda_path);
-            if p.join("bin").join("nvcc").is_file() {
-                return p;
-            }
-        }
+    if let Some(p) = find_cuda_root_env("nvcc") {
+        return p;
     }
 
     let usr_local_cuda = PathBuf::from("/usr/local/cuda");
@@ -449,15 +457,8 @@ fn find_cuda_root_unix() -> PathBuf {
         return opt_cuda;
     }
 
-    if let Some(path_os) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_os) {
-            let nvcc = dir.join("nvcc");
-            if nvcc.is_file() {
-                if let Some(root) = dir.parent() {
-                    return root.to_path_buf();
-                }
-            }
-        }
+    if let Some(p) = find_cuda_root_path("nvcc") {
+        return p;
     }
 
     panic!(
@@ -644,6 +645,7 @@ fn main() {
     println!("cargo:rerun-if-changed=cuda/coreweir_cuda.cu");
     println!("cargo:rerun-if-changed=cuda/coreweir_cuda.h");
     println!("cargo:rerun-if-changed=cuda/coreweir_kernels.cuh");
+    println!("cargo:rerun-if-changed=cuda/coreweir_kernels.cu");
     println!("cargo:rerun-if-changed=include/coreweir.h");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");

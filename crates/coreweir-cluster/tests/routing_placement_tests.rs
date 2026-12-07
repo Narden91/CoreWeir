@@ -787,3 +787,173 @@ fn from_measured_host_fabric_handles_empty_zero_speed_and_error_nics() {
     assert!((g_err.edges()[0].capacity_gbps - 9.0).abs() < 1e-9);
     assert!((g_err.edges()[0].latency_ms - 0.375).abs() < 1e-9);
 }
+
+#[test]
+fn from_measured_host_fabric_avoids_loopback_double_count_and_prepare_burst_works() {
+    use coreweir::os_telemetry::{LoopbackProbeMetrics, NicSnapshot};
+
+    let lo_nic = NicSnapshot {
+        name: "lo".to_string(),
+        alias: "Loopback Pseudo-Interface 1".to_string(),
+        mtu: 65535,
+        tx_link_bps: 20_000_000_000,
+        rx_link_bps: 20_000_000_000,
+        in_octets: 0,
+        out_octets: 0,
+        in_errors: 0,
+        out_errors: 0,
+        in_discards: 0,
+        out_discards: 0,
+    };
+    let eth_nic = NicSnapshot {
+        name: "eth0".to_string(),
+        alias: "Ethernet".to_string(),
+        mtu: 1500,
+        tx_link_bps: 10_000_000_000,
+        rx_link_bps: 10_000_000_000,
+        in_octets: 0,
+        out_octets: 0,
+        in_errors: 0,
+        out_errors: 0,
+        in_discards: 0,
+        out_discards: 0,
+    };
+    let lo_probe = LoopbackProbeMetrics {
+        rtt_p50_ms: 0.04,
+        rtt_p95_ms: 0.08,
+        throughput_gbps: 25.0,
+        payload_bytes: 65536,
+        rtt_iters: 10,
+    };
+
+    let g = Graph::from_measured_host_fabric(&[lo_nic, eth_nic], &lo_probe, 1.0)
+        .expect("measured fabric with loopback NIC");
+    assert!(
+        !g.nodes().iter().any(|n| n == "Loopback-TCP"),
+        "must not add duplicate Loopback-TCP lane when a loopback NIC is already present: {:?}",
+        g.nodes()
+    );
+    assert_eq!(g.edges().len(), 4);
+
+    let (src, _) = g.default_endpoints().unwrap();
+    let (burst_g, burst_demand) = g.prepare_burst(src).expect("prepare_burst");
+    // Lowest-latency lane (loopback at 0.04 ms) is degraded by 0.5: 20 Gbps -> 10 Gbps.
+    assert!((burst_g.edges()[0].capacity_gbps - 10.0).abs() < 1e-9);
+    assert!((burst_g.edges()[1].capacity_gbps - 10.0).abs() < 1e-9);
+    assert!((burst_g.edges()[2].capacity_gbps - 10.0).abs() < 1e-9);
+    let expected_demand = burst_g.calibrated_burst_demand(src);
+    assert!((burst_demand - expected_demand).abs() < 1e-12);
+}
+
+#[test]
+fn soh_fit_from_records_rejects_single_positive_gpu_and_impact_rejects_invalid_domains() {
+    let single_pos = vec![
+        LabeledGpuRecord {
+            gpu_id: 0,
+            features: GpuFeatures {
+                thermal_margin_norm: 0.1,
+                util_load: 0.9,
+                ecc_or_replay_log: 1.0,
+                throttle_events: 1.0,
+                clock_health_ratio: 0.7,
+            },
+            fault_within_7d: 1,
+        },
+        LabeledGpuRecord {
+            gpu_id: 1,
+            features: GpuFeatures {
+                thermal_margin_norm: 0.8,
+                util_load: 0.3,
+                ecc_or_replay_log: 0.0,
+                throttle_events: 0.0,
+                clock_health_ratio: 1.0,
+            },
+            fault_within_7d: 0,
+        },
+        LabeledGpuRecord {
+            gpu_id: 2,
+            features: GpuFeatures {
+                thermal_margin_norm: 0.85,
+                util_load: 0.2,
+                ecc_or_replay_log: 0.0,
+                throttle_events: 0.0,
+                clock_health_ratio: 1.0,
+            },
+            fault_within_7d: 0,
+        },
+        LabeledGpuRecord {
+            gpu_id: 3,
+            features: GpuFeatures {
+                thermal_margin_norm: 0.9,
+                util_load: 0.1,
+                ecc_or_replay_log: 0.0,
+                throttle_events: 0.0,
+                clock_health_ratio: 1.0,
+            },
+            fault_within_7d: 0,
+        },
+    ];
+    assert!(matches!(
+        RiskModel::fit_from_records(&single_pos),
+        Err(CoreWeirError::Model(_))
+    ));
+
+    let fleet = fixture_fleet(32);
+    let g_burst = reference_fabric(true);
+    let (src, dst) = g_burst.default_endpoints().unwrap();
+    let burst_routes = reference_route_plans(true);
+    let online = run_controller(
+        &g_burst,
+        src,
+        dst,
+        DEMAND_BURST_GBPS,
+        &fleet,
+        true,
+        false,
+        16,
+        0.35,
+        DEFAULT_CKPT_MIN,
+        COMM_SHARE,
+    )
+    .unwrap();
+
+    let bad_sites = [
+        SiteAssumptions {
+            kw_per_gpu: -0.1,
+            ..SiteAssumptions::default()
+        },
+        SiteAssumptions {
+            wue_l_per_kwh: -1.0,
+            ..SiteAssumptions::default()
+        },
+        SiteAssumptions {
+            eur_per_gpu_h: f64::NAN,
+            ..SiteAssumptions::default()
+        },
+        SiteAssumptions {
+            nordic_wue_l_per_kwh: -0.2,
+            ..SiteAssumptions::default()
+        },
+        SiteAssumptions {
+            burst_duty: 1.2,
+            ..SiteAssumptions::default()
+        },
+        SiteAssumptions {
+            nordic_shift_share: -0.05,
+            ..SiteAssumptions::default()
+        },
+        SiteAssumptions {
+            nordic_shift_share: 1.05,
+            ..SiteAssumptions::default()
+        },
+    ];
+    for bad in bad_sites {
+        assert!(
+            matches!(
+                site_impact(&online, &burst_routes, &bad),
+                Err(CoreWeirError::Placement(_))
+            ),
+            "expected Placement error for invalid site assumptions {bad:?}"
+        );
+    }
+}

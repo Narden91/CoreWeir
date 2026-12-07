@@ -475,6 +475,13 @@ class NvmlMonitor:
 
         return None, None
 
+    def _read_clock_mhz(self, clock_id: int, label: str) -> Optional[int]:
+        raw = ctypes.c_uint32(0)
+        rc = self._lib.nvmlDeviceGetClockInfo(
+            self._device, ctypes.c_uint32(clock_id), ctypes.byref(raw)
+        )
+        return self._classify_optional(label, rc, int(raw.value))
+
     def snapshot(self) -> _NvmlSnapshot:
         pwr_mw = ctypes.c_uint32(0)
         rc_pwr = self._lib.nvmlDeviceGetPowerUsage(self._device, ctypes.byref(pwr_mw))
@@ -492,21 +499,8 @@ class NvmlMonitor:
             "nvmlDeviceGetTemperature", rc_temp, int(temp_raw.value)
         )
 
-        sm_raw = ctypes.c_uint32(0)
-        rc_sm = self._lib.nvmlDeviceGetClockInfo(
-            self._device, ctypes.c_uint32(_NVML_CLOCK_SM), ctypes.byref(sm_raw)
-        )
-        sm_clock_mhz = self._classify_optional(
-            "nvmlDeviceGetClockInfo(SM)", rc_sm, int(sm_raw.value)
-        )
-
-        mem_raw = ctypes.c_uint32(0)
-        rc_mem = self._lib.nvmlDeviceGetClockInfo(
-            self._device, ctypes.c_uint32(_NVML_CLOCK_MEM), ctypes.byref(mem_raw)
-        )
-        mem_clock_mhz = self._classify_optional(
-            "nvmlDeviceGetClockInfo(MEM)", rc_mem, int(mem_raw.value)
-        )
+        sm_clock_mhz = self._read_clock_mhz(_NVML_CLOCK_SM, "nvmlDeviceGetClockInfo(SM)")
+        mem_clock_mhz = self._read_clock_mhz(_NVML_CLOCK_MEM, "nvmlDeviceGetClockInfo(MEM)")
 
         throttle_mask: Optional[int] = None
         if self._fn_throttle is not None:
@@ -1127,6 +1121,17 @@ def run_arm(
     }
 
 
+def _format_arm_line(tag: str, res: dict[str, Any], steps: int) -> str:
+    return (
+        f"[{tag}] wall={res['wall_s']:.2f}s | bg={res['bg_steps_per_s']:.2f} steps/s | "
+        f"urgent p50={res['u_p50_ms']:.3f} ms p95={res['u_p95_ms']:.3f} ms "
+        f"p99={res['u_p99_ms']:.3f} ms | "
+        f"reserved@{res['early_check_step']}={res['mem_reserved_early'] / (1024**2):.2f} MiB -> "
+        f"reserved@{steps}={res['mem_reserved_final'] / (1024**2):.2f} MiB "
+        f"(delta={res['mem_delta_bytes']} B)"
+    )
+
+
 def _format_nvml_line(tag: str, nvml_win: dict[str, Any]) -> str:
     limit_str = (
         f"{nvml_win['power_limit_w']:.1f}W({nvml_win['power_limit_source']})"
@@ -1222,14 +1227,7 @@ def main() -> int:
             device=device,
             nvml_monitor=nvml_monitor,
         )
-        print(
-            f"[SLICE OFF] wall={res_off['wall_s']:.2f}s | bg={res_off['bg_steps_per_s']:.2f} steps/s | "
-            f"urgent p50={res_off['u_p50_ms']:.3f} ms p95={res_off['u_p95_ms']:.3f} ms "
-            f"p99={res_off['u_p99_ms']:.3f} ms | "
-            f"reserved@{res_off['early_check_step']}={res_off['mem_reserved_early'] / (1024**2):.2f} MiB -> "
-            f"reserved@{args.steps}={res_off['mem_reserved_final'] / (1024**2):.2f} MiB "
-            f"(delta={res_off['mem_delta_bytes']} B)"
-        )
+        print(_format_arm_line("SLICE OFF", res_off, args.steps))
         print(_format_nvml_line("SLICE OFF", res_off["nvml"]) + "\n")
 
         # Arm B: SLICE ON — fixed Green Context ExternalStreams created once and never swapped.
@@ -1271,14 +1269,7 @@ def main() -> int:
 
         bg_retention_pct = 100.0 * res_on["bg_steps_per_s"] / res_off["bg_steps_per_s"]
         p99_speedup = res_off["u_p99_ms"] / res_on["u_p99_ms"]
-        print(
-            f"[SLICE ON ] wall={res_on['wall_s']:.2f}s | bg={res_on['bg_steps_per_s']:.2f} steps/s | "
-            f"urgent p50={res_on['u_p50_ms']:.3f} ms p95={res_on['u_p95_ms']:.3f} ms "
-            f"p99={res_on['u_p99_ms']:.3f} ms | "
-            f"reserved@{res_on['early_check_step']}={res_on['mem_reserved_early'] / (1024**2):.2f} MiB -> "
-            f"reserved@{args.steps}={res_on['mem_reserved_final'] / (1024**2):.2f} MiB "
-            f"(delta={res_on['mem_delta_bytes']} B)"
-        )
+        print(_format_arm_line("SLICE ON ", res_on, args.steps))
         print(_format_nvml_line("SLICE ON ", res_on["nvml"]) + "\n")
         print("=== Summary ===")
         print(

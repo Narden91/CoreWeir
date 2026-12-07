@@ -76,6 +76,18 @@ pub struct ControllerRun {
     pub total_ms: f64,
 }
 
+/// Multiplicative effective time loss:
+/// `1 - max(0, 1 - rollback_share) / (straggler_slowdown * (1 + net_stretch))`, clamped to `[0, 1]`.
+#[inline]
+pub(crate) fn compute_effective_time_loss(
+    rollback_share: f64,
+    straggler_slowdown: f64,
+    net_stretch: f64,
+) -> f64 {
+    (1.0 - (1.0 - rollback_share).max(0.0) / (straggler_slowdown * (1.0 + net_stretch)))
+        .clamp(0.0, 1.0)
+}
+
 /// Evaluates safety invariants (`PFC_CEILING`, `SOH_MIN`, `crash_limit`, `offline`) for one plan.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_plan(
@@ -126,10 +138,11 @@ pub fn verify_plan(
 
     let net_stretch = network_waste(route.peak_load, comm_share);
     let additive_wasted_share = (placement.additive_wasted_share + net_stretch).min(1.0);
-    let effective_time_loss = (1.0
-        - (1.0 - placement.rollback_share).max(0.0)
-            / (placement.straggler_slowdown * (1.0 + net_stretch)))
-        .clamp(0.0, 1.0);
+    let effective_time_loss = compute_effective_time_loss(
+        placement.rollback_share,
+        placement.straggler_slowdown,
+        net_stretch,
+    );
 
     Ok(PlanCheck {
         plan_id: plan_id.into(),
@@ -154,17 +167,25 @@ fn compare_passing_plans(a: &PlanCheck, b: &PlanCheck) -> Ordering {
         .then_with(|| a.plan_id.cmp(&b.plan_id))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn evaluate_controller_plans(
+struct TwinPlans {
     routes: RoutePlans,
     first_fit_placement: PlacementPlan,
     health_placement: PlacementPlan,
+}
+
+struct TwinMode {
     burst: bool,
     offline: bool,
     crash_limit: f64,
     comm_share: f64,
-    t0: Instant,
-) -> Result<ControllerRun> {
+}
+
+fn evaluate_controller_plans(plans: TwinPlans, mode: TwinMode, t0: Instant) -> Result<ControllerRun> {
+    let TwinPlans {
+        routes,
+        first_fit_placement,
+        health_placement,
+    } = plans;
     let specs = [
         (
             "static",
@@ -204,9 +225,9 @@ fn evaluate_controller_plans(
             route.clone(),
             placement.clone(),
             needs_ctrl,
-            offline,
-            crash_limit,
-            comm_share,
+            mode.offline,
+            mode.crash_limit,
+            mode.comm_share,
         )?);
     }
 
@@ -226,9 +247,9 @@ fn evaluate_controller_plans(
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     Ok(ControllerRun {
-        burst,
-        offline,
-        comm_share,
+        burst: mode.burst,
+        offline: mode.offline,
+        comm_share: mode.comm_share,
         routes,
         first_fit_placement,
         health_placement,
@@ -280,13 +301,17 @@ pub fn run_controller(
     )?;
 
     evaluate_controller_plans(
-        routes,
-        first_fit_placement,
-        health_placement,
-        burst,
-        offline,
-        crash_limit,
-        comm_share,
+        TwinPlans {
+            routes,
+            first_fit_placement,
+            health_placement,
+        },
+        TwinMode {
+            burst,
+            offline,
+            crash_limit,
+            comm_share,
+        },
         t0,
     )
 }
@@ -323,13 +348,17 @@ pub fn run_fabric_only_controller(
     };
 
     evaluate_controller_plans(
-        routes,
-        empty_place("os_only", "No local GPU telemetry (OS fabric only)"),
-        empty_place("os_only", "No local GPU telemetry (OS fabric only)"),
-        burst,
-        offline,
-        crash_limit,
-        comm_share,
+        TwinPlans {
+            routes,
+            first_fit_placement: empty_place("os_only", "No local GPU telemetry (OS fabric only)"),
+            health_placement: empty_place("os_only", "No local GPU telemetry (OS fabric only)"),
+        },
+        TwinMode {
+            burst,
+            offline,
+            crash_limit,
+            comm_share,
+        },
         t0,
     )
 }

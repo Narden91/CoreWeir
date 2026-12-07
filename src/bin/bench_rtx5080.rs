@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use coreweir::bench::{format_benchmark_report, run_benchmark, BenchConfig, BenchRegime};
+use coreweir::bench::{format_benchmark_report, run_benchmark, BenchConfig};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -53,59 +53,27 @@ struct Args {
     regimes: Vec<String>,
 }
 
-fn validate_args(args: &Args) -> Result<(), String> {
-    if args.rounds == 0 {
-        return Err("--rounds must be >= 1 (got 0)".to_string());
-    }
-    if !args.window_s.is_finite() || args.window_s <= 0.0 {
-        return Err(format!(
-            "--window-s must be a finite number > 0 (got {})",
-            args.window_s
-        ));
-    }
-    if !args.warmup_s.is_finite() || args.warmup_s < 0.0 {
-        return Err(format!(
-            "--warmup-s must be a finite number >= 0 (got {})",
-            args.warmup_s
-        ));
-    }
-    if args.targets.is_empty() || args.targets.iter().any(|&t| t <= 0) {
-        return Err("--targets must be non-empty with all values > 0".to_string());
-    }
-    if args.regimes.is_empty() {
-        return Err("--regimes must contain at least one regime".to_string());
-    }
-    Ok(())
+fn build_bench_config(args: &Args) -> Result<BenchConfig, String> {
+    BenchConfig::from_cli_args(
+        args.rounds,
+        args.window_s,
+        args.warmup_s,
+        args.targets.clone(),
+        &args.regimes,
+        args.seed,
+        Some(args.output.clone()),
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    if let Err(msg) = validate_args(&args) {
-        eprintln!("Argument error: {msg}");
-        return ExitCode::from(2);
-    }
-    let regimes = match args
-        .regimes
-        .iter()
-        .map(|s| BenchRegime::parse(s))
-        .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("Argument error: {e}");
+    let cfg = match build_bench_config(&args) {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("Argument error: {msg}");
             return ExitCode::from(2);
         }
-    };
-
-    let cfg = BenchConfig {
-        rounds: args.rounds,
-        window_s: args.window_s,
-        warmup_s: args.warmup_s,
-        targets: args.targets,
-        regimes,
-        seed: args.seed,
-        output_path: Some(args.output.clone()),
-        ..BenchConfig::default()
     };
 
     let report = match run_benchmark(&cfg) {
@@ -129,26 +97,26 @@ mod tests {
     fn parse_and_validate_defaults() {
         let args = Args::try_parse_from(["bench_rtx5080"]).unwrap();
         assert_eq!(args.rounds, 4);
-        assert!(validate_args(&args).is_ok());
+        assert!(build_bench_config(&args).is_ok());
 
         let bad_rounds = Args::try_parse_from(["bench_rtx5080", "--rounds", "0"]).unwrap();
-        assert!(validate_args(&bad_rounds).is_err());
+        assert!(build_bench_config(&bad_rounds).is_err());
 
         let bad_targets = Args::try_parse_from(["bench_rtx5080", "--targets", "0,8"]).unwrap();
-        assert!(validate_args(&bad_targets).is_err());
+        assert!(build_bench_config(&bad_targets).is_err());
 
         let bad_win = Args::try_parse_from(["bench_rtx5080", "--window-s=-1.0"]).unwrap();
-        assert!(validate_args(&bad_win).is_err());
+        assert!(build_bench_config(&bad_win).is_err());
 
         let bad_warm = Args::try_parse_from(["bench_rtx5080", "--warmup-s=-0.5"]).unwrap();
-        assert!(validate_args(&bad_warm).is_err());
+        assert!(build_bench_config(&bad_warm).is_err());
 
-        assert!(validate_args(&Args {
+        assert!(build_bench_config(&Args {
             targets: vec![],
             ..Args::try_parse_from(["bench_rtx5080"]).unwrap()
         })
         .is_err());
-        assert!(validate_args(&Args {
+        assert!(build_bench_config(&Args {
             regimes: vec![],
             ..Args::try_parse_from(["bench_rtx5080"]).unwrap()
         })

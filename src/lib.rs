@@ -70,6 +70,8 @@
 //! # Ok::<(), coreweir::error::CoreWeirError>(())
 //! ```
 
+#[doc(hidden)]
+pub mod _internal;
 pub mod backend;
 #[cfg(all(any(feature = "cuda", feature = "driver"), feature = "nvml"))]
 pub mod bench;

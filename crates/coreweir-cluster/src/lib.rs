@@ -30,6 +30,7 @@
 pub mod federation;
 pub mod hierarchy;
 pub mod impact;
+pub mod monitor_service;
 pub mod placement;
 pub mod routing;
 pub mod soh;

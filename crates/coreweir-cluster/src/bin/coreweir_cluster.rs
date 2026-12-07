@@ -1,32 +1,18 @@
 //! CLI for CoreWeir live cluster & fabric control (`plan`, `hierarchy`, `monitor`).
 
-use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use serde::{Deserialize, Serialize};
 
-use coreweir::error::Result;
-use coreweir::monitor::{serve_monitor_with_cluster, ClusterMonitorHandler, MonitorConfig};
-use coreweir::os_telemetry::{probe_loopback_fabric, OsHostSnapshot, OsTelemetryProvider};
-use coreweir::telemetry::discover_telemetry;
+use coreweir::monitor::{serve_monitor_with_cluster, MonitorConfig};
 use coreweir_cluster::federation::{
-    poll_and_build_federated_cluster, push_policy_to_peer, serve_node_agent, NodeAgentConfig,
-    NodePolicyDirective,
+    push_policy_to_peer, serve_node_agent, NodeAgentConfig, NodePolicyDirective,
 };
-use coreweir_cluster::hierarchy::{
-    run_live_hierarchy_benchmark, LiveHierarchyConfig, LiveHierarchyReport,
-};
-use coreweir_cluster::impact::{site_impact, SiteAssumptions, SiteImpact};
-use coreweir_cluster::placement::DEFAULT_CKPT_MIN;
-use coreweir_cluster::routing::{route_plans_for_graph, Graph, COMM_SHARE, PFC_CEILING};
-use coreweir_cluster::soh::{GpuRecord, RiskModel};
-use coreweir_cluster::twin::{run_controller, run_fabric_only_controller, ControllerRun, PlanCheck};
-
-const DEFAULT_CRASH_LIMIT: f64 = 0.35;
+use coreweir_cluster::hierarchy::{run_live_hierarchy_benchmark, LiveHierarchyConfig};
+use coreweir_cluster::monitor_service::{evaluate_live_plan, LiveClusterMonitor};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -130,474 +116,7 @@ enum Commands {
     },
 }
 
-#[derive(Debug, Serialize)]
-struct CandidatePlanSummary {
-    plan_id: String,
-    label: String,
-    passed: bool,
-    needs_controller: bool,
-    peak_load: f64,
-    mean_latency_ms: f64,
-    min_soh: f64,
-    crash_prob: f64,
-    wasted_share: f64,
-    effective_time_loss: f64,
-    reasons: Vec<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct PlanReport {
-    fabric_source: String,
-    fleet_source: String,
-    gpu_count: usize,
-    burst: bool,
-    offline: bool,
-    job_gpus: usize,
-    fleet_size: usize,
-    risk_model_auroc: Option<f64>,
-    risk_model_ece: Option<f64>,
-    pfc_ceiling: f64,
-    selected_plan_id: String,
-    selected_label: String,
-    selected_passed_twin: bool,
-    controller_ms: f64,
-    os_host: OsHostSnapshot,
-    candidates: Vec<CandidatePlanSummary>,
-    site_impact: SiteImpact,
-}
-
-#[derive(Debug, Deserialize)]
-struct PlanRequest {
-    #[serde(default)]
-    burst: bool,
-    #[serde(default)]
-    offline: bool,
-    #[serde(default = "default_job_gpus")]
-    job_gpus: usize,
-    #[serde(default)]
-    topology_path: Option<String>,
-}
-
-fn default_job_gpus() -> usize {
-    64
-}
-
-#[derive(Debug, Serialize)]
-struct MonitorPlanCheckSummary {
-    plan_id: String,
-    label: String,
-    passed: bool,
-    needs_controller: bool,
-    peak_load: f64,
-    mean_latency_ms: f64,
-    min_soh: f64,
-    n_below_soh: usize,
-    crash_prob: f64,
-    wasted_share: f64,
-    effective_time_loss: f64,
-    reasons: Vec<String>,
-}
-
-impl From<&PlanCheck> for MonitorPlanCheckSummary {
-    fn from(c: &PlanCheck) -> Self {
-        Self {
-            plan_id: c.plan_id.clone(),
-            label: c.label.clone(),
-            passed: c.passed(),
-            needs_controller: c.needs_controller,
-            peak_load: c.route.peak_load,
-            mean_latency_ms: c.route.mean_latency_ms,
-            min_soh: c.placement.min_soh,
-            n_below_soh: c.placement.n_below_soh,
-            crash_prob: c.placement.crash_prob,
-            wasted_share: c.wasted_share,
-            effective_time_loss: c.effective_time_loss,
-            reasons: c.reasons.clone(),
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-struct FabricEdgeLoad {
-    edge: String,
-    capacity_gbps: f64,
-    latency_ms: f64,
-    baseline_flow_gbps: f64,
-    baseline_load_pct: f64,
-    selected_flow_gbps: f64,
-    selected_load_pct: f64,
-}
-
-#[derive(Debug, Serialize)]
-struct MonitorPlanResponse {
-    fabric_source: String,
-    fleet_source: String,
-    burst: bool,
-    offline: bool,
-    job_gpus: usize,
-    fleet_size: usize,
-    controller_ms: f64,
-    auroc_holdout: Option<f64>,
-    ece_holdout: Option<f64>,
-    pfc_ceiling: f64,
-    selected: MonitorPlanCheckSummary,
-    checks: Vec<MonitorPlanCheckSummary>,
-    edge_loads: Vec<FabricEdgeLoad>,
-    site_impact: SiteImpact,
-}
-
-#[derive(Debug, Deserialize)]
-struct HierarchyRequest {
-    #[serde(default = "default_workers")]
-    workers: usize,
-    #[serde(default = "default_rounds")]
-    rounds: usize,
-    #[serde(default = "default_window_s")]
-    window_s: f64,
-}
-
-fn default_workers() -> usize {
-    2
-}
-fn default_rounds() -> usize {
-    2
-}
-fn default_window_s() -> f64 {
-    0.8
-}
-
-struct EvaluatedPlan {
-    fabric_source: String,
-    fleet_source: String,
-    os_host: OsHostSnapshot,
-    fleet_size: usize,
-    job_gpus: usize,
-    risk: RiskModel,
-    graph: Graph,
-    run: ControllerRun,
-    impact: SiteImpact,
-}
-
-fn evaluate_live_plan(
-    burst: bool,
-    offline: bool,
-    requested_job_gpus: Option<usize>,
-    topology_path: Option<&str>,
-    labeled_soh_path: Option<&PathBuf>,
-    peers: &[String],
-) -> Result<EvaluatedPlan> {
-    let risk = match labeled_soh_path {
-        Some(p) => RiskModel::fit_from_jsonl(p)?,
-        None => RiskModel::calibrated_prior(),
-    };
-
-    let (
-        graph,
-        burst_graph,
-        burst_demand,
-        fabric_source,
-        os_host,
-        fleet,
-        fleet_source,
-        power_samples,
-        demand_gbps,
-        src,
-        dst,
-    ) = if !peers.is_empty() {
-            let fed = poll_and_build_federated_cluster(
-                peers,
-                &risk,
-                burst,
-                Duration::from_secs(5),
-            )?;
-            let (s, d) = fed.graph.default_endpoints()?;
-            let mut b_graph = fed.graph.clone();
-            if !burst {
-                let _ = b_graph.degrade_lowest_latency_lane(s, 0.5);
-            }
-            let b_total = b_graph.total_egress_capacity_gbps(s).max(0.5);
-            let b_max_edge = b_graph.max_egress_edge_capacity_gbps(s).max(0.2);
-            let b_demand = (b_max_edge * 1.10).min(b_total * 0.72).max(0.2);
-            let host = fed.peers[0].health.host.clone();
-            let mut pws = Vec::new();
-            for peer in &fed.peers {
-                for g in &peer.health.gpus {
-                    if let Some(pw) = g.snapshot.power_w {
-                        pws.push(pw);
-                    }
-                }
-            }
-            let fab_src = format!("tcp_federated ({} peers)", fed.peers.len());
-            let fl_src = if fed.fleet.is_empty() {
-                format!("tcp_federated_os_only ({} peers)", fed.peers.len())
-            } else {
-                format!(
-                    "tcp_federated_nvml ({} peers, {} GPU)",
-                    fed.peers.len(),
-                    fed.fleet.len()
-                )
-            };
-            (
-                fed.graph,
-                b_graph,
-                b_demand,
-                fab_src,
-                host,
-                fed.fleet,
-                fl_src,
-                pws,
-                fed.demand_gbps,
-                s,
-                d,
-            )
-        } else {
-            let os_prov = OsTelemetryProvider::new()?;
-            let os_host = os_prov.snapshot()?;
-            let loopback = probe_loopback_fabric(128 * 1024, 15)?;
-
-            let (mut graph, fabric_source) = match topology_path {
-                Some(p) => {
-                    let text = fs::read_to_string(p)?;
-                    (Graph::from_json(&text)?, format!("json_topology:{p}"))
-                }
-                None => (
-                    Graph::from_measured_host_fabric(&os_host.nics, &loopback, 1.0)?,
-                    "os_nic_loopback_measured".to_string(),
-                ),
-            };
-            let (src, dst) = graph.default_endpoints()?;
-
-            let mut burst_graph = graph.clone();
-            let _ = burst_graph.degrade_lowest_latency_lane(src, 0.5);
-            let burst_total = burst_graph.total_egress_capacity_gbps(src).max(0.5);
-            let burst_max_edge = burst_graph.max_egress_edge_capacity_gbps(src).max(0.2);
-            let burst_demand = (burst_max_edge * 1.10).min(burst_total * 0.72).max(0.2);
-
-            if burst {
-                graph = burst_graph.clone();
-            }
-            let demand_gbps = if burst {
-                burst_demand
-            } else {
-                (graph.total_egress_capacity_gbps(src) * 0.40).max(0.2)
-            };
-
-            let mut fleet = Vec::new();
-            let mut power_samples = Vec::new();
-            let fleet_source = match discover_telemetry() {
-                Ok(prov) if prov.device_count() > 0 => {
-                    for idx in 0..prov.device_count() {
-                        let caps = prov.device_capabilities(idx)?;
-                        let snap = prov.snapshot(idx)?;
-                        if let Some(pw) = snap.power_w {
-                            power_samples.push(pw);
-                        }
-                        fleet.push(GpuRecord::from_measured_telemetry_with_model(
-                            idx as usize,
-                            &caps,
-                            &snap,
-                            &os_host,
-                            0.0,
-                            1.0,
-                            &risk,
-                        )?);
-                    }
-                    format!("{}_os_measured ({} GPU)", prov.backend_name(), fleet.len())
-                }
-                _ => "os_host_only_no_gpu".to_string(),
-            };
-            (
-                graph,
-                burst_graph,
-                burst_demand,
-                fabric_source,
-                os_host,
-                fleet,
-                fleet_source,
-                power_samples,
-                demand_gbps,
-                src,
-                dst,
-            )
-        };
-
-    let fleet_size = fleet.len();
-    let job_gpus = if fleet_size > 0 {
-        requested_job_gpus.unwrap_or(fleet_size).clamp(1, fleet_size)
-    } else {
-        0
-    };
-
-    let run = if fleet_size > 0 {
-        run_controller(
-            &graph,
-            src,
-            dst,
-            demand_gbps,
-            &fleet,
-            burst,
-            offline,
-            job_gpus,
-            DEFAULT_CRASH_LIMIT,
-            DEFAULT_CKPT_MIN,
-            COMM_SHARE,
-        )?
-    } else {
-        run_fabric_only_controller(
-            &graph,
-            src,
-            dst,
-            demand_gbps,
-            burst,
-            offline,
-            DEFAULT_CRASH_LIMIT,
-            COMM_SHARE,
-        )?
-    };
-
-    let burst_routes = if burst {
-        run.routes.clone()
-    } else {
-        let (bs, bd) = burst_graph.default_endpoints()?;
-        route_plans_for_graph(&burst_graph, bs, bd, burst_demand)?
-    };
-
-    let mean_power_w = if power_samples.is_empty() {
-        None
-    } else {
-        Some(power_samples.iter().sum::<f64>() / (power_samples.len() as f64))
-    };
-    let assumptions = SiteAssumptions::from_measured_node(mean_power_w, 1.2, 1024);
-    let impact = site_impact(&run, &burst_routes, &assumptions)?;
-
-    Ok(EvaluatedPlan {
-        fabric_source,
-        fleet_source,
-        os_host,
-        fleet_size,
-        job_gpus,
-        risk,
-        graph,
-        run,
-        impact,
-    })
-}
-
-fn handle_plan_request(body: &[u8]) -> Result<MonitorPlanResponse> {
-    let req: PlanRequest = if body.is_empty() {
-        PlanRequest {
-            burst: false,
-            offline: false,
-            job_gpus: 64,
-            topology_path: None,
-        }
-    } else {
-        serde_json::from_slice(body)?
-    };
-
-    let eval = evaluate_live_plan(
-        req.burst,
-        req.offline,
-        Some(req.job_gpus),
-        req.topology_path.as_deref(),
-        None,
-        &[],
-    )?;
-
-    let edge_loads: Vec<FabricEdgeLoad> = eval
-        .graph
-        .edges()
-        .iter()
-        .map(|e| {
-            let id = e.id();
-            let from = eval.graph.node_name(e.from).unwrap_or("?");
-            let to = eval.graph.node_name(e.to).unwrap_or("?");
-            let base_f = eval
-                .run
-                .baseline
-                .route
-                .flows_gbps
-                .get(&id)
-                .copied()
-                .unwrap_or(0.0);
-            let base_l = eval.run.baseline.route.loads.get(&id).copied().unwrap_or(0.0) * 100.0;
-            let sel_f = eval
-                .run
-                .selected
-                .route
-                .flows_gbps
-                .get(&id)
-                .copied()
-                .unwrap_or(0.0);
-            let sel_l = eval.run.selected.route.loads.get(&id).copied().unwrap_or(0.0) * 100.0;
-            FabricEdgeLoad {
-                edge: format!("{from} -> {to}"),
-                capacity_gbps: e.capacity_gbps,
-                latency_ms: e.latency_ms,
-                baseline_flow_gbps: base_f,
-                baseline_load_pct: base_l,
-                selected_flow_gbps: sel_f,
-                selected_load_pct: sel_l,
-            }
-        })
-        .collect();
-
-    Ok(MonitorPlanResponse {
-        fabric_source: eval.fabric_source,
-        fleet_source: eval.fleet_source,
-        burst: req.burst,
-        offline: req.offline,
-        job_gpus: eval.job_gpus,
-        fleet_size: eval.fleet_size,
-        controller_ms: eval.run.total_ms,
-        auroc_holdout: eval.risk.auroc_holdout,
-        ece_holdout: eval.risk.ece_holdout,
-        pfc_ceiling: PFC_CEILING,
-        selected: MonitorPlanCheckSummary::from(&eval.run.selected),
-        checks: eval
-            .run
-            .checks
-            .iter()
-            .map(MonitorPlanCheckSummary::from)
-            .collect(),
-        edge_loads,
-        site_impact: eval.impact,
-    })
-}
-
-fn handle_hierarchy_request(body: &[u8]) -> Result<LiveHierarchyReport> {
-    let req: HierarchyRequest = if body.is_empty() {
-        HierarchyRequest {
-            workers: default_workers(),
-            rounds: default_rounds(),
-            window_s: default_window_s(),
-        }
-    } else {
-        serde_json::from_slice(body)?
-    };
-    let cfg = LiveHierarchyConfig {
-        workers: req.workers,
-        rounds: req.rounds,
-        window_s: req.window_s,
-        device_index: 0,
-    };
-    run_live_hierarchy_benchmark(&cfg)
-}
-
-struct LiveClusterMonitor;
-
-impl ClusterMonitorHandler for LiveClusterMonitor {
-    fn handle_plan(&self, body: &[u8]) -> Result<Vec<u8>> {
-        let resp = handle_plan_request(body)?;
-        Ok(serde_json::to_vec(&resp)?)
-    }
-
-    fn handle_hierarchy(&self, body: &[u8]) -> Result<Vec<u8>> {
-        let report = handle_hierarchy_request(body)?;
-        Ok(serde_json::to_vec(&report)?)
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn run_plan(
     burst: bool,
     offline: bool,
@@ -614,7 +133,7 @@ fn run_plan(
         offline,
         job_gpus,
         topo_str.as_deref(),
-        labeled_soh.as_ref(),
+        labeled_soh.as_deref(),
         &peers,
     ) {
         Ok(e) => e,
@@ -648,44 +167,7 @@ fn run_plan(
         }
     }
 
-    let candidates: Vec<CandidatePlanSummary> = eval
-        .run
-        .checks
-        .iter()
-        .map(|c| CandidatePlanSummary {
-            plan_id: c.plan_id.clone(),
-            label: c.label.clone(),
-            passed: c.passed(),
-            needs_controller: c.needs_controller,
-            peak_load: c.route.peak_load,
-            mean_latency_ms: c.route.mean_latency_ms,
-            min_soh: c.placement.min_soh,
-            crash_prob: c.placement.crash_prob,
-            wasted_share: c.wasted_share,
-            effective_time_loss: c.effective_time_loss,
-            reasons: c.reasons.clone(),
-        })
-        .collect();
-
-    let report = PlanReport {
-        fabric_source: eval.fabric_source,
-        fleet_source: eval.fleet_source,
-        gpu_count: eval.fleet_size,
-        burst,
-        offline,
-        job_gpus: eval.job_gpus,
-        fleet_size: eval.fleet_size,
-        risk_model_auroc: eval.risk.auroc_holdout,
-        risk_model_ece: eval.risk.ece_holdout,
-        pfc_ceiling: PFC_CEILING,
-        selected_plan_id: eval.run.selected.plan_id.clone(),
-        selected_label: eval.run.selected.label.clone(),
-        selected_passed_twin: eval.run.selected.passed(),
-        controller_ms: eval.run.total_ms,
-        os_host: eval.os_host,
-        candidates,
-        site_impact: eval.impact,
-    };
+    let report = eval.into_plan_report(burst, offline);
 
     if json {
         match serde_json::to_string_pretty(&report) {
@@ -729,11 +211,7 @@ fn run_plan(
     println!("\n{header}");
     println!("{}", "-".repeat(header.len()));
     for c in &report.candidates {
-        let marker = if c.plan_id == report.selected_plan_id {
-            "*"
-        } else {
-            " "
-        };
+        let marker = if c.plan_id == report.selected_plan_id { "*" } else { " " };
         let status = if c.passed { "PASS" } else { "FAIL" };
         println!(
             "{marker}{:<10} {:<6} {:>8.1}% {:>9.2} {:>7.1}% {:>7.1}% {:>8.2}% {:>8.2}%",
@@ -835,41 +313,27 @@ fn run_hierarchy(
 
     let header = format!(
         "{:<20} {:>19} {:>19} {:>17} {:>8} {:>7} {:>6} {:>6} {:>6}",
-        "Arm",
-        "eta_CW [95% CI]",
-        "SLA% [95% CI]",
-        "EffLoss% [95% CI]",
-        "BGShort",
-        "TwinRej",
-        "Unsafe",
-        "Failov",
-        "Switch"
+        "Arm", "eta_CW [95% CI]", "SLA% [95% CI]", "EffLoss% [95% CI]", "BGShort", "TwinRej", "Unsafe", "Failov", "Switch"
     );
     println!("\n{header}");
     println!("{}", "-".repeat(header.len()));
     for (name, m) in &arms {
-        let eta_str = format!(
-            "{:.2} [{:.2},{:.2}]",
-            m.eta_cw, m.eta_cw_ci95[0], m.eta_cw_ci95[1]
-        );
-        let sla_str = format!(
-            "{:.1} [{:.1},{:.1}]",
-            m.mean_sla_compliance * 100.0,
-            m.sla_compliance_ci95[0] * 100.0,
-            m.sla_compliance_ci95[1] * 100.0
-        );
-        let loss_str = format!(
-            "{:.2} [{:.2},{:.2}]",
-            m.effective_time_loss * 100.0,
-            m.effective_time_loss_ci95[0] * 100.0,
-            m.effective_time_loss_ci95[1] * 100.0
-        );
         println!(
             "{:<20} {:>19} {:>19} {:>17} {:>8.2} {:>7} {:>6} {:>6} {:>6}",
             name,
-            eta_str,
-            sla_str,
-            loss_str,
+            format!("{:.2} [{:.2},{:.2}]", m.eta_cw, m.eta_cw_ci95[0], m.eta_cw_ci95[1]),
+            format!(
+                "{:.1} [{:.1},{:.1}]",
+                m.mean_sla_compliance * 100.0,
+                m.sla_compliance_ci95[0] * 100.0,
+                m.sla_compliance_ci95[1] * 100.0
+            ),
+            format!(
+                "{:.2} [{:.2},{:.2}]",
+                m.effective_time_loss * 100.0,
+                m.effective_time_loss_ci95[0] * 100.0,
+                m.effective_time_loss_ci95[1] * 100.0
+            ),
             m.bg_shortfall,
             m.twin_rejections,
             m.unsafe_plans_executed,
@@ -960,7 +424,7 @@ fn main() -> ExitCode {
                 device_index,
                 bench_json_path: bench_json,
             };
-            let cluster = Arc::new(LiveClusterMonitor);
+            let cluster = Arc::new(LiveClusterMonitor::new(device_index));
             match serve_monitor_with_cluster(&cfg, Some(cluster)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(coreweir::error::CoreWeirError::Io(msg)) => {
@@ -1026,27 +490,5 @@ mod tests {
             }
             _ => panic!("expected monitor"),
         }
-    }
-
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
-    #[test]
-    fn plan_runs_on_live_os_telemetry_without_simulation() {
-        let res = handle_plan_request(br#"{"burst":true,"offline":false,"job_gpus":64}"#)
-            .expect("live OS/GPU plan request should succeed");
-        assert!(!res.fabric_source.is_empty());
-        assert!(!res.fleet_source.is_empty());
-        assert!(!res.edge_loads.is_empty());
-        assert!(res.selected.passed);
-    }
-
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-    #[test]
-    fn plan_reports_explicit_error_when_os_telemetry_unsupported() {
-        let err = handle_plan_request(br#"{"burst":true,"offline":false,"job_gpus":64}"#)
-            .expect_err("non-Windows/Linux host should return explicit TelemetryUnavailable error");
-        assert!(matches!(
-            err,
-            coreweir::error::CoreWeirError::TelemetryUnavailable(_)
-        ));
     }
 }

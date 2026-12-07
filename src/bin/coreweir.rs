@@ -554,6 +554,22 @@ fn validate_xray_args(args: &XrayArgs) -> std::result::Result<(), String> {
     Ok(())
 }
 
+#[cfg(all(any(feature = "cuda", feature = "driver"), feature = "nvml"))]
+fn validate_bench_args(args: &BenchArgs) -> std::result::Result<(), String> {
+    coreweir::bench::BenchConfig::from_cli_args(
+        args.rounds,
+        args.window_s,
+        args.warmup_s,
+        args.targets.clone(),
+        &args.regimes,
+        args.seed,
+        Some(args.output.clone()),
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(not(all(any(feature = "cuda", feature = "driver"), feature = "nvml")))]
 fn validate_bench_args(args: &BenchArgs) -> std::result::Result<(), String> {
     if args.rounds == 0 {
         return Err("--rounds must be >= 1 (got 0)".to_string());
@@ -679,30 +695,22 @@ fn run_xray_cmd(_args: XrayArgs) -> ExitCode {
 
 #[cfg(all(any(feature = "cuda", feature = "driver"), feature = "nvml"))]
 fn run_bench(args: BenchArgs) -> ExitCode {
-    use coreweir::bench::{format_benchmark_report, run_benchmark, BenchConfig, BenchRegime};
+    use coreweir::bench::{format_benchmark_report, run_benchmark, BenchConfig};
 
-    let regimes = match args
-        .regimes
-        .iter()
-        .map(|s| BenchRegime::parse(s))
-        .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(r) => r,
+    let cfg = match BenchConfig::from_cli_args(
+        args.rounds,
+        args.window_s,
+        args.warmup_s,
+        args.targets,
+        &args.regimes,
+        args.seed,
+        Some(args.output.clone()),
+    ) {
+        Ok(c) => c,
         Err(e) => {
             eprintln!("Argument error: {e}");
             return ExitCode::from(2);
         }
-    };
-
-    let cfg = BenchConfig {
-        rounds: args.rounds,
-        window_s: args.window_s,
-        warmup_s: args.warmup_s,
-        targets: args.targets,
-        regimes,
-        seed: args.seed,
-        output_path: Some(args.output.clone()),
-        ..BenchConfig::default()
     };
 
     let report = match run_benchmark(&cfg) {
