@@ -3,34 +3,47 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#0b0c0e" />
+  <meta name="description" content="CoreWeir local hardware GPU telemetry, SM Green Context die map, benchmark explorer, and cluster safety monitor." />
   <title>CoreWeir Monitor</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none'%3E%3Crect x='1.5' y='1.5' width='17' height='17' rx='3' fill='%230b0c0e' stroke='%2310b981' stroke-width='1.6'/%3E%3Cpath d='M6 14V6M10 14V9M14 14V6' stroke='%23e6edf3' stroke-width='1.6' stroke-linecap='square'/%3E%3C/svg%3E" />
   <style>
     :root {
-      --bg-canvas: #0c0d0e;
-      --bg-surface: #131517;
-      --bg-elevated: #1a1d21;
-      --bg-inset: #0f1113;
-      --border-subtle: #24282e;
-      --border-hover: #383e47;
+      color-scheme: dark;
+      --bg-canvas: #0b0c0e;
+      --bg-surface: #121417;
+      --bg-elevated: #191c21;
+      --bg-inset: #0e1013;
+      --border-subtle: rgba(255, 255, 255, 0.08);
+      --border-hover: rgba(255, 255, 255, 0.16);
+      --border-strong: rgba(255, 255, 255, 0.24);
+      --refract-top: inset 0 1px 0 rgba(255, 255, 255, 0.04);
       --accent-primary: #10b981;
-      --accent-primary-dim: rgba(16, 185, 129, 0.13);
+      --accent-primary-dim: rgba(16, 185, 129, 0.14);
       --accent-warn: #f59e0b;
-      --accent-warn-dim: rgba(245, 158, 11, 0.13);
+      --accent-warn-dim: rgba(245, 158, 11, 0.14);
       --accent-danger: #ef4444;
-      --accent-danger-dim: rgba(239, 68, 68, 0.13);
+      --accent-danger-dim: rgba(239, 68, 68, 0.14);
       --accent-info: #38bdf8;
-      --text-primary: #e6edf3;
-      --text-secondary: #98a2ad;
-      --text-muted: #6e7782;
+      --accent-info-dim: rgba(56, 189, 248, 0.12);
+      --text-primary: #e8eef4;
+      --text-secondary: #98a3af;
+      --text-muted: #6e7885;
       --font-sans: "Geist", "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
       --font-mono: "JetBrains Mono", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       --radius-sm: 3px;
       --radius-md: 5px;
-      --radius-lg: 7px;
+      --radius-lg: 8px;
       --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+      --z-sticky: 30;
+      --z-skip: 50;
     }
 
     *, *::before, *::after { box-sizing: border-box; }
+
+    html {
+      scroll-behavior: smooth;
+    }
 
     html, body {
       margin: 0;
@@ -50,13 +63,35 @@
       font-variant-numeric: tabular-nums;
     }
 
+    /* Skip Link for Keyboard Accessibility */
+    .skip-link {
+      position: fixed;
+      top: 8px;
+      left: 8px;
+      z-index: var(--z-skip);
+      padding: 8px 14px;
+      background: var(--accent-primary);
+      color: #04140e;
+      font-weight: 600;
+      font-size: 13px;
+      border-radius: var(--radius-md);
+      text-decoration: none;
+      transform: translateY(-160%);
+      transition: transform 140ms var(--ease-out);
+    }
+    .skip-link:focus-visible {
+      transform: translateY(0);
+      outline: 2px solid var(--text-primary);
+      outline-offset: 2px;
+    }
+
     /* Sticky Top Navigation */
     header.topbar {
       position: sticky;
       top: 0;
-      z-index: 30;
-      background: rgba(12, 13, 14, 0.94);
-      backdrop-filter: blur(8px);
+      z-index: var(--z-sticky);
+      background: rgba(11, 12, 14, 0.92);
+      backdrop-filter: blur(10px);
       border-bottom: 1px solid var(--border-subtle);
     }
 
@@ -64,7 +99,7 @@
       max-width: 1320px;
       margin: 0 auto;
       padding: 0 24px;
-      min-height: 54px;
+      min-height: 56px;
       display: grid;
       grid-template-columns: 1fr auto 1fr;
       align-items: center;
@@ -80,6 +115,7 @@
       letter-spacing: -0.02em;
       color: var(--text-primary);
       justify-self: start;
+      min-width: 0;
     }
 
     .brand-ver {
@@ -98,6 +134,8 @@
       border: 1px solid var(--border-subtle);
       border-radius: var(--radius-md);
       background: var(--bg-surface);
+      box-shadow: var(--refract-top);
+      white-space: nowrap;
     }
 
     .dot {
@@ -110,6 +148,7 @@
     .dot.pulse { animation: pulse-dot 2.2s ease-out infinite; }
     .dot.warn { background: var(--accent-warn); animation: none; }
     .dot.danger { background: var(--accent-danger); animation: none; }
+    .dot.info { background: var(--accent-info); animation: none; }
     .dot.paused { background: var(--text-muted); animation: none; }
     @keyframes pulse-dot {
       0%, 100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.45); }
@@ -119,12 +158,18 @@
     nav.tabs {
       display: inline-flex;
       align-items: center;
-      gap: 4px;
+      gap: 3px;
       background: var(--bg-surface);
       padding: 3px;
       border: 1px solid var(--border-subtle);
       border-radius: var(--radius-md);
       justify-self: center;
+      box-shadow: var(--refract-top);
+    }
+
+    .tab-btn, .seg-btn, .series-btn, .btn {
+      touch-action: manipulation;
+      -webkit-tap-highlight-color: transparent;
     }
 
     .tab-btn {
@@ -142,12 +187,16 @@
       align-items: center;
       gap: 7px;
       white-space: nowrap;
+      user-select: none;
+      transition: color 140ms var(--ease-out), background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), transform 60ms ease-out;
     }
-    .tab-btn:hover { color: var(--text-primary); }
+    .tab-btn:hover { color: var(--text-primary); background: rgba(255, 255, 255, 0.03); }
+    .tab-btn:active { transform: scale(0.98); }
     .tab-btn[aria-selected="true"] {
       background: var(--bg-elevated);
       border-color: var(--border-hover);
       color: var(--text-primary);
+      box-shadow: var(--refract-top);
     }
     .tab-btn:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
 
@@ -192,14 +241,19 @@
       border-radius: var(--radius-sm);
       cursor: pointer;
       white-space: nowrap;
+      user-select: none;
+      transition: color 140ms var(--ease-out), background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), transform 60ms ease-out;
     }
-    .seg-btn:hover { color: var(--text-primary); }
+    .seg-btn:hover:not(:disabled) { color: var(--text-primary); background: rgba(255, 255, 255, 0.03); }
+    .seg-btn:active:not(:disabled) { transform: scale(0.97); }
     .seg-btn[aria-pressed="true"] {
       background: var(--bg-elevated);
       border-color: var(--border-hover);
       color: var(--text-primary);
+      box-shadow: var(--refract-top);
     }
     .seg-btn:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
+    .seg-btn:disabled { opacity: 0.4; cursor: not-allowed; }
 
     .btn {
       appearance: none;
@@ -218,21 +272,25 @@
       color: var(--text-primary);
       cursor: pointer;
       user-select: none;
-      transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), transform 60ms ease-out;
+      box-shadow: var(--refract-top);
+      transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out), transform 60ms ease-out;
     }
-    .btn:hover { background: var(--bg-elevated); border-color: var(--border-hover); }
+    .btn:hover:not(:disabled) { background: var(--bg-elevated); border-color: var(--border-hover); }
     .btn:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
-    .btn:active { transform: scale(0.98); }
-    .btn:disabled { opacity: 0.45; cursor: not-allowed; pointer-events: none; }
+    .btn:active:not(:disabled) { transform: scale(0.97); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
 
     .btn-primary {
       background: var(--accent-primary);
       border-color: var(--accent-primary);
-      color: #05140f;
+      color: #04140e;
       font-weight: 600;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2);
     }
-    .btn-primary:hover { filter: brightness(1.08); background: var(--accent-primary); border-color: var(--accent-primary); }
+    .btn-primary:hover:not(:disabled) { filter: brightness(1.07); background: var(--accent-primary); border-color: var(--accent-primary); }
     .btn-sm { padding: 5px 10px; font-size: 12px; }
+    .btn-ghost { background: transparent; border-color: transparent; box-shadow: none; color: var(--text-secondary); }
+    .btn-ghost:hover:not(:disabled) { background: var(--bg-elevated); border-color: var(--border-subtle); color: var(--text-primary); }
 
     .btn-toggle[aria-pressed="true"] {
       background: var(--accent-primary-dim);
@@ -250,12 +308,30 @@
     }
     @keyframes spin { to { transform: rotate(360deg); } }
 
+    /* Shimmer Skeleton Placeholder */
+    .skel {
+      display: inline-block;
+      min-width: 64px;
+      height: 1em;
+      border-radius: var(--radius-sm);
+      background: var(--bg-elevated);
+      vertical-align: middle;
+      animation: skel-pulse 1.4s ease-in-out infinite;
+    }
+    .skel-lg { height: 26px; width: 112px; }
+    .skel-row { display: block; height: 22px; width: 100%; margin: 6px 0; }
+    @keyframes skel-pulse {
+      0%, 100% { opacity: 0.45; }
+      50% { opacity: 0.9; }
+    }
+
     /* Main Layout */
     main {
       max-width: 1320px;
       margin: 0 auto;
-      padding: 20px 24px 28px;
+      padding: 20px 24px 32px;
     }
+    main:focus { outline: none; }
 
     .view-panel { display: none; }
     .view-panel.active { display: block; }
@@ -269,20 +345,21 @@
       margin-bottom: 16px;
       border-radius: var(--radius-md);
       font-size: 13px;
+      flex-wrap: wrap;
     }
     .banner.visible { display: flex; }
     .banner-info {
-      border: 1px solid rgba(56, 189, 248, 0.35);
+      border: 1px solid rgba(56, 189, 248, 0.3);
       background: rgba(56, 189, 248, 0.08);
       color: #bae6fd;
     }
     .banner-warn {
-      border: 1px solid rgba(245, 158, 11, 0.4);
+      border: 1px solid rgba(245, 158, 11, 0.35);
       background: var(--accent-warn-dim);
       color: #fcd34d;
     }
     .banner-danger {
-      border: 1px solid rgba(239, 68, 68, 0.45);
+      border: 1px solid rgba(239, 68, 68, 0.4);
       background: var(--accent-danger-dim);
       color: #fca5a5;
     }
@@ -290,7 +367,10 @@
       display: inline-flex;
       align-items: center;
       gap: 10px;
+      min-width: 0;
+      flex: 1;
     }
+    .banner-left svg { flex-shrink: 0; }
 
     /* Section Headings */
     .section-block { margin-top: 24px; }
@@ -310,6 +390,8 @@
       font-weight: 600;
       letter-spacing: -0.015em;
       color: var(--text-primary);
+      text-wrap: balance;
+      scroll-margin-top: 72px;
     }
     .section-heading span {
       font-size: 12px;
@@ -365,7 +447,10 @@
       display: flex;
       flex-direction: column;
       min-width: 0;
+      box-shadow: var(--refract-top);
+      transition: border-color 140ms var(--ease-out);
     }
+    .card:hover { border-color: rgba(255, 255, 255, 0.11); }
 
     .card-body {
       flex: 1;
@@ -401,8 +486,9 @@
       margin: 0;
       font-size: 14px;
       font-weight: 600;
-      letter-spacing: -0.01em;
+      letter-spacing: -0.015em;
       color: var(--text-primary);
+      text-wrap: balance;
     }
 
     .panel-sub {
@@ -422,12 +508,19 @@
       gap: 8px;
     }
 
+    .kpi-tags {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
     .kpi-value {
       font-size: 26px;
       font-weight: 600;
-      letter-spacing: -0.02em;
+      letter-spacing: -0.025em;
       line-height: 1.15;
       color: var(--text-primary);
+      min-height: 30px;
     }
 
     .kpi-meter {
@@ -437,20 +530,25 @@
       border: 1px solid var(--border-subtle);
       border-radius: 2px;
       margin: 12px 0 8px;
+      overflow: hidden;
     }
     .kpi-meter-fill {
+      width: 100%;
       height: 100%;
       background: var(--accent-primary);
       border-radius: 1px;
-      transition: width 160ms var(--ease-out), background-color 160ms var(--ease-out);
+      transform-origin: left center;
+      transform: scaleX(0);
+      transition: transform 160ms var(--ease-out), background-color 160ms var(--ease-out);
     }
     .kpi-meter-tick {
       position: absolute;
-      top: -3px;
-      bottom: -3px;
+      top: 0;
+      bottom: 0;
       width: 1.5px;
-      background: var(--text-secondary);
-      opacity: 0.75;
+      background: var(--text-primary);
+      opacity: 0.7;
+      pointer-events: none;
     }
 
     .kpi-sub {
@@ -460,6 +558,7 @@
       display: flex;
       justify-content: space-between;
       gap: 8px;
+      flex-wrap: wrap;
     }
 
     .val-ok { color: var(--accent-primary); }
@@ -490,7 +589,7 @@
       top: 10px;
       left: 48px;
       pointer-events: none;
-      background: rgba(19, 21, 23, 0.95);
+      background: rgba(18, 20, 23, 0.96);
       border: 1px solid var(--border-hover);
       border-radius: var(--radius-md);
       padding: 6px 10px;
@@ -499,8 +598,10 @@
       display: none;
       gap: 10px;
       flex-wrap: wrap;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
     }
     .chart-tooltip.visible { display: inline-flex; }
+    .chart-tooltip.flip-right { left: auto; right: 62px; }
 
     .legend-bar {
       display: inline-flex;
@@ -522,7 +623,12 @@
       display: inline-flex;
       align-items: center;
       gap: 6px;
+      user-select: none;
+      transition: color 140ms var(--ease-out), border-color 140ms var(--ease-out), opacity 140ms var(--ease-out), transform 60ms ease-out;
     }
+    .series-btn:hover { color: var(--text-primary); border-color: var(--border-hover); }
+    .series-btn:active { transform: scale(0.97); }
+    .series-btn[aria-pressed="false"] { opacity: 0.55; }
     .series-btn[aria-pressed="true"] {
       border-color: var(--border-hover);
       color: var(--text-primary);
@@ -549,15 +655,40 @@
       justify-content: space-between;
       align-items: baseline;
       gap: 12px;
-      padding: 8px 0;
+      padding: 7px 0;
       border-bottom: 1px solid var(--border-subtle);
       font-size: 13px;
     }
     .kv-row:last-child { border-bottom: none; }
-    .kv-key { color: var(--text-secondary); }
-    .kv-val { color: var(--text-primary); text-align: right; word-break: break-word; }
+    .kv-key { color: var(--text-secondary); flex-shrink: 0; }
+    .kv-val { color: var(--text-primary); text-align: right; word-break: break-word; min-width: 0; }
 
-    /* SM Partition Preview Grid */
+    .vram-inline {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 4px;
+      width: 100%;
+      max-width: 220px;
+    }
+    .vram-track {
+      width: 100%;
+      height: 4px;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      border-radius: 2px;
+      overflow: hidden;
+    }
+    .vram-fill {
+      width: 100%;
+      height: 100%;
+      background: var(--accent-info);
+      transform-origin: left center;
+      transform: scaleX(0);
+      transition: transform 160ms var(--ease-out);
+    }
+
+    /* SM Partition Die Grid */
     .sm-grid-wrap {
       display: grid;
       grid-template-columns: repeat(12, minmax(0, 1fr));
@@ -580,12 +711,31 @@
       font-size: 10px;
       color: var(--text-muted);
       user-select: none;
+      cursor: default;
+      transition: border-color 120ms var(--ease-out), transform 120ms var(--ease-out), background-color 120ms var(--ease-out);
+    }
+    .sm-tile:hover, .sm-tile:focus-visible {
+      border-color: var(--text-primary);
+      transform: scale(1.08);
+      outline: none;
+      z-index: 2;
     }
     .sm-tile.urgent { background: rgba(16, 185, 129, 0.22); border-color: var(--accent-primary); color: #a7f3d0; }
-    .sm-tile.bg { background: rgba(56, 189, 248, 0.13); border-color: rgba(56, 189, 248, 0.45); color: #bae6fd; }
+    .sm-tile.bg { background: rgba(56, 189, 248, 0.14); border-color: rgba(56, 189, 248, 0.45); color: #bae6fd; }
     .sm-tile.tenant2 { background: rgba(245, 158, 11, 0.2); border-color: var(--accent-warn); color: #fde68a; }
-    .sm-tile.collision { background: rgba(239, 68, 68, 0.24); border-color: var(--accent-danger); color: #fecaca; }
-    .sm-tile.shared { background: rgba(152, 162, 173, 0.1); border-color: #353b43; color: var(--text-secondary); }
+    .sm-tile.collision { background: rgba(239, 68, 68, 0.25); border-color: var(--accent-danger); color: #fecaca; }
+    .sm-tile.shared { background: rgba(152, 162, 173, 0.09); border-color: rgba(255, 255, 255, 0.1); color: var(--text-secondary); }
+
+    .sm-inspector {
+      margin-top: 8px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      min-height: 18px;
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
 
     /* Activity Log */
     .event-feed {
@@ -593,19 +743,33 @@
       padding: 0;
       list-style: none;
       flex: 1;
-      max-height: 186px;
+      max-height: 210px;
       overflow-y: auto;
       font-size: 12px;
     }
     .event-feed li {
       display: flex;
-      gap: 10px;
+      align-items: baseline;
+      gap: 8px;
       padding: 7px 0;
       border-bottom: 1px solid var(--border-subtle);
       color: var(--text-secondary);
     }
     .event-feed li:last-child { border-bottom: none; }
+    .ev-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      transform: translateY(-1px);
+      background: var(--text-muted);
+    }
+    .ev-dot.ok { background: var(--accent-primary); }
+    .ev-dot.warn { background: var(--accent-warn); }
+    .ev-dot.danger { background: var(--accent-danger); }
+    .ev-dot.info { background: var(--accent-info); }
     .ev-time { color: var(--text-muted); flex-shrink: 0; }
+    .ev-empty { color: var(--text-muted); padding: 14px 0; border-bottom: none; }
 
     /* Control Toolbar */
     .toolbar {
@@ -619,6 +783,7 @@
       border: 1px solid var(--border-subtle);
       border-radius: var(--radius-lg);
       margin-bottom: 16px;
+      box-shadow: var(--refract-top);
     }
     .toolbar-group {
       display: inline-flex;
@@ -643,9 +808,40 @@
       font-family: var(--font-mono);
       font-size: 13px;
       padding: 5px 8px;
-      width: 68px;
+      width: 72px;
+      transition: border-color 140ms var(--ease-out);
     }
+    input[type="number"]:hover { border-color: var(--border-hover); }
     input[type="number"]:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
+    input[type="number"][aria-invalid="true"] { border-color: var(--accent-danger); }
+
+    .field-error {
+      display: none;
+      width: 100%;
+      font-size: 12px;
+      color: #fca5a5;
+      margin-top: 2px;
+    }
+    .field-error.visible { display: block; }
+
+    /* Code Block + Copy Button */
+    .cmd-box {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 10px;
+      padding: 6px 10px;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      max-width: 100%;
+      flex-wrap: wrap;
+    }
+    .cmd-box code {
+      font-size: 12px;
+      color: var(--text-primary);
+      word-break: break-all;
+    }
 
     /* Method & Verdict Strips (Scientific Provenance) */
     .method-bar {
@@ -672,7 +868,28 @@
       border-radius: var(--radius-md);
       font-size: 13px;
       color: var(--text-primary);
+      line-height: 1.55;
     }
+
+    /* Host Telemetry Strip (Tab 3 Live OS + Loopback) */
+    .host-strip {
+      display: none;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .host-strip.visible { display: grid; }
+    .host-cell {
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .host-cell-k { font-size: 11px; color: var(--text-muted); }
+    .host-cell-v { font-size: 14px; font-weight: 600; color: var(--text-primary); }
 
     /* Pareto Plot & Bars */
     .pareto-svg {
@@ -688,7 +905,7 @@
       display: flex;
       flex-direction: column;
       justify-content: center;
-      gap: 10px;
+      gap: 8px;
       flex: 1;
     }
 
@@ -700,8 +917,12 @@
       padding: 6px 8px;
       border-radius: var(--radius-sm);
       font-size: 12px;
+      cursor: pointer;
+      transition: background-color 120ms var(--ease-out);
     }
-    .bar-row.highlighted { background: rgba(16, 185, 129, 0.1); }
+    .bar-row:hover { background: rgba(255, 255, 255, 0.03); }
+    .bar-row.highlighted { background: rgba(16, 185, 129, 0.12); }
+    .bar-row.pinned { background: rgba(16, 185, 129, 0.17); outline: 1px solid rgba(16, 185, 129, 0.35); }
     .bar-track {
       height: 14px;
       background: var(--bg-inset);
@@ -713,7 +934,6 @@
     .bar-fill {
       height: 100%;
       border-radius: 1px;
-      transition: width 160ms var(--ease-out);
     }
     .bar-whisker {
       position: absolute;
@@ -725,7 +945,7 @@
       pointer-events: none;
     }
 
-    /* Fabric 9-Edge Chart */
+    /* Fabric Edge Chart */
     .fabric-list {
       display: flex;
       flex-direction: column;
@@ -785,6 +1005,7 @@
       padding: 12px 14px;
       display: flex;
       flex-direction: column;
+      box-shadow: var(--refract-top);
     }
     .tier-head {
       display: flex;
@@ -823,7 +1044,9 @@
     }
     td.num, th.num { text-align: right; }
     tbody tr { transition: background-color 100ms ease-out; }
+    tbody tr[data-cond] { cursor: pointer; }
     tbody tr:hover, tbody tr.highlighted { background: rgba(16, 185, 129, 0.09); }
+    tbody tr.pinned { background: rgba(16, 185, 129, 0.15); }
 
     .tag {
       display: inline-block;
@@ -836,14 +1059,16 @@
     .tag-pass { background: var(--accent-primary-dim); color: var(--accent-primary); }
     .tag-fail { background: var(--accent-danger-dim); color: var(--accent-danger); }
     .tag-warn { background: var(--accent-warn-dim); color: var(--accent-warn); }
+    .tag-info { background: var(--accent-info-dim); color: var(--accent-info); }
     .tag-neutral { background: var(--bg-elevated); color: var(--text-secondary); border: 1px solid var(--border-subtle); }
 
-    .note-text { font-size: 12px; color: var(--text-secondary); margin: 0; }
+    .note-text { font-size: 12px; color: var(--text-secondary); margin: 0; max-width: 72ch; }
 
     footer.shortcut-bar {
       max-width: 1320px;
       margin: 0 auto 24px;
-      padding: 0 24px;
+      padding: 12px 24px 0;
+      border-top: 1px solid var(--border-subtle);
       display: flex;
       justify-content: space-between;
       align-items: center;
@@ -854,64 +1079,74 @@
     }
 
     @media (max-width: 1020px) {
-      .topbar-inner { grid-template-columns: 1fr auto; }
+      .topbar-inner { grid-template-columns: 1fr auto; padding-top: 8px; padding-bottom: 8px; }
       nav.tabs { grid-column: 1 / -1; justify-self: start; }
-      .kpi-grid, .tier-flow { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .kpi-grid, .tier-flow, .host-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .grid-main, .grid-bench, .grid-even { grid-template-columns: 1fr; }
     }
     @media (max-width: 620px) {
       main { padding: 16px; }
       .topbar-inner { padding: 8px 16px; }
-      .kpi-grid, .tier-flow { grid-template-columns: 1fr; }
+      .kpi-grid, .tier-flow, .host-strip { grid-template-columns: 1fr; }
       .sm-grid-wrap { grid-template-columns: repeat(10, minmax(0, 1fr)); }
       .fabric-row { grid-template-columns: 128px minmax(0, 1fr) 88px; }
       .bar-row { grid-template-columns: 116px minmax(0, 1fr) 76px; }
-      .btn, .tab-btn, .seg-btn { min-height: 40px; }
+      .btn, .tab-btn, .seg-btn { min-height: 44px; }
       .kbd { display: none; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+      }
     }
   </style>
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand">
         <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-          <rect x="2" y="2" width="16" height="16" rx="2" stroke="#10b981" stroke-width="1.6"/>
-          <path d="M6 14V6M10 14V9M14 14V6" stroke="#e6edf3" stroke-width="1.6" stroke-linecap="square"/>
+          <rect x="2" y="2" width="16" height="16" rx="2.5" stroke="#10b981" stroke-width="1.6"/>
+          <path d="M6 14V6M10 14V9M14 14V6" stroke="#e8eef4" stroke-width="1.6" stroke-linecap="square"/>
         </svg>
-        <span>CoreWeir</span>
-        <span class="brand-ver mono" id="app-version">v0.4.0</span>
+        <span translate="no">CoreWeir</span>
+        <span class="brand-ver mono" id="app-version" translate="no">v0.4.0</span>
         <span class="status-pill" id="conn-pill" aria-live="polite">
           <span class="dot pulse" id="conn-dot"></span>
-          <span id="conn-text">Connecting</span>
+          <span id="conn-text">Connecting…</span>
         </span>
       </div>
 
       <nav class="tabs" role="tablist" aria-label="Dashboard sections">
-        <button class="tab-btn" role="tab" id="tab-live" aria-selected="true" aria-controls="panel-live">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+        <button class="tab-btn" role="tab" id="tab-live" aria-selected="true" aria-controls="panel-live" tabindex="0">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
           GPU Live <span class="kbd">1</span>
         </button>
-        <button class="tab-btn" role="tab" id="tab-bench" aria-selected="false" aria-controls="panel-bench">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+        <button class="tab-btn" role="tab" id="tab-bench" aria-selected="false" aria-controls="panel-bench" tabindex="-1">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
           Benchmarks <span class="kbd">2</span>
         </button>
-        <button class="tab-btn" role="tab" id="tab-sim" aria-selected="false" aria-controls="panel-sim">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+        <button class="tab-btn" role="tab" id="tab-sim" aria-selected="false" aria-controls="panel-sim" tabindex="-1">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
           Cluster &amp; Fabric Control <span class="kbd">3</span>
         </button>
       </nav>
 
       <div class="top-actions">
-        <button class="btn btn-sm" id="btn-pause" type="button" aria-pressed="false">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+        <button class="btn btn-sm" id="btn-pause" type="button" aria-pressed="false" title="Pause or resume live stream display (Space)">
+          <svg id="pause-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
           <span>Pause</span>
         </button>
       </div>
     </div>
   </header>
 
-  <main>
+  <main id="main-content" tabindex="-1">
     <div class="banner banner-danger" id="error-banner" role="alert">
       <span id="error-text"></span>
       <button class="btn btn-sm" id="btn-dismiss-err" type="button" aria-label="Dismiss error">Dismiss</button>
@@ -926,27 +1161,33 @@
       <div class="kpi-grid">
         <div class="card">
           <div class="kpi-label"><span>Power draw</span><span class="mono" id="kpi-power-pct">-</span></div>
-          <div class="kpi-value mono" id="kpi-power">-</div>
-          <div class="kpi-meter"><div class="kpi-meter-fill" id="meter-power" style="width:0%"></div><div class="kpi-meter-tick" style="left:100%" title="Board power limit"></div></div>
+          <div class="kpi-value mono" id="kpi-power"><span class="skel skel-lg" aria-hidden="true"></span></div>
+          <div class="kpi-meter"><div class="kpi-meter-fill" id="meter-power"></div><div class="kpi-meter-tick" style="left:100%" title="Board power limit"></div></div>
           <div class="kpi-sub mono"><span id="kpi-power-sub">Cap: -</span><span id="kpi-energy-sub"></span></div>
         </div>
         <div class="card">
           <div class="kpi-label"><span>Temperature</span><span class="mono" id="kpi-headroom">-</span></div>
-          <div class="kpi-value mono" id="kpi-temp">-</div>
-          <div class="kpi-meter"><div class="kpi-meter-fill" id="meter-temp" style="width:0%"></div><div class="kpi-meter-tick" id="tick-temp-slow" style="left:87%" title="Thermal slowdown"></div></div>
-          <div class="kpi-sub mono"><span id="kpi-temp-sub">Slowdown: -</span><span>Scale 0–100 °C</span></div>
+          <div class="kpi-value mono" id="kpi-temp"><span class="skel skel-lg" aria-hidden="true"></span></div>
+          <div class="kpi-meter"><div class="kpi-meter-fill" id="meter-temp"></div><div class="kpi-meter-tick" id="tick-temp-slow" style="left:87%" title="Thermal slowdown"></div></div>
+          <div class="kpi-sub mono"><span id="kpi-temp-sub">Slowdown: -</span><span id="kpi-temp-shut">Scale 0–100 °C</span></div>
         </div>
         <div class="card">
-          <div class="kpi-label"><span>Clock &amp; load</span><span class="tag tag-neutral" id="kpi-regime">Idle</span></div>
-          <div class="kpi-value mono" id="kpi-clock">-</div>
-          <div class="kpi-meter"><div class="kpi-meter-fill" id="meter-gpu" style="width:0%;background:#38bdf8"></div></div>
+          <div class="kpi-label">
+            <span>Clock &amp; load</span>
+            <span class="kpi-tags">
+              <span class="tag tag-neutral" id="kpi-pstate" style="display:none" title="Current NVML performance state">P-</span>
+              <span class="tag tag-neutral" id="kpi-regime">Idle</span>
+            </span>
+          </div>
+          <div class="kpi-value mono" id="kpi-clock"><span class="skel skel-lg" aria-hidden="true"></span></div>
+          <div class="kpi-meter"><div class="kpi-meter-fill" id="meter-gpu" style="background:#38bdf8"></div></div>
           <div class="kpi-sub mono"><span id="kpi-memclock">Mem: -</span><span id="kpi-util">GPU -% · Mem -%</span></div>
         </div>
         <div class="card">
           <div class="kpi-label"><span title="State-of-Health score (0–100) reflecting thermal headroom and throttle flags">Health score (SoH)</span><span class="mono" id="kpi-soh-status">-</span></div>
-          <div class="kpi-value mono" id="kpi-soh">-</div>
-          <div class="kpi-meter"><div class="kpi-meter-fill" id="meter-soh" style="width:0%"></div><div class="kpi-meter-tick" style="left:85%" title="85 minimum health floor"></div></div>
-          <div class="kpi-sub mono"><span id="kpi-throttle">No throttling</span><span>Floor: 85</span></div>
+          <div class="kpi-value mono" id="kpi-soh"><span class="skel skel-lg" aria-hidden="true"></span></div>
+          <div class="kpi-meter"><div class="kpi-meter-fill" id="meter-soh"></div><div class="kpi-meter-tick" style="left:85%" title="85 minimum health floor"></div></div>
+          <div class="kpi-sub mono"><span id="kpi-throttle">No throttling</span><span id="kpi-soh-floor">Floor: 85</span></div>
         </div>
       </div>
 
@@ -955,7 +1196,7 @@
           <div class="panel-head">
             <div>
               <h2 class="panel-title">Live sensor timeline</h2>
-              <span class="panel-sub mono" id="chart-meta">Waiting for samples</span>
+              <span class="panel-sub mono" id="chart-meta">Waiting for samples…</span>
             </div>
             <div class="seg-group" role="group" aria-label="Time window in ticks">
               <button class="seg-btn mono" type="button" data-win="30" aria-pressed="false">30 ticks</button>
@@ -986,7 +1227,12 @@
             <span class="panel-sub mono" id="dev-vendor">-</span>
           </div>
           <div class="card-body">
-            <ul class="kv-list" id="device-kv"></ul>
+            <ul class="kv-list" id="device-kv">
+              <li class="kv-row"><span class="skel skel-row" aria-hidden="true"></span></li>
+              <li class="kv-row"><span class="skel skel-row" aria-hidden="true"></span></li>
+              <li class="kv-row"><span class="skel skel-row" aria-hidden="true"></span></li>
+              <li class="kv-row"><span class="skel skel-row" aria-hidden="true"></span></li>
+            </ul>
           </div>
           <div class="card-foot mono">
             <span id="dev-sample-rate">Polling: -</span>
@@ -999,8 +1245,8 @@
         <div class="card">
           <div class="panel-head">
             <div>
-              <h2 class="panel-title">Live hardware SM die map (%smid)</h2>
-              <span class="panel-sub mono" id="sm-map-meta">Connecting to /api/smid...</span>
+              <h2 class="panel-title">Live hardware SM die map (<span class="mono" translate="no">%smid</span>)</h2>
+              <span class="panel-sub mono" id="sm-map-meta">Connecting to /api/smid…</span>
             </div>
             <div class="toolbar-group">
               <span class="tag tag-neutral" id="smid-status-pill" aria-live="polite">PENDING</span>
@@ -1015,6 +1261,10 @@
           <div class="card-body">
             <p class="note-text" style="margin-bottom:10px;"><strong>SLICE ON</strong> assigns disjoint Green Context SMs to urgent vs background streams; <strong>SLICE OFF</strong> shares all SMs across both streams.</p>
             <div class="sm-grid-wrap mono" id="sm-die-grid" aria-label="Streaming multiprocessor allocation grid"></div>
+            <div class="sm-inspector mono" id="sm-tile-inspector">
+              <span id="sm-hover-detail">Hover or focus any SM tile to inspect assignment</span>
+              <span id="sm-geometry-note">-</span>
+            </div>
           </div>
           <div class="card-foot">
             <div class="legend-bar">
@@ -1022,20 +1272,25 @@
               <span><span class="swatch" style="background:#38bdf8"></span> Background remainder</span>
               <span><span class="swatch" style="background:#ef4444"></span> SM collision</span>
             </div>
-            <span class="mono" id="sm-geometry-note">-</span>
+            <span class="mono" id="sm-align-note">-</span>
           </div>
         </div>
 
         <div class="card">
           <div class="panel-head">
             <h2 class="panel-title">Activity log</h2>
-            <span class="panel-sub mono" id="event-count">0 events</span>
+            <div class="toolbar-group">
+              <span class="panel-sub mono" id="event-count">0 events</span>
+              <button class="btn btn-sm btn-ghost" id="btn-clear-events" type="button">Clear</button>
+            </div>
           </div>
           <div class="card-body">
-            <ul class="event-feed mono" id="event-feed"></ul>
+            <ul class="event-feed mono" id="event-feed">
+              <li class="ev-empty">Waiting for live hardware events…</li>
+            </ul>
           </div>
           <div class="card-foot">
-            <span>Tracks stream state, regime shifts, and throttle events.</span>
+            <span>Tracks stream state, SM slice switches, regime shifts, and throttle flags.</span>
           </div>
         </div>
       </div>
@@ -1055,7 +1310,11 @@
 
       <div class="card" id="bench-empty" style="display:none;">
         <h2 class="panel-title">No benchmark report found</h2>
-        <p class="note-text" style="margin-top:8px;">Run <code class="mono">cargo run --release --features full -- bench --rounds 4 --window-s 1.6</code> on an NVIDIA CUDA host to generate <code class="mono">outputs/rtx5080_silicon_bench.json</code> (or start the monitor with <code class="mono">--bench-json &lt;path&gt;</code>), then click Reload data.</p>
+        <p class="note-text" style="margin-top:8px;">Generate <code class="mono" translate="no">outputs/rtx5080_silicon_bench.json</code> on an NVIDIA GPU host (or start the monitor with <code class="mono" translate="no">--bench-json &lt;path&gt;</code>), then click Reload data.</p>
+        <div class="cmd-box">
+          <code class="mono" id="bench-cmd-text" translate="no">cargo run --release -- bench --rounds 4 --window-s 1.6</code>
+          <button class="btn btn-sm copy-cmd" type="button" data-copy-target="bench-cmd-text">Copy</button>
+        </div>
       </div>
 
       <div id="bench-content" style="display:none;">
@@ -1079,7 +1338,7 @@
               <svg class="pareto-svg" id="pareto-svg" viewBox="0 0 640 248" role="img" aria-label="Pareto plot of urgent SLA met versus background throughput retained"></svg>
             </div>
             <div class="card-foot">
-              <span>Hover any point, bar, or table row to cross-highlight.</span>
+              <span>Hover to preview; click any point, bar, or row to pin comparison.</span>
               <span class="mono">Shaded zone: SLA ≥ 80%, BG ≥ 80%</span>
             </div>
           </div>
@@ -1161,16 +1420,17 @@
     <section class="view-panel" id="panel-sim" role="tabpanel" aria-labelledby="tab-sim">
       <div class="banner banner-info visible" role="note">
         <div class="banner-left">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
           <span><strong>Live Measured Host &amp; Fabric:</strong> solves Safety-Twin LP routing &amp; health-aware placement over measured OS NIC/loopback and NVML telemetry, and runs 4-tier L3→L0 control on live GPU hardware.</span>
         </div>
       </div>
 
       <div class="banner banner-warn" id="sim-unavailable-banner" role="status">
         <div class="banner-left">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="12" x2="12" y2="8"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-          <span id="sim-unavailable-text">Cluster &amp; fabric control is hosted in <code class="mono">coreweir-cluster</code>. Run <code class="mono">cargo run -p coreweir-cluster -- monitor</code> to enable Tab 3 controls.</span>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="12" x2="12" y2="8"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+          <span id="sim-unavailable-text">Cluster &amp; fabric control is hosted in <code class="mono" translate="no">coreweir-cluster</code>. Run <code class="mono" id="cluster-cmd-text" translate="no">cargo run -p coreweir-cluster -- monitor</code> to enable Tab 3 controls.</span>
         </div>
+        <button class="btn btn-sm copy-cmd" type="button" data-copy-text="cargo run -p coreweir-cluster -- monitor">Copy command</button>
       </div>
 
       <!-- SUB-SECTION A: SAFETY TWIN & FABRIC ROUTING -->
@@ -1186,18 +1446,22 @@
             <button class="seg-btn" type="button" id="preset-burst" aria-pressed="true">Burst + degraded link</button>
             <button class="seg-btn" type="button" id="preset-offline" aria-pressed="false">Controller offline</button>
           </div>
-          <label class="field">Job size <input type="number" id="plan-gpus" min="1" max="128" value="64" /> GPUs</label>
+          <label class="field" for="plan-gpus">Job size
+            <input type="number" id="plan-gpus" name="job_gpus" min="1" max="128" step="1" value="64" inputmode="numeric" autocomplete="off" />
+            GPUs
+          </label>
           <input type="checkbox" id="plan-burst" checked hidden />
           <input type="checkbox" id="plan-offline" hidden />
         </div>
         <button class="btn btn-primary btn-sm" id="btn-run-plan" type="button">Run safety check</button>
+        <div class="field-error" id="plan-error" role="alert"></div>
       </div>
 
       <div class="grid-even">
         <div class="card">
           <div class="panel-head">
             <h2 class="panel-title">Candidate plan verification</h2>
-            <span class="panel-sub mono" id="plan-meta">Running...</span>
+            <span class="panel-sub mono" id="plan-meta">Running…</span>
           </div>
           <div class="card-body">
             <div class="table-wrap">
@@ -1213,7 +1477,9 @@
                     <th>Check details</th>
                   </tr>
                 </thead>
-                <tbody id="plan-tbody" class="mono"></tbody>
+                <tbody id="plan-tbody" class="mono">
+                  <tr><td colspan="7"><span class="skel skel-row" aria-hidden="true"></span></td></tr>
+                </tbody>
               </table>
             </div>
           </div>
@@ -1228,7 +1494,11 @@
             <span class="panel-sub">Top: Static OSPF · Bottom: Selected plan</span>
           </div>
           <div class="card-body">
-            <div class="fabric-list" id="fabric-bars"></div>
+            <div class="fabric-list" id="fabric-bars">
+              <span class="skel skel-row" aria-hidden="true"></span>
+              <span class="skel skel-row" aria-hidden="true"></span>
+              <span class="skel skel-row" aria-hidden="true"></span>
+            </div>
           </div>
           <div class="card-foot">
             <div class="legend-bar">
@@ -1247,46 +1517,63 @@
           <span>Live hardware paired comparison across GPU / Green Context workers</span>
         </div>
 
+        <div class="host-strip" id="hier-host-strip" aria-label="Measured host OS and loopback fabric telemetry">
+          <div class="host-cell"><span class="host-cell-k">Host CPU</span><span class="host-cell-v mono" id="host-cpu">-</span></div>
+          <div class="host-cell"><span class="host-cell-k">Host RAM</span><span class="host-cell-v mono" id="host-ram">-</span></div>
+          <div class="host-cell"><span class="host-cell-k">Active NICs</span><span class="host-cell-v mono" id="host-nics">-</span></div>
+          <div class="host-cell"><span class="host-cell-k">Loopback Fabric</span><span class="host-cell-v mono" id="host-loopback">-</span></div>
+        </div>
+
         <div class="tier-flow">
           <div class="tier-node">
             <div class="tier-head"><span>L3 Site budget</span><span class="mono">minutes+</span></div>
-            <div class="tier-stat mono" id="tier-l3-stat">Running...</div>
+            <div class="tier-stat mono" id="tier-l3-stat"><span class="skel" aria-hidden="true"></span></div>
             <div class="tier-sub mono" id="tier-l3-sub">Site power &amp; batch shift</div>
           </div>
           <div class="tier-node">
             <div class="tier-head"><span>L2 Cluster safety</span><span class="mono">1–60 s</span></div>
-            <div class="tier-stat mono" id="tier-l2-stat">Running...</div>
+            <div class="tier-stat mono" id="tier-l2-stat"><span class="skel" aria-hidden="true"></span></div>
             <div class="tier-sub mono" id="tier-l2-sub">Safety Twin checked plans</div>
           </div>
           <div class="tier-node">
             <div class="tier-head"><span>L1 Node failover</span><span class="mono">0.1–1 s</span></div>
-            <div class="tier-stat mono" id="tier-l1-stat">Running...</div>
+            <div class="tier-stat mono" id="tier-l1-stat"><span class="skel" aria-hidden="true"></span></div>
             <div class="tier-sub mono" id="tier-l1-sub">Thermal shedding &amp; migration</div>
           </div>
           <div class="tier-node">
             <div class="tier-head"><span>L0 SM switching</span><span class="mono">&lt;100 ms</span></div>
-            <div class="tier-stat mono" id="tier-l0-stat">Running...</div>
+            <div class="tier-stat mono" id="tier-l0-stat"><span class="skel" aria-hidden="true"></span></div>
             <div class="tier-sub mono" id="tier-l0-sub">Roofline partition + DVFS</div>
           </div>
         </div>
 
         <div class="toolbar">
           <div class="toolbar-group">
-            <label class="field">Workers <input type="number" id="hier-workers" min="1" max="8" value="2" /></label>
-            <label class="field">Rounds <input type="number" id="hier-rounds" min="1" max="10" value="2" /></label>
-            <label class="field">Window (s) <input type="number" id="hier-window-s" min="0.2" max="5.0" step="0.1" value="0.8" /></label>
+            <label class="field" for="hier-workers">Workers
+              <input type="number" id="hier-workers" name="workers" min="1" max="8" step="1" value="2" inputmode="numeric" autocomplete="off" />
+            </label>
+            <label class="field" for="hier-rounds">Rounds
+              <input type="number" id="hier-rounds" name="rounds" min="1" max="10" step="1" value="2" inputmode="numeric" autocomplete="off" />
+            </label>
+            <label class="field" for="hier-window-s">Window (s)
+              <input type="number" id="hier-window-s" name="window_s" min="0.2" max="5.0" step="0.1" value="0.8" inputmode="decimal" autocomplete="off" />
+            </label>
           </div>
           <button class="btn btn-primary btn-sm" id="btn-run-hier" type="button">Run live 4-tier ablation</button>
+          <div class="field-error" id="hier-error" role="alert"></div>
         </div>
 
         <div class="grid-even">
           <div class="card">
             <div class="panel-head">
               <h2 class="panel-title">Goodput per Joule (higher is better)</h2>
-              <span class="panel-sub mono" id="hier-meta">Running...</span>
+              <span class="panel-sub mono" id="hier-meta">Running…</span>
             </div>
             <div class="card-body">
-              <div class="bar-list" id="hier-bars-eta"></div>
+              <div class="bar-list" id="hier-bars-eta">
+                <span class="skel skel-row" aria-hidden="true"></span>
+                <span class="skel skel-row" aria-hidden="true"></span>
+              </div>
             </div>
           </div>
 
@@ -1296,7 +1583,10 @@
               <span class="panel-sub">Unserved background work under equal load</span>
             </div>
             <div class="card-body">
-              <div class="bar-list" id="hier-bars-bg"></div>
+              <div class="bar-list" id="hier-bars-bg">
+                <span class="skel skel-row" aria-hidden="true"></span>
+                <span class="skel skel-row" aria-hidden="true"></span>
+              </div>
             </div>
           </div>
         </div>
@@ -1320,7 +1610,9 @@
                   <th class="num">Failovers</th>
                 </tr>
               </thead>
-              <tbody id="hier-tbody" class="mono"></tbody>
+              <tbody id="hier-tbody" class="mono">
+                <tr><td colspan="8"><span class="skel skel-row" aria-hidden="true"></span></td></tr>
+              </tbody>
             </table>
           </div>
           <div class="card-foot mono">
@@ -1332,8 +1624,8 @@
   </main>
 
   <footer class="shortcut-bar mono">
-    <span>Shortcuts: 1 GPU Live · 2 Benchmarks · 3 Cluster &amp; Fabric Control · Space Pause · ←/→ Scrub timeline</span>
-    <span>CoreWeir local monitor · 127.0.0.1 loopback</span>
+    <span>Shortcuts: 1 GPU Live · 2 Benchmarks · 3 Cluster &amp; Fabric Control · Space Pause · ←/→ Scrub timeline · Esc Clear</span>
+    <span translate="no">CoreWeir local monitor · 127.0.0.1 loopback</span>
   </footer>
 
   <script>
@@ -1381,6 +1673,7 @@
         benchData: null,
         benchRegime: null,
         benchMetric: "p99",
+        pinnedCond: null,
         lastRegime: null,
         lastThrottleKey: "",
         events: [],
@@ -1395,6 +1688,8 @@
       const labelRegime = (k) => REGIME_LABELS[k] || k;
       const labelPolicy = (k, prereg) => (POLICY_LABELS[k] || k) + (prereg === k ? " (Baseline)" : "");
       const labelPlan = (k) => PLAN_LABELS[k] || k;
+      const timeFmt = new Intl.DateTimeFormat(undefined, { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+      const intFmt = new Intl.NumberFormat();
 
       const showError = (msg) => {
         $("error-text").textContent = msg;
@@ -1402,56 +1697,125 @@
       };
       $("btn-dismiss-err").addEventListener("click", () => $("error-banner").classList.remove("visible"));
 
-      function pushEvent(text) {
-        const ts = new Date().toTimeString().slice(0, 8);
-        state.events.unshift({ ts, text });
-        if (state.events.length > 24) state.events.pop();
+      function renderEvents() {
         $("event-count").textContent = `${state.events.length} event${state.events.length === 1 ? "" : "s"}`;
+        if (!state.events.length) {
+          $("event-feed").innerHTML = `<li class="ev-empty">No events recorded yet.</li>`;
+          return;
+        }
         $("event-feed").innerHTML = state.events
-          .map((e) => `<li><span class="ev-time">${escHtml(e.ts)}</span><span>${escHtml(e.text)}</span></li>`)
+          .map((e) => `<li><span class="ev-dot ${escHtml(e.level)}" aria-hidden="true"></span><span class="ev-time">${escHtml(e.ts)}</span><span>${escHtml(e.text)}</span></li>`)
           .join("");
       }
 
-      // 0ms Instant Tab Navigation
+      function pushEvent(text, level = "info") {
+        const ts = timeFmt.format(new Date());
+        state.events.unshift({ ts, text, level });
+        if (state.events.length > 32) state.events.pop();
+        renderEvents();
+      }
+      $("btn-clear-events").addEventListener("click", () => {
+        state.events = [];
+        renderEvents();
+      });
+
+      // Copy Command Buttons
+      document.querySelectorAll(".copy-cmd").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const targetId = btn.dataset.copyTarget;
+          const text = btn.dataset.copyText || (targetId && $(targetId) ? $(targetId).textContent : "");
+          if (!text) return;
+          const orig = btn.textContent;
+          try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              await navigator.clipboard.writeText(text);
+            } else {
+              const ta = document.createElement("textarea");
+              ta.value = text;
+              ta.style.position = "fixed";
+              ta.style.opacity = "0";
+              document.body.appendChild(ta);
+              ta.select();
+              document.execCommand("copy");
+              document.body.removeChild(ta);
+            }
+            btn.textContent = "Copied";
+          } catch (_) {
+            btn.textContent = "Copy failed";
+          }
+          setTimeout(() => { btn.textContent = orig; }, 1600);
+        });
+      });
+
+      // 0ms Instant Tab Navigation + URL Query Sync + WAI-ARIA Keyboard Nav
       const tabs = [
         { btn: $("tab-live"), panel: $("panel-live"), key: "live" },
         { btn: $("tab-bench"), panel: $("panel-bench"), key: "bench" },
-        { btn: $("tab-sim"), panel: $("panel-sim"), key: "sim" },
+        { btn: $("tab-sim"), panel: $("panel-sim"), key: "cluster" },
       ];
       let simBooted = false;
-      function activateTab(idx) {
+      function activateTab(idx, focusBtn = false) {
         const t = tabs[idx];
         if (!t) return;
         tabs.forEach((o) => {
-          o.btn.setAttribute("aria-selected", String(o === t));
-          o.panel.classList.toggle("active", o === t);
+          const sel = o === t;
+          o.btn.setAttribute("aria-selected", String(sel));
+          o.btn.tabIndex = sel ? 0 : -1;
+          o.panel.classList.toggle("active", sel);
         });
+        if (focusBtn) t.btn.focus();
+        try {
+          const url = new URL(window.location.href);
+          url.searchParams.set("tab", t.key);
+          history.replaceState(null, "", url.toString());
+        } catch (_) {}
         if (t.key === "bench" && !state.benchData) loadBench();
-        if (t.key === "sim" && !simBooted) {
+        if (t.key === "cluster" && !simBooted) {
           simBooted = true;
           runPlan();
           runHierarchy();
         }
       }
-      tabs.forEach((t, i) => t.btn.addEventListener("click", () => activateTab(i)));
+      tabs.forEach((t, i) => {
+        t.btn.addEventListener("click", () => activateTab(i));
+        t.btn.addEventListener("keydown", (e) => {
+          if (e.key === "ArrowRight") { e.preventDefault(); activateTab((i + 1) % tabs.length, true); }
+          else if (e.key === "ArrowLeft") { e.preventDefault(); activateTab((i - 1 + tabs.length) % tabs.length, true); }
+          else if (e.key === "Home") { e.preventDefault(); activateTab(0, true); }
+          else if (e.key === "End") { e.preventDefault(); activateTab(tabs.length - 1, true); }
+        });
+      });
+
+      function setPauseIcon(paused) {
+        const svg = $("pause-icon");
+        svg.innerHTML = paused
+          ? `<polygon points="6 4 20 12 6 20 6 4"/>`
+          : `<rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>`;
+      }
 
       function togglePause() {
         state.paused = !state.paused;
         $("btn-pause").setAttribute("aria-pressed", String(state.paused));
         $("btn-pause").querySelector("span").textContent = state.paused ? "Resume" : "Pause";
+        setPauseIcon(state.paused);
         $("conn-dot").className = state.paused ? "dot paused" : "dot pulse";
         if (state.paused) $("conn-text").textContent = "Paused";
-        pushEvent(state.paused ? "Stream display paused" : "Stream display resumed");
+        pushEvent(state.paused ? "Stream display paused" : "Stream display resumed", "info");
       }
       $("btn-pause").addEventListener("click", togglePause);
 
       document.addEventListener("keydown", (e) => {
         if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
+        if (e.metaKey || e.ctrlKey || e.altKey) return;
         if (e.key === "1") activateTab(0);
         else if (e.key === "2") activateTab(1);
         else if (e.key === "3") activateTab(2);
         else if (e.key === " ") { e.preventDefault(); togglePause(); }
-        else if (e.key === "Escape") $("error-banner").classList.remove("visible");
+        else if (e.key === "Escape") {
+          $("error-banner").classList.remove("visible");
+          if (state.hoverIdx != null) { state.hoverIdx = null; renderChart(); }
+          if (state.pinnedCond != null) { state.pinnedCond = null; setHighlight(null); }
+        }
       });
 
       // Series & Window Toggles
@@ -1472,6 +1836,11 @@
         });
       });
 
+      function setMeterScale(el, pct) {
+        const clamped = Math.max(0, Math.min(1, (pct || 0) / 100));
+        el.style.transform = `scaleX(${clamped.toFixed(4)})`;
+      }
+
       function updateSlicePresets() {
         const total = state.totalSms;
         const minPart = Math.max(state.minPart, 1);
@@ -1490,9 +1859,24 @@
           btn.disabled = Boolean(reason);
           btn.title = reason || `Reserve ${target} SMs for urgent work`;
         });
+        $("sm-align-note").textContent = state.minPart > 0
+          ? `Granularity: min ${state.minPart} SMs · step ${state.alignSms || state.minPart} SMs`
+          : "-";
       }
 
       // Live Hardware %smid Die Map + SLICE ON/OFF Toggle (/api/smid + /api/slice)
+      function describeSmRole(smIdx) {
+        const frame = state.smidFrame;
+        if (!frame) return `SM ${smIdx} · awaiting live %smid probe`;
+        const uSet = new Set(frame.urgent_smids || []);
+        const bSet = new Set(frame.bg_smids || []);
+        const cSet = new Set(frame.collision_smids || []);
+        if (cSet.has(smIdx)) return `SM ${smIdx} · Collision (both urgent & background executed here)`;
+        if (uSet.has(smIdx)) return `SM ${smIdx} · Urgent slice (Green Context)`;
+        if (bSet.has(smIdx)) return `SM ${smIdx} · Background remainder`;
+        return `SM ${smIdx} · Idle / unobserved in last probe`;
+      }
+
       function renderSmMap() {
         const frame = state.smidFrame;
         const total = Math.max(8, Math.min(144, (frame && frame.total_sms) || state.totalSms || 60));
@@ -1505,12 +1889,13 @@
         let html = "";
         for (let i = 0; i < total; i++) {
           let cls = "shared";
+          let role = "Idle";
           if (frame) {
-            if (cSet.has(i)) cls = "collision";
-            else if (uSet.has(i)) cls = "urgent";
-            else if (bSet.has(i)) cls = "bg";
+            if (cSet.has(i)) { cls = "collision"; role = "Collision"; }
+            else if (uSet.has(i)) { cls = "urgent"; role = "Urgent slice"; }
+            else if (bSet.has(i)) { cls = "bg"; role = "Background remainder"; }
           }
-          html += `<div class="sm-tile ${cls}" title="SM ${i}">${i}</div>`;
+          html += `<div class="sm-tile ${cls}" data-sm="${i}" tabindex="0" title="SM ${i}: ${role}" aria-label="SM ${i}: ${role}">${i}</div>`;
         }
         grid.innerHTML = html;
 
@@ -1523,7 +1908,7 @@
         if (!frame) {
           pill.className = "tag tag-neutral";
           pill.textContent = "PENDING";
-          $("sm-map-meta").textContent = `${total} total SMs · awaiting /api/smid`;
+          $("sm-map-meta").textContent = `${total} total SMs · awaiting /api/smid…`;
           $("sm-geometry-note").textContent = "-";
           return;
         }
@@ -1541,6 +1926,18 @@
           : `Collision across ${frame.collision_smids.length} SMs (urgent ${frame.urgent_smids.length} ∩ bg ${frame.bg_smids.length})`;
       }
 
+      $("sm-die-grid").addEventListener("mouseover", (e) => {
+        const tile = e.target.closest(".sm-tile");
+        if (tile) $("sm-hover-detail").textContent = describeSmRole(Number(tile.dataset.sm));
+      });
+      $("sm-die-grid").addEventListener("focusin", (e) => {
+        const tile = e.target.closest(".sm-tile");
+        if (tile) $("sm-hover-detail").textContent = describeSmRole(Number(tile.dataset.sm));
+      });
+      $("sm-die-grid").addEventListener("mouseleave", () => {
+        $("sm-hover-detail").textContent = "Hover or focus any SM tile to inspect assignment";
+      });
+
       async function postSlice(enabled, urgentSms) {
         const btn = $("btn-slice-toggle");
         btn.disabled = true;
@@ -1553,9 +1950,13 @@
           const data = await res.json();
           if (!res.ok) throw new Error(data.error || "Failed to toggle SM slice");
           onSmid(data, true);
-          pushEvent(`SM slice ${data.slice_enabled ? "ENABLED" : "DISABLED"} (target ${data.urgent_sms_target} SMs, ${data.disjoint ? "DISJOINT" : "COLLIDING"})`);
+          pushEvent(
+            `SM slice ${data.slice_enabled ? "ENABLED" : "DISABLED"} (target ${data.urgent_sms_target} SMs, ${data.disjoint ? "DISJOINT" : "COLLIDING"})`,
+            data.disjoint ? "ok" : "warn"
+          );
         } catch (err) {
           showError(String(err));
+          pushEvent(`SM slice error: ${err}`, "danger");
         } finally {
           btn.disabled = false;
         }
@@ -1593,6 +1994,12 @@
 
       function fmtNum(v, digits = 1, suffix = "") {
         return v === null || v === undefined || Number.isNaN(v) ? "-" : `${Number(v).toFixed(digits)}${suffix}`;
+      }
+
+      function fmtRateKbps(kbps) {
+        if (kbps == null || Number.isNaN(kbps)) return "-";
+        const mbps = kbps / 1024;
+        return mbps >= 100 ? `${mbps.toFixed(0)} MB/s` : `${mbps.toFixed(1)} MB/s`;
       }
 
       function renderDeviceRail(devices) {
@@ -1637,22 +2044,29 @@
           renderSmMap();
         }
 
+        // KPI 1: Power
         const pPct = s.power_w != null && s.power_limit_w ? Math.min(100, (100 * s.power_w) / s.power_limit_w) : 0;
         $("kpi-power").textContent = fmtNum(s.power_w, 1, " W");
         $("kpi-power-pct").textContent = s.power_w != null && s.power_limit_w ? `${pPct.toFixed(0)}% of cap` : "-";
-        $("kpi-power-sub").textContent = `Cap: ${fmtNum(s.power_limit_w, 1, " W")}`;
-        $("kpi-energy-sub").textContent = s.energy_mj != null ? `${(s.energy_mj / 1e6).toFixed(1)} kJ total` : "";
-        $("meter-power").style.width = `${pPct.toFixed(1)}%`;
+        const boundsStr = Array.isArray(cap.power_bounds_w) && cap.power_bounds_w.length === 2
+          ? ` (${cap.power_bounds_w[0].toFixed(0)}–${cap.power_bounds_w[1].toFixed(0)} W)`
+          : "";
+        $("kpi-power-sub").textContent = `Cap: ${fmtNum(s.power_limit_w, 1, " W")}${boundsStr}`;
+        $("kpi-energy-sub").textContent = s.energy_mj != null ? `${(s.energy_mj / 1e6).toFixed(1)} kJ` : "";
+        setMeterScale($("meter-power"), pPct);
         $("meter-power").style.background = pPct > 92 ? "#f59e0b" : "#10b981";
 
+        // KPI 2: Temperature
         const temp = s.temp_c ?? 0;
         const slowC = s.temp_slowdown_c;
+        const shutC = s.temp_shutdown_c;
         const tempEl = $("kpi-temp");
         tempEl.textContent = s.temp_c != null ? `${s.temp_c} °C` : "-";
         tempEl.className = "kpi-value mono " + (frame.is_thermal_throttled ? "val-danger" : (frame.thermal_headroom_c != null && frame.thermal_headroom_c < 10 ? "val-warn" : ""));
         $("kpi-headroom").textContent = frame.thermal_headroom_c != null ? `${frame.thermal_headroom_c.toFixed(0)} °C margin` : "-";
         $("kpi-temp-sub").textContent = slowC != null ? `Slowdown: ${slowC} °C` : "Slowdown: --";
-        $("meter-temp").style.width = s.temp_c != null ? `${Math.min(100, temp)}%` : "0%";
+        $("kpi-temp-shut").textContent = shutC != null ? `Shutdown: ${shutC} °C` : "Scale 0–100 °C";
+        setMeterScale($("meter-temp"), s.temp_c != null ? Math.min(100, temp) : 0);
         const nearSlow = slowC != null && s.temp_c != null && s.temp_c >= slowC - 10;
         $("meter-temp").style.background = frame.is_thermal_throttled ? "#ef4444" : (nearSlow ? "#f59e0b" : "#10b981");
         const tickTempSlow = $("tick-temp-slow");
@@ -1663,14 +2077,27 @@
           tickTempSlow.style.display = "none";
         }
 
+        // KPI 3: Clock & Load (+ live P-state)
+        const maxClk = s.max_sm_clock_mhz;
+        const clkRatio = s.sm_clock_mhz != null && maxClk ? ` / ${maxClk}` : "";
         $("kpi-clock").textContent = s.sm_clock_mhz != null ? `${s.sm_clock_mhz} MHz` : "-";
+        $("kpi-clock").title = maxClk ? `Current SM clock (${s.sm_clock_mhz ?? "-"} MHz) vs max (${maxClk} MHz)` : "";
+        const pstateEl = $("kpi-pstate");
+        if (s.pstate != null) {
+          pstateEl.style.display = "";
+          pstateEl.textContent = `P${s.pstate}`;
+          pstateEl.className = "tag " + (s.pstate <= 2 ? "tag-info" : "tag-neutral");
+        } else {
+          pstateEl.style.display = "none";
+        }
         const regEl = $("kpi-regime");
         regEl.textContent = REGIME_HINT_LABELS[frame.regime_hint] || frame.regime_hint;
         regEl.className = "tag " + (frame.regime_hint === "memory_bw" ? "tag-warn" : (frame.regime_hint === "compute" ? "tag-pass" : "tag-neutral"));
-        $("kpi-memclock").textContent = `Mem: ${s.mem_clock_mhz != null ? s.mem_clock_mhz + " MHz" : "-"}`;
+        $("kpi-memclock").textContent = `Mem: ${s.mem_clock_mhz != null ? s.mem_clock_mhz + " MHz" : "-"}${clkRatio ? " · Max " + maxClk : ""}`;
         $("kpi-util").textContent = `GPU ${s.gpu_util_pct ?? "-"}% · Mem ${s.mem_util_pct ?? "-"}%`;
-        $("meter-gpu").style.width = `${Math.min(100, s.gpu_util_pct ?? 0)}%`;
+        setMeterScale($("meter-gpu"), s.gpu_util_pct ?? 0);
 
+        // KPI 4: Health score (SoH)
         const hasSoh = frame.soh_score != null;
         const soh = hasSoh ? frame.soh_score : 0;
         const sohEl = $("kpi-soh");
@@ -1680,33 +2107,55 @@
         sohStatusEl.textContent = hasSoh ? (soh >= 85 ? "Healthy" : "Degraded") : "Unknown";
         sohStatusEl.className = "mono" + (hasSoh ? "" : " val-muted");
         $("kpi-throttle").textContent = s.throttle_labels.length ? `Active: ${s.throttle_labels.join(", ")}` : "No throttling";
-        $("meter-soh").style.width = hasSoh ? `${Math.min(100, soh)}%` : "0%";
+        const eccUnc = s.ecc_uncorrected_total || 0;
+        $("kpi-soh-floor").textContent = eccUnc > 0 ? `ECC unc: ${eccUnc}` : "Floor: 85";
+        setMeterScale($("meter-soh"), hasSoh ? Math.min(100, soh) : 0);
         $("meter-soh").style.background = hasSoh ? (soh < 85 ? "#ef4444" : "#10b981") : "#6e7782";
 
         if (state.lastRegime && state.lastRegime !== frame.regime_hint) {
-          pushEvent(`Workload shifted: ${REGIME_HINT_LABELS[state.lastRegime] || state.lastRegime} -> ${REGIME_HINT_LABELS[frame.regime_hint] || frame.regime_hint}`);
+          pushEvent(`Workload shifted: ${REGIME_HINT_LABELS[state.lastRegime] || state.lastRegime} → ${REGIME_HINT_LABELS[frame.regime_hint] || frame.regime_hint}`, "info");
         }
         state.lastRegime = frame.regime_hint;
         const tKey = s.throttle_labels.join(",");
         if (state.lastThrottleKey !== tKey && (tKey || state.lastThrottleKey)) {
-          pushEvent(tKey ? `Throttle flag raised: ${tKey}` : "All throttle flags cleared");
+          pushEvent(tKey ? `Throttle flag raised: ${tKey}` : "All throttle flags cleared", tKey ? "warn" : "ok");
           state.lastThrottleKey = tKey;
         }
 
+        // Hardware Profile with real VRAM bar, PCIe, and Power Bounds
         $("dev-vendor").textContent = `${cap.vendor}${cap.compute_capability ? " sm_" + cap.compute_capability.replace(".", "") : ""}`;
         const isoLabel = cap.partition_capability === "HardwareGreenContext"
           ? `Green Contexts${cap.supports_balanced_wq ? " + Balanced WQ" : ""}`
           : cap.partition_capability;
+
+        const totalMiB = cap.total_memory_bytes / 1048576;
+        const usedMiB = s.mem_used_bytes != null ? s.mem_used_bytes / 1048576 : null;
+        const vramPct = usedMiB != null && totalMiB > 0 ? Math.min(100, (100 * usedMiB) / totalMiB) : null;
+        const l2MiB = cap.l2_cache_bytes > 0 ? ` · ${(cap.l2_cache_bytes / 1048576).toFixed(0)} MiB L2` : "";
+        const vramHtml = vramPct != null
+          ? `<div class="vram-inline">
+               <span>${usedMiB.toFixed(0)} / ${totalMiB.toFixed(0)} MiB (${vramPct.toFixed(0)}%)${escHtml(l2MiB)}</span>
+               <div class="vram-track"><div class="vram-fill" style="transform:scaleX(${(vramPct / 100).toFixed(4)})"></div></div>
+             </div>`
+          : `${totalMiB.toFixed(0)} MiB${escHtml(l2MiB)}`;
+
+        const pcieParts = [];
+        if (s.pcie_link_gen != null && s.pcie_link_width != null) pcieParts.push(`Gen${s.pcie_link_gen} ×${s.pcie_link_width}`);
+        if (s.pcie_tx_kbps != null || s.pcie_rx_kbps != null) pcieParts.push(`TX ${fmtRateKbps(s.pcie_tx_kbps)} · RX ${fmtRateKbps(s.pcie_rx_kbps)}`);
+        const pcieText = pcieParts.length ? pcieParts.join(" · ") : (cap.pci_bus_id || "n/a");
+
         const rows = [
-          ["Model", cap.name],
-          ["Compute units", cap.total_compute_units > 0 ? `${cap.total_compute_units} SMs` : "n/a"],
-          ["Memory & L2", `${(cap.total_memory_bytes / 1048576).toFixed(0)} MiB · ${(cap.l2_cache_bytes / 1048576).toFixed(0)} MiB L2`],
-          ["Hardware isolation", isoLabel],
-          ["Partition granularity", cap.min_partition_size > 0 ? `Min ${cap.min_partition_size}, step ${cap.partition_alignment} SMs` : "n/a"],
-          ["PCI bus address", cap.pci_bus_id || "n/a"],
-          ["Power cap writable", cap.supports_power_cap ? "Supported" : "Read-only"],
+          ["Model", escHtml(cap.name), false],
+          ["Compute units", escHtml(cap.total_compute_units > 0 ? `${cap.total_compute_units} SMs` : "n/a"), false],
+          ["VRAM & L2", vramHtml, true],
+          ["Hardware isolation", escHtml(isoLabel), false],
+          ["PCIe & link I/O", escHtml(pcieText), false],
+          ["PCI bus address", escHtml(cap.pci_bus_id || "n/a"), false],
+          ["Power control", escHtml(cap.supports_power_cap ? "Writable" : "Read-only" + (cap.power_default_limit_w ? ` (default ${cap.power_default_limit_w.toFixed(0)} W)` : "")), false],
         ];
-        $("device-kv").innerHTML = rows.map(([k, v]) => `<li class="kv-row"><span class="kv-key">${escHtml(k)}</span><span class="kv-val mono">${escHtml(v)}</span></li>`).join("");
+        $("device-kv").innerHTML = rows.map(([k, v, isRaw]) =>
+          `<li class="kv-row"><span class="kv-key">${escHtml(k)}</span><span class="kv-val mono">${isRaw ? v : v}</span></li>`
+        ).join("");
         $("dev-hw-energy").textContent = `HW energy: ${cap.supports_hw_energy ? "active" : "trapezoid"}`;
       }
 
@@ -1721,7 +2170,7 @@
         [0, 25, 50, 75, 100].forEach((v) => {
           const y = padT + innerH * (1 - v / 100);
           html += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#1f2329" stroke-width="1"/>`;
-          html += `<text x="${padL - 6}" y="${y + 4}" text-anchor="end" fill="#6e7782" font-size="10" font-family="var(--font-mono)">${v}</text>`;
+          html += `<text x="${padL - 6}" y="${y + 4}" text-anchor="end" fill="#6e7885" font-size="10" font-family="var(--font-mono)">${v}</text>`;
         });
 
         const tooltip = $("chart-tooltip");
@@ -1779,15 +2228,23 @@
           const activeIdx = state.hoverIdx != null ? Math.min(state.hoverIdx, pts.length - 1) : null;
           if (activeIdx != null && pts[activeIdx]) {
             const hx = xAt(activeIdx), p = pts[activeIdx];
-            html += `<line x1="${hx.toFixed(1)}" y1="${padT}" x2="${hx.toFixed(1)}" y2="${H - padB}" stroke="#98a2ad" stroke-dasharray="3 3" stroke-width="1"/>`;
+            html += `<line x1="${hx.toFixed(1)}" y1="${padT}" x2="${hx.toFixed(1)}" y2="${H - padB}" stroke="#98a3af" stroke-dasharray="3 3" stroke-width="1"/>`;
+            seriesDefs.forEach((sd) => {
+              if (!state.visibleSeries[sd.key]) return;
+              const v = p[sd.field];
+              if (v != null && !Number.isNaN(v)) {
+                html += `<circle cx="${hx.toFixed(1)}" cy="${yAt(v).toFixed(1)}" r="3.5" fill="${sd.color}" stroke="#0b0c0e" stroke-width="1.5"/>`;
+              }
+            });
             tooltip.classList.add("visible");
+            tooltip.classList.toggle("flip-right", activeIdx < pts.length / 2);
             tooltip.innerHTML =
-              `<span>t=${p.t.toFixed(1)}s</span><span style="color:#10b981">${escHtml(fmtNum(p.powerW,1,"W"))}</span><span style="color:#f59e0b">${escHtml(p.temp ?? "-")}°C</span><span style="color:#38bdf8">GPU ${escHtml(p.gpu ?? "-")}%</span><span style="color:#ef4444">Mem ${escHtml(p.mem ?? "-")}%</span><span>${escHtml(p.clock ?? "-")} MHz</span>`;
+              `<span>t=${p.t.toFixed(1)}s</span><span style="color:#10b981">${escHtml(fmtNum(p.powerW, 1, "W"))}</span><span style="color:#f59e0b">${escHtml(p.temp ?? "-")}°C</span><span style="color:#38bdf8">GPU ${escHtml(p.gpu ?? "-")}%</span><span style="color:#ef4444">Mem ${escHtml(p.mem ?? "-")}%</span><span>${escHtml(p.clock ?? "-")} MHz</span>`;
             $("chart-readout").textContent = `Tick ${activeIdx + 1}/${pts.length} (t=${p.t.toFixed(1)}s)`;
           } else {
             tooltip.classList.remove("visible");
             const last = pts[pts.length - 1];
-            $("chart-readout").textContent = `Latest t=${last.t.toFixed(1)}s · ${fmtNum(last.powerW,1,"W")} · ${last.temp ?? "-"}°C`;
+            $("chart-readout").textContent = `Latest t=${last.t.toFixed(1)}s · ${fmtNum(last.powerW, 1, "W")} · ${last.temp ?? "-"}°C`;
           }
         }
         svg.innerHTML = html;
@@ -1797,7 +2254,8 @@
         const pts = (state.history.get(state.selectedGpu) || []).slice(-state.windowSize);
         if (pts.length < 2) return;
         const rect = e.currentTarget.getBoundingClientRect();
-        const rel = Math.max(0, Math.min(1, (e.clientX - rect.left - 38) / Math.max(rect.width - 92, 1)));
+        const svgX = ((e.clientX - rect.left) / Math.max(rect.width, 1)) * 760;
+        const rel = Math.max(0, Math.min(1, (svgX - 38) / (760 - 38 - 54)));
         state.hoverIdx = Math.round(rel * (pts.length - 1));
         renderChart();
       });
@@ -1842,7 +2300,7 @@
         });
 
         if (state.events.length === 0 && payload.devices[0]) {
-          pushEvent(`Connected (${payload.backend}): ${payload.devices[0].capabilities.name}`);
+          pushEvent(`Connected (${payload.backend}): ${payload.devices[0].capabilities.name}`, "ok");
         }
         if (state.paused) return;
         if (state.selectedGpu >= payload.devices.length) state.selectedGpu = 0;
@@ -1877,7 +2335,7 @@
         es.onerror = () => {
           if (!state.paused) {
             $("conn-dot").className = "dot danger";
-            $("conn-text").textContent = "Reconnecting";
+            $("conn-text").textContent = "Reconnecting…";
           }
         };
 
@@ -1912,7 +2370,7 @@
           const pill = $("smid-status-pill");
           pill.className = "tag tag-warn";
           pill.textContent = "RECONNECTING";
-          $("sm-map-meta").textContent = "Reconnecting to /api/smid...";
+          $("sm-map-meta").textContent = "Reconnecting to /api/smid…";
         };
       }
 
@@ -1920,8 +2378,11 @@
       // VIEW 2: BENCHMARKS
       // ===================================================================
       function setHighlight(condKey) {
+        const active = condKey != null ? condKey : state.pinnedCond;
         document.querySelectorAll("[data-cond]").forEach((el) => {
-          el.classList.toggle("highlighted", condKey != null && el.dataset.cond === condKey);
+          const match = active != null && el.dataset.cond === active;
+          el.classList.toggle("highlighted", match);
+          el.classList.toggle("pinned", state.pinnedCond != null && el.dataset.cond === state.pinnedCond);
         });
       }
 
@@ -1936,6 +2397,7 @@
       async function loadBench() {
         const btn = $("btn-reload-bench");
         btn.disabled = true;
+        btn.innerHTML = `<span class="spinner" aria-hidden="true"></span> Loading…`;
         try {
           const res = await fetch("/api/bench");
           if (!res.ok) {
@@ -1957,6 +2419,7 @@
           showError(`Failed to load benchmark JSON: ${err}`);
         } finally {
           btn.disabled = false;
+          btn.textContent = "Reload data";
         }
       }
 
@@ -1983,8 +2446,8 @@
           : "Higher is better at fixed offered rate; evaluate alongside BG retention.";
 
         const maxVal = isP99
-          ? Math.max(...rows.map((r) => Math.max(r.m.urgent_p99_ms, (r.m.urgent_p99_ci95 || [0,0])[1])), 0.001)
-          : Math.max(...rows.map((r) => Math.max(r.m.eta_cw, (r.m.eta_cw_ci95 || [0,0])[1])), 1);
+          ? Math.max(...rows.map((r) => Math.max(r.m.urgent_p99_ms, (r.m.urgent_p99_ci95 || [0, 0])[1])), 0.001)
+          : Math.max(...rows.map((r) => Math.max(r.m.eta_cw, (r.m.eta_cw_ci95 || [0, 0])[1])), 1);
 
         $("bench-metric-bars").innerHTML = rows.map(({ key, m }) => {
           const val = isP99 ? m.urgent_p99_ms : m.eta_cw;
@@ -1992,7 +2455,7 @@
           const w = Math.min(100, (100 * val) / maxVal);
           const c0 = Math.min(100, (100 * ci[0]) / maxVal);
           const c1 = Math.min(100, (100 * ci[1]) / maxVal);
-          const col = key === "unpartitioned" ? (isP99 ? "#ef4444" : "#6e7782") : (key === "adaptive_roofline" ? "#38bdf8" : "#10b981");
+          const col = key === "unpartitioned" ? (isP99 ? "#ef4444" : "#6e7885") : (key === "adaptive_roofline" ? "#38bdf8" : "#10b981");
           return `<div class="bar-row mono" data-cond="${escHtml(key)}">
             <span>${escHtml(labelPolicy(key, null))}</span>
             <div class="bar-track"><div class="bar-fill" style="width:${w.toFixed(1)}%;background:${col}"></div><div class="bar-whisker" style="left:${c0.toFixed(1)}%;width:${Math.max(1, c1 - c0).toFixed(1)}%"></div></div>
@@ -2001,12 +2464,17 @@
         }).join("");
 
         wireCrossHighlight();
+        setHighlight(null);
       }
 
       function wireCrossHighlight() {
         document.querySelectorAll("[data-cond]").forEach((el) => {
           el.onmouseenter = () => setHighlight(el.dataset.cond);
           el.onmouseleave = () => setHighlight(null);
+          el.onclick = () => {
+            state.pinnedCond = state.pinnedCond === el.dataset.cond ? null : el.dataset.cond;
+            setHighlight(null);
+          };
         });
       }
 
@@ -2025,6 +2493,7 @@
           b.title = r;
           b.addEventListener("click", () => {
             state.benchRegime = r;
+            state.pinnedCond = null;
             renderBench();
           });
           grp.appendChild(b);
@@ -2065,22 +2534,21 @@
         const ySla = (sla) => pT + pIH * (1 - Math.max(0, Math.min(100, sla)) / 100);
         let pHtml = "";
 
-        // Target zone shading
         const tx = xBg(80), ty = ySla(100), tw = xBg(104) - tx, th = ySla(80) - ty;
         pHtml += `<rect x="${tx.toFixed(1)}" y="${ty.toFixed(1)}" width="${tw.toFixed(1)}" height="${th.toFixed(1)}" fill="rgba(16,185,129,0.06)" stroke="rgba(16,185,129,0.22)" stroke-dasharray="3 3"/>`;
 
         [0, 25, 50, 75, 100].forEach((y) => {
           const py = ySla(y);
           pHtml += `<line x1="${pL}" y1="${py}" x2="${pW - pR}" y2="${py}" stroke="#1f2329" stroke-width="1"/>`;
-          pHtml += `<text x="${pL - 7}" y="${py + 4}" text-anchor="end" fill="#6e7782" font-size="10" font-family="var(--font-mono)">${y}%</text>`;
+          pHtml += `<text x="${pL - 7}" y="${py + 4}" text-anchor="end" fill="#6e7885" font-size="10" font-family="var(--font-mono)">${y}%</text>`;
         });
         [60, 70, 80, 90, 100].forEach((x) => {
           const px = xBg(x);
           pHtml += `<line x1="${px}" y1="${pT}" x2="${px}" y2="${pH - pB}" stroke="#1f2329" stroke-width="1"/>`;
-          pHtml += `<text x="${px}" y="${pH - 12}" text-anchor="middle" fill="#6e7782" font-size="10" font-family="var(--font-mono)">${x}%</text>`;
+          pHtml += `<text x="${px}" y="${pH - 12}" text-anchor="middle" fill="#6e7885" font-size="10" font-family="var(--font-mono)">${x}%</text>`;
         });
-        pHtml += `<text x="${pW - pR}" y="${pH - 12}" text-anchor="end" fill="#98a2ad" font-size="10" font-family="var(--font-sans)">Background retained →</text>`;
-        pHtml += `<text x="${pL + 6}" y="${pT + 11}" fill="#98a2ad" font-size="10" font-family="var(--font-sans)">↑ Urgent SLA met</text>`;
+        pHtml += `<text x="${pW - pR}" y="${pH - 12}" text-anchor="end" fill="#98a3af" font-size="10" font-family="var(--font-sans)">Background retained →</text>`;
+        pHtml += `<text x="${pL + 6}" y="${pT + 11}" fill="#98a3af" font-size="10" font-family="var(--font-sans)">↑ Urgent SLA met</text>`;
 
         const placedLabels = [];
         rows.forEach(({ key, m }) => {
@@ -2104,7 +2572,6 @@
 
         renderBenchBars();
 
-        // Sub-workload table
         const hasSub = rows.some((r) => r.m.sub_regime_breakdown && Object.keys(r.m.sub_regime_breakdown).length > 0);
         $("subregime-card").style.display = hasSub ? "block" : "none";
         if (hasSub) {
@@ -2141,13 +2608,14 @@
         }).join("");
 
         wireCrossHighlight();
+        setHighlight(null);
 
         if (vsStatic && data.preregistered_static_split && vsStatic[data.preregistered_static_split]) {
           const p = vsStatic[data.preregistered_static_split];
           $("bench-paired-note").textContent =
             `Paired ABBA (Adaptive minus pre-registered ${labelPolicy(p.condition, null)}, n=${data.rounds}): Δp99 ${p.p99_delta_ms.median >= 0 ? "+" : ""}${p.p99_delta_ms.median.toFixed(3)} ms [${p.p99_delta_ms.ci95_low.toFixed(3)}, ${p.p99_delta_ms.ci95_high.toFixed(3)}] · ΔBG ${p.bg_retention_delta.median >= 0 ? "+" : ""}${p.bg_retention_delta.median.toFixed(1)} pp [${p.bg_retention_delta.ci95_low.toFixed(1)}, ${p.bg_retention_delta.ci95_high.toFixed(1)}] · Δη ${p.eta_cw_delta.median >= 0 ? "+" : ""}${p.eta_cw_delta.median.toFixed(2)} [${p.eta_cw_delta.ci95_low.toFixed(2)}, ${p.eta_cw_delta.ci95_high.toFixed(2)}] U/J.`;
         } else {
-          $("bench-paired-note").textContent = "Board power stays near 45–47 W across conditions; compare Goodput / J alongside BG Retained and Completed%.";
+          $("bench-paired-note").textContent = "Compare Goodput / J alongside BG Retained and Completed% under matched power limits.";
         }
       }
       $("btn-reload-bench").addEventListener("click", loadBench);
@@ -2155,6 +2623,14 @@
       // ===================================================================
       // VIEW 3: CLUSTER & FABRIC CONTROL
       // ===================================================================
+      function validateNumInput(inputEl, min, max, isInt, label) {
+        const raw = Number(inputEl.value);
+        const bad = !Number.isFinite(raw) || raw < min || raw > max || (isInt && !Number.isInteger(raw));
+        inputEl.setAttribute("aria-invalid", String(bad));
+        if (bad) return `${label} must be ${isInt ? "a whole number" : "a number"} between ${min} and ${max}.`;
+        return null;
+      }
+
       function setPreset(mode) {
         $("plan-burst").checked = mode !== "normal";
         $("plan-offline").checked = mode === "offline";
@@ -2168,9 +2644,20 @@
       $("preset-offline").addEventListener("click", () => setPreset("offline"));
 
       async function runPlan() {
+        const gpusEl = $("plan-gpus");
+        const errEl = $("plan-error");
+        const msg = validateNumInput(gpusEl, 1, 128, true, "Job size");
+        if (msg) {
+          errEl.textContent = msg;
+          errEl.classList.add("visible");
+          gpusEl.focus();
+          return;
+        }
+        errEl.classList.remove("visible");
+
         const btn = $("btn-run-plan");
         btn.disabled = true;
-        btn.innerHTML = `<span class="spinner" aria-hidden="true"></span> Checking`;
+        btn.innerHTML = `<span class="spinner" aria-hidden="true"></span> Checking…`;
         try {
           const res = await fetch("/api/plan", {
             method: "POST",
@@ -2178,7 +2665,7 @@
             body: JSON.stringify({
               burst: $("plan-burst").checked,
               offline: $("plan-offline").checked,
-              job_gpus: Number($("plan-gpus").value) || 64,
+              job_gpus: Number(gpusEl.value),
             }),
           });
           const data = await res.json();
@@ -2186,6 +2673,8 @@
             $("sim-unavailable-text").textContent = data.error || "Cluster & fabric control requires coreweir-cluster.";
             $("sim-unavailable-banner").classList.add("visible");
             $("plan-meta").textContent = res.status === 501 ? "Requires coreweir-cluster" : "Live telemetry unavailable";
+            $("plan-tbody").innerHTML = `<tr><td colspan="7" class="val-muted">Start monitor via coreweir-cluster to run live Safety-Twin checks.</td></tr>`;
+            $("fabric-bars").innerHTML = `<p class="note-text">Waiting for coreweir-cluster host fabric measurements.</p>`;
             return;
           }
           if (!res.ok) throw new Error(data.error || "Safety twin check failed");
@@ -2195,10 +2684,11 @@
           const srcLabel = data.fabric_source ? ` · ${data.fabric_source}` : "";
           $("plan-meta").textContent = `Winner: ${labelPlan(data.selected.plan_id)} · ${data.controller_ms.toFixed(2)} ms · ${sohLabel}${srcLabel}`;
           $("plan-tbody").innerHTML = data.checks.map((c) => {
-            const sel = c.plan_id === data.selected.plan_id ? " ★" : "";
+            const isSel = c.plan_id === data.selected.plan_id;
+            const selTag = isSel ? ` <span class="tag tag-pass">SELECTED</span>` : "";
             const badge = c.passed ? `<span class="tag tag-pass">PASS</span>` : `<span class="tag tag-fail">FAIL</span>`;
-            return `<tr class="${c.plan_id === data.selected.plan_id ? "highlighted" : ""}">
-              <td>${escHtml(labelPlan(c.plan_id))}${sel}</td>
+            return `<tr class="${isSel ? "highlighted" : ""}">
+              <td>${escHtml(labelPlan(c.plan_id))}${selTag}</td>
               <td>${badge}</td>
               <td class="num">${(100 * c.peak_load).toFixed(1)}%</td>
               <td class="num">${c.mean_latency_ms.toFixed(2)} ms</td>
@@ -2214,7 +2704,7 @@
           $("fabric-bars").innerHTML = edgeLoads.map((e) => {
             const bw = Math.min(100, (e.baseline_load_pct / 160) * 100);
             const sw = Math.min(100, (e.selected_load_pct / 160) * 100);
-            const baseCol = e.baseline_load_pct > pfcCeiling ? "#ef4444" : "#6e7782";
+            const baseCol = e.baseline_load_pct > pfcCeiling ? "#ef4444" : "#6e7885";
             const selCol = e.selected_load_pct > pfcCeiling ? "#f59e0b" : "#10b981";
             return `<div class="fabric-row mono">
               <span title="${escHtml(e.capacity_gbps)} Gbps, ${escHtml(e.latency_ms)} ms">${escHtml(e.edge)}</span>
@@ -2231,8 +2721,8 @@
           const imp = data.site_impact;
           const fleetTag = data.fleet_source ? ` · Fleet: ${data.fleet_source}` : "";
           $("plan-impact-note").textContent =
-            `Reference 1024-GPU site projection: ${imp.saved_mwh.toFixed(1)} MWh/yr saved · ${Math.round(imp.saved_water_l).toLocaleString()} L/yr direct water (+${Math.round(imp.nordic_water_l).toLocaleString()} L/yr Nordic shift) · €${Math.round(imp.saved_eur).toLocaleString()}/yr${fleetTag}.`;
-          pushEvent(`Cluster twin (${data.burst ? "burst" : "normal"}, ${data.offline ? "offline" : "online"}) -> ${data.selected.plan_id}`);
+            `Reference 1024-GPU site projection: ${imp.saved_mwh.toFixed(1)} MWh/yr saved · ${intFmt.format(Math.round(imp.saved_water_l))} L/yr direct water (+${intFmt.format(Math.round(imp.nordic_water_l))} L/yr Nordic shift) · €${intFmt.format(Math.round(imp.saved_eur))}/yr${fleetTag}.`;
+          pushEvent(`Cluster twin (${data.burst ? "burst" : "normal"}, ${data.offline ? "offline" : "online"}) → ${data.selected.plan_id}`, "ok");
         } catch (err) {
           showError(String(err));
         } finally {
@@ -2242,39 +2732,68 @@
       }
 
       async function runHierarchy() {
+        const wEl = $("hier-workers");
+        const rEl = $("hier-rounds");
+        const winEl = $("hier-window-s");
+        const errEl = $("hier-error");
+        const firstErr = validateNumInput(wEl, 1, 8, true, "Workers")
+          || validateNumInput(rEl, 1, 10, true, "Rounds")
+          || validateNumInput(winEl, 0.2, 5.0, false, "Window (s)");
+        if (firstErr) {
+          errEl.textContent = firstErr;
+          errEl.classList.add("visible");
+          const invalid = [wEl, rEl, winEl].find((el) => el.getAttribute("aria-invalid") === "true");
+          if (invalid) invalid.focus();
+          return;
+        }
+        errEl.classList.remove("visible");
+
         const btn = $("btn-run-hier");
         btn.disabled = true;
-        btn.innerHTML = `<span class="spinner" aria-hidden="true"></span> Running`;
+        btn.innerHTML = `<span class="spinner" aria-hidden="true"></span> Running…`;
         try {
-          const workers = Number($("hier-workers").value) || 2;
-          const rounds = Number($("hier-rounds").value) || 2;
-          const windowS = Number($("hier-window-s").value) || 0.8;
+          const workers = Number(wEl.value);
+          const rounds = Number(rEl.value);
+          const windowS = Number(winEl.value);
           const res = await fetch("/api/hierarchy", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              workers,
-              rounds,
-              window_s: windowS,
-            }),
+            body: JSON.stringify({ workers, rounds, window_s: windowS }),
           });
           const r = await res.json();
           if (res.status === 501 || res.status === 503) {
             $("sim-unavailable-text").textContent = r.error || "Live GPU/NVML hardware unavailable for 4-tier control.";
             $("sim-unavailable-banner").classList.add("visible");
             $("hier-meta").textContent = res.status === 501 ? "Requires coreweir-cluster" : "Live GPU/NVML unavailable";
+            $("hier-tbody").innerHTML = `<tr><td colspan="8" class="val-muted">Start monitor via coreweir-cluster on a CUDA/NVML host to run live 4-tier ablations.</td></tr>`;
             return;
           }
           if (!res.ok) throw new Error(r.error || "Hierarchy ablation failed");
           $("sim-unavailable-banner").classList.remove("visible");
 
-          const hostInfo = r.os_host
-            ? ` · CPU ${r.os_host.cpu_util_pct.toFixed(0)}% · RAM ${r.os_host.ram_used_pct.toFixed(0)}%`
-            : "";
-          const loInfo = r.loopback_fabric
-            ? ` · Lo p50 ${r.loopback_fabric.rtt_p50_ms.toFixed(2)}ms (${r.loopback_fabric.throughput_gbps.toFixed(1)} Gbps)`
-            : "";
-          $("hier-meta").textContent = `${r.config.device_name} · ${r.config.n_workers} workers (${r.config.hardware_mode}) · ${r.config.rounds} rounds × ${r.config.window_s.toFixed(1)}s${hostInfo}${loInfo}`;
+          // Populate dedicated measured Host OS & Loopback strip
+          if (r.os_host || r.loopback_fabric) {
+            $("hier-host-strip").classList.add("visible");
+            const os = r.os_host;
+            $("host-cpu").textContent = os
+              ? `${os.cpu_util_pct.toFixed(1)}% (${os.logical_cpus} CPUs)`
+              : "-";
+            if (os && os.ram_total_bytes > 0) {
+              const usedGiB = (os.ram_total_bytes - (os.ram_avail_bytes || 0)) / 1073741824;
+              const totGiB = os.ram_total_bytes / 1073741824;
+              $("host-ram").textContent = `${os.ram_used_pct.toFixed(1)}% (${usedGiB.toFixed(1)}/${totGiB.toFixed(1)} GiB)`;
+            } else {
+              $("host-ram").textContent = os ? `${os.ram_used_pct.toFixed(1)}%` : "-";
+            }
+            $("host-nics").textContent = os && Array.isArray(os.nics)
+              ? `${os.nics.length} active`
+              : "-";
+            $("host-loopback").textContent = r.loopback_fabric
+              ? `p50 ${r.loopback_fabric.rtt_p50_ms.toFixed(2)} ms · ${r.loopback_fabric.throughput_gbps.toFixed(1)} Gbps`
+              : "-";
+          }
+
+          $("hier-meta").textContent = `${r.config.device_name} · ${r.config.n_workers} workers (${r.config.hardware_mode}) · ${r.config.rounds} rounds × ${r.config.window_s.toFixed(1)}s`;
           $("tier-l3-stat").textContent = `${(r.final_site_budget.site_power_budget_w / 1000).toFixed(1)} kW cap`;
           $("tier-l3-sub").textContent = `Batch shift ${(100 * r.final_site_budget.batch_shift_fraction).toFixed(1)}% · nominal ${(r.final_site_budget.nominal_site_power_w / 1000).toFixed(1)} kW`;
           $("tier-l2-stat").textContent = `${r.coreweir.unsafe_plans_executed} unsafe plans`;
@@ -2290,7 +2809,7 @@
 
           $("hier-bars-eta").innerHTML = arms.map((a) => {
             const pn = (a.policy_name || "").toLowerCase();
-            const col = pn.startsWith("coreweir") ? "#10b981" : ((pn.startsWith("static") || pn.includes("static_split")) ? "#38bdf8" : "#6e7782");
+            const col = pn.startsWith("coreweir") ? "#10b981" : ((pn.startsWith("static") || pn.includes("static_split")) ? "#38bdf8" : "#6e7885");
             return `<div class="bar-row mono">
               <span>${escHtml(a.policy_name)}</span>
               <div class="bar-track"><div class="bar-fill" style="width:${((100 * a.eta_cw) / maxEta).toFixed(1)}%;background:${col}"></div></div>
@@ -2300,7 +2819,7 @@
 
           $("hier-bars-bg").innerHTML = arms.map((a) => {
             const pn = (a.policy_name || "").toLowerCase();
-            const col = (pn.startsWith("static") || pn.includes("static_split")) ? "#ef4444" : (pn.startsWith("coreweir") ? "#10b981" : "#6e7782");
+            const col = (pn.startsWith("static") || pn.includes("static_split")) ? "#ef4444" : (pn.startsWith("coreweir") ? "#10b981" : "#6e7885");
             return `<div class="bar-row mono">
               <span>${escHtml(a.policy_name)}</span>
               <div class="bar-track"><div class="bar-fill" style="width:${((100 * a.bg_shortfall) / maxBg).toFixed(1)}%;background:${col}"></div></div>
@@ -2322,7 +2841,7 @@
           const bgDrop = 100 * (1 - r.coreweir.bg_shortfall / Math.max(r.ablation_static_split.bg_shortfall, 1));
           $("hier-summary-note").textContent =
             `CoreWeir vs Baseline: +${r.eta_cw_gain_pct.toFixed(1)}% goodput/J [${r.eta_cw_gain_pct_ci95[0].toFixed(1)}%, ${r.eta_cw_gain_pct_ci95[1].toFixed(1)}%], +${r.sla_gain_pct_pts.toFixed(1)} pp SLA, -${(100 * r.effective_time_loss_reduction).toFixed(2)} pp effective loss · vs Static Split: ${r.eta_cw_vs_static_split_pct >= 0 ? "+" : ""}${r.eta_cw_vs_static_split_pct.toFixed(1)}% urgent goodput/J, ${bgDrop.toFixed(0)}% less background shortfall, and ${r.coreweir.unsafe_plans_executed} unsafe plans.`;
-          pushEvent(`Live 4-tier ablation complete (${r.config.n_workers} workers × ${r.config.rounds} rounds)`);
+          pushEvent(`Live 4-tier ablation complete (${r.config.n_workers} workers × ${r.config.rounds} rounds)`, "ok");
         } catch (err) {
           showError(String(err));
         } finally {
@@ -2333,6 +2852,13 @@
 
       $("btn-run-plan").addEventListener("click", runPlan);
       $("btn-run-hier").addEventListener("click", runHierarchy);
+
+      // Restore initial tab from ?tab= query parameter if present
+      try {
+        const initTab = new URL(window.location.href).searchParams.get("tab");
+        const idx = tabs.findIndex((t) => t.key === initTab);
+        if (idx > 0) activateTab(idx);
+      } catch (_) {}
 
       updateSlicePresets();
       renderSmMap();
