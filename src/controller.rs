@@ -3,8 +3,8 @@
 //!
 //! Pure-Rust configuration and decision records ([`StreamPair`], [`ControlDecision`],
 //! [`AdaptiveConfig`]) are always compiled. Live CUDA pool management ([`GreenContextPool`])
-//! and closed-loop CUDA controller execution ([`AdaptiveSiliconController`]) are gated behind
-//! `--features cuda`.
+//! and closed-loop CUDA controller execution ([`AdaptiveSiliconController`]) are enabled under
+//! `--features driver` (default, zero-`nvcc`) or `--features cuda`.
 
 use serde::{Deserialize, Serialize};
 
@@ -104,7 +104,7 @@ impl Default for AdaptiveConfig {
     }
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "driver"))]
 mod cuda_ctrl {
     use std::cmp::Ordering;
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1331,17 +1331,26 @@ mod cuda_ctrl {
     }
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "driver"))]
 pub use cuda_ctrl::*;
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "driver")))]
 mod tests {
     use super::*;
     use crate::silicon::{device_count, CudaBuffer, CudaGraphExec, SiliconController};
 
+    fn ensure_live_cuda_device() -> bool {
+        match device_count() {
+            Ok(c) if c >= 1 => true,
+            Ok(_) | Err(_) if !cfg!(feature = "live-gpu-tests") => false,
+            Ok(_) => panic!("live-gpu-tests enabled, expected at least one CUDA GPU"),
+            Err(e) => panic!("live-gpu-tests enabled, CUDA device_count failed: {e}"),
+        }
+    }
+
     #[test]
     fn pool_close_clears_pairs_and_rejects_post_close_stream_borrows() {
-        if device_count().unwrap_or(0) <= 0 {
+        if !ensure_live_cuda_device() {
             return;
         }
         let ctrl = SiliconController::new(0).expect("SiliconController");
@@ -1362,7 +1371,7 @@ mod tests {
 
     #[test]
     fn green_graph_pool_shadow_clones_respect_each_profile_sm_mask() {
-        if device_count().unwrap_or(0) <= 0 {
+        if !ensure_live_cuda_device() {
             return;
         }
         let ctrl = SiliconController::new(0).expect("SiliconController");

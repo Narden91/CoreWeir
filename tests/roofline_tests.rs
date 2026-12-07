@@ -1,44 +1,96 @@
-//! Zero-CUDA integration tests for CoreWeir's portable L0 runtime:
+//! Pure-Rust integration tests for CoreWeir's portable L0 runtime:
 //! - Online roofline regime epochs, `probe_unpart` / `rollback_mem_bound` control logic (`src/roofline.rs`)
 //! - Thermal safety barrier & dynamic DVFS power-cap advisor (including restore on breach/hazard)
-//! - Hardware-honesty invariants ensuring simulated backends/telemetry never masquerade as real GPUs
-//!
-//! Note: All relative `eta_CW` / SLA comparisons executed against `SimulatedGpuBackend` are
-//! **simulator physics and control-logic sanity checks**, not independent physical hardware proof.
+//! - Deterministic `evaluate_nway_split_safety` thermal-headroom and throttle gating (`src/silicon.rs`)
+//! - Live `discover_telemetry()` hardware contract check (`src/telemetry.rs`)
 
-use coreweir::backend::{
-    DeviceCapabilities, GpuPartitionBackend, GpuVendor, PartitionCapability, SimWorkloadKind,
-    SimulatedGpuBackend, DEFAULT_SIM_URGENT_RATE_OPS_S,
-};
-use coreweir::nvml::{GpuSnapshot, THERMAL_THROTTLE_MASK};
+use coreweir::backend::{GpuVendor, PartitionCapability, PartitionProfile};
+use coreweir::error::CoreWeirError;
+use coreweir::nvml::{decode_throttle_reasons, normalize_pci_bus_id, GpuSnapshot, THERMAL_THROTTLE_MASK};
 use coreweir::roofline::{
     CbfAction, CbfAdmissionGate, RooflineConfig, RooflineEtaController, RooflineObservation,
     WorkloadRegime,
 };
-use coreweir::telemetry::{discover_telemetry, SimulatedTelemetryProvider, TelemetryProvider};
+use coreweir::silicon::{evaluate_nway_split_safety, DeviceSmInfo};
+use coreweir::telemetry::discover_telemetry;
 
-fn sla_hits(latencies_ms: &[f64], urgent_ops: u64, sla_ms: f64) -> f64 {
-    if latencies_ms.is_empty() {
-        return 0.0;
+fn rtx5080_profiles() -> Vec<PartitionProfile> {
+    vec![
+        PartitionProfile {
+            index: 0,
+            label: "unpartitioned".to_string(),
+            compute_units_per_class: vec![60, 60],
+            urgent_units: 60,
+            background_units: 60,
+            is_partitioned: false,
+            capability: PartitionCapability::HardwareGreenContext,
+            urgent_stream: 0,
+            background_stream: 0,
+        },
+        PartitionProfile {
+            index: 1,
+            label: "green_8u_52b".to_string(),
+            compute_units_per_class: vec![8, 52],
+            urgent_units: 8,
+            background_units: 52,
+            is_partitioned: true,
+            capability: PartitionCapability::HardwareGreenContext,
+            urgent_stream: 0,
+            background_stream: 0,
+        },
+        PartitionProfile {
+            index: 2,
+            label: "green_16u_44b".to_string(),
+            compute_units_per_class: vec![16, 44],
+            urgent_units: 16,
+            background_units: 44,
+            is_partitioned: true,
+            capability: PartitionCapability::HardwareGreenContext,
+            urgent_stream: 0,
+            background_stream: 0,
+        },
+        PartitionProfile {
+            index: 3,
+            label: "green_24u_36b".to_string(),
+            compute_units_per_class: vec![24, 36],
+            urgent_units: 24,
+            background_units: 36,
+            is_partitioned: true,
+            capability: PartitionCapability::HardwareGreenContext,
+            urgent_stream: 0,
+            background_stream: 0,
+        },
+    ]
+}
+
+fn make_snapshot(
+    temp_c: u32,
+    temp_slowdown_c: Option<u32>,
+    gpu_util_pct: u32,
+    mem_util_pct: u32,
+    power_w: f64,
+    power_limit_w: f64,
+    throttle_mask: u64,
+) -> GpuSnapshot {
+    GpuSnapshot {
+        power_w: Some(power_w),
+        power_limit_w: Some(power_limit_w),
+        temp_c: Some(temp_c),
+        temp_slowdown_c,
+        sm_clock_mhz: Some(2100),
+        mem_clock_mhz: Some(14001),
+        gpu_util_pct: Some(gpu_util_pct),
+        mem_util_pct: Some(mem_util_pct),
+        throttle_mask: Some(throttle_mask),
+        throttle_labels: decode_throttle_reasons(throttle_mask),
+        ..GpuSnapshot::default()
     }
-    let hits = latencies_ms.iter().filter(|&&v| v <= sla_ms).count();
-    (urgent_ops as f64) * ((hits as f64) / (latencies_ms.len() as f64))
 }
 
 #[test]
 fn roofline_phase_shift_isolates_compute_and_rolls_back_on_memory_bw() {
     let sla_ms = 1.65;
-    let window_s = 0.25;
-    let seed_base = 20_261_204_u64;
-
-    // 3-phase workload: 12 ComputeBound -> 12 MemoryBwBound -> 12 ComputeBound.
-    let mut schedule = Vec::with_capacity(36);
-    schedule.extend(std::iter::repeat_n(SimWorkloadKind::ComputeBound, 12));
-    schedule.extend(std::iter::repeat_n(SimWorkloadKind::MemoryBwBound, 12));
-    schedule.extend(std::iter::repeat_n(SimWorkloadKind::ComputeBound, 12));
-
-    let mut sim_adapt = SimulatedGpuBackend::rtx5080_like(0, &[8, 16, 24]);
-    let mut sim_base = SimulatedGpuBackend::rtx5080_like(0, &[8, 16, 24]);
+    let profiles = rtx5080_profiles();
     let cfg = RooflineConfig {
         alpha_ewma: 0.45,
         confirm_steps: 1,
@@ -48,13 +100,8 @@ fn roofline_phase_shift_isolates_compute_and_rolls_back_on_memory_bw() {
     };
     let mut ctrl = RooflineEtaController::new(sla_ms, cfg).expect("init RooflineEtaController");
 
-    let mut adapt_useful = 0.0_f64;
-    let mut adapt_total = 0.0_f64;
-    let mut adapt_energy = 0.0_f64;
-
-    let mut base_useful = 0.0_f64;
-    let mut base_total = 0.0_f64;
-    let mut base_energy = 0.0_f64;
+    let comp_snap = make_snapshot(60, Some(87), 94, 20, 118.0, 150.0, 0);
+    let mem_snap = make_snapshot(64, Some(87), 82, 78, 110.0, 150.0, 0);
 
     let mut phase1_partitioned = false;
     let mut phase2_saw_membw_regime = false;
@@ -63,73 +110,56 @@ fn roofline_phase_shift_isolates_compute_and_rolls_back_on_memory_bw() {
     let mut phase3_partitioned = false;
     let initial_epoch = ctrl.regime_epoch();
 
-    for (step, &kind) in schedule.iter().enumerate() {
-        let step_seed = seed_base.wrapping_add((step as u64).wrapping_mul(7919));
-
-        // Identical fixed offered arrival rate & bg load on both arms (load conservation).
-        let b_out = sim_base.simulate_window_with_load(
-            kind,
-            window_s,
-            DEFAULT_SIM_URGENT_RATE_OPS_S,
-            1.0,
-            None,
-            step_seed,
-        );
-        base_useful += sla_hits(&b_out.latencies_ms, b_out.urgent_ops, sla_ms);
-        base_total += b_out.urgent_ops as f64;
-        base_energy += b_out.energy_j;
-
-        let cap_w = ctrl.recommended_power_cap_w();
-        let a_out = sim_adapt.simulate_window_with_load(
-            kind,
-            window_s,
-            DEFAULT_SIM_URGENT_RATE_OPS_S,
-            1.0,
-            cap_w,
-            step_seed,
-        );
-        // Load-conservation check: completed urgent ops cannot exceed offered arrivals.
-        let offered_max = (DEFAULT_SIM_URGENT_RATE_OPS_S * window_s).ceil() as u64 + 1;
-        assert!(a_out.urgent_ops <= offered_max && b_out.urgent_ops <= offered_max);
-
-        adapt_useful += sla_hits(&a_out.latencies_ms, a_out.urgent_ops, sla_ms);
-        adapt_total += a_out.urgent_ops as f64;
-        adapt_energy += a_out.energy_j;
+    // 3-phase workload: 6 ComputeBound -> 6 MemoryBandwidthBound -> 6 ComputeBound.
+    for step in 0..18 {
+        let (lats, snap, urgent_ops, energy_j) = if step < 6 || step >= 12 {
+            let lats = if ctrl.active_index() == 0 {
+                [2.1, 2.2, 2.4, 2.6]
+            } else {
+                [0.62, 0.66, 0.68, 0.72]
+            };
+            (lats, &comp_snap, 50u64, 28.0)
+        } else {
+            let lats = if ctrl.active_index() == 0 {
+                [1.32, 1.36, 1.40, 1.44]
+            } else {
+                [1.78, 1.82, 1.88, 1.94]
+            };
+            (lats, &mem_snap, 44u64, 27.0)
+        };
 
         let obs = RooflineObservation {
-            latencies_ms: &a_out.latencies_ms,
-            urgent_ops_completed: a_out.urgent_ops,
-            bg_progress: a_out.bg_ops,
-            energy_j: a_out.energy_j,
-            duration_s: a_out.duration_s,
-            snapshot: &a_out.snapshot,
+            latencies_ms: &lats,
+            urgent_ops_completed: urgent_ops,
+            bg_progress: 25.0,
+            energy_j,
+            duration_s: 0.25,
+            snapshot: snap,
         };
-        let dec = ctrl
-            .observe_and_control(&mut sim_adapt, &obs)
-            .expect("observe_and_control")
-            .clone();
+        let (next_idx, dec) = ctrl
+            .observe_profiles(&profiles, &obs)
+            .expect("observe_profiles");
 
-        if step < 12 && sim_adapt.active_index() > 0 {
+        if step < 6 && next_idx > 0 {
             phase1_partitioned = true;
         }
-        if (12..24).contains(&step) {
+        if (6..12).contains(&step) {
             if dec.regime == WorkloadRegime::MemoryBandwidthBound {
                 phase2_saw_membw_regime = true;
             }
             if dec.action == "probe_unpart" || dec.action == "rollback_mem_bound" {
                 phase2_probed_or_rolled_back = true;
-                assert_eq!(sim_adapt.active_index(), 0);
+                assert_eq!(next_idx, 0);
             }
-            if sim_adapt.active_index() == 0 {
+            if next_idx == 0 {
                 phase2_reached_unpartitioned = true;
             }
         }
-        if step >= 24 && sim_adapt.active_index() > 0 {
+        if step >= 12 && next_idx > 0 {
             phase3_partitioned = true;
         }
     }
 
-    // Core control-logic invariants (regime detection, epoch advance, rollback while partitioned, re-isolation).
     assert!(
         ctrl.regime_epoch() > initial_epoch,
         "confirmed phase shifts must advance regime_epoch to clear stale cross-regime stats"
@@ -144,27 +174,17 @@ fn roofline_phase_shift_isolates_compute_and_rolls_back_on_memory_bw() {
     );
     assert!(
         phase2_probed_or_rolled_back && phase2_reached_unpartitioned,
-        "transitioning ComputeBound (partitioned) -> MemoryBwBound must probe_unpart / rollback_mem_bound to index 0"
+        "transitioning ComputeBound (partitioned) -> MemoryBandwidthBound must probe_unpart / rollback_mem_bound to index 0"
     );
     assert!(
         phase3_partitioned,
         "controller must re-isolate urgent work in Phase 3 (ComputeBound)"
     );
-
-    // Simulator physics sanity check (NOT hardware evidence; verified separately on RTX 5080).
-    let adapt_eta = adapt_useful / adapt_energy;
-    let base_eta = base_useful / base_energy;
-    let adapt_sla = adapt_useful / adapt_total;
-    let base_sla = base_useful / base_total;
-    assert!(
-        adapt_eta > base_eta && adapt_sla > base_sla,
-        "simulator sanity check: expected adaptive (eta={adapt_eta:.3}, sla={adapt_sla:.3}) > unpartitioned (eta={base_eta:.3}, sla={base_sla:.3})"
-    );
 }
 
 #[test]
 fn roofline_thermal_barrier_and_power_cap_advisor() {
-    let mut backend = SimulatedGpuBackend::rtx5080_like(0, &[8, 16, 24]);
+    let profiles = rtx5080_profiles();
     let cfg = RooflineConfig {
         confirm_steps: 2,
         cooldown_steps: 0,
@@ -179,15 +199,9 @@ fn roofline_thermal_barrier_and_power_cap_advisor() {
     };
     let mut ctrl = RooflineEtaController::new(2.0, cfg).expect("init controller");
 
-    // 1. Place backend on isolated partition and verify sustained latency slack trims power cap.
-    backend.select_profile(2).unwrap();
-    let cool_snap = GpuSnapshot {
-        power_w: Some(125.0),
-        power_limit_w: Some(150.0),
-        gpu_util_pct: Some(92),
-        mem_util_pct: Some(20),
-        ..GpuSnapshot::synthetic(58, 87, 20, 0)
-    };
+    // 1. Place controller on isolated partition and verify sustained latency slack trims power cap.
+    ctrl.sync_active_index(2);
+    let cool_snap = make_snapshot(58, Some(87), 92, 20, 125.0, 150.0, 0);
     let slack_lats = [0.75, 0.78, 0.80, 0.82]; // p95 ~= 0.817 < 0.65 * 2.0 = 1.30
     let mut caps = Vec::new();
     for _ in 0..20 {
@@ -199,7 +213,7 @@ fn roofline_thermal_barrier_and_power_cap_advisor() {
             duration_s: 0.25,
             snapshot: &cool_snap,
         };
-        let dec = ctrl.observe_and_control(&mut backend, &obs).unwrap();
+        let (_, dec) = ctrl.observe_profiles(&profiles, &obs).unwrap();
         caps.push(dec.recommended_power_cap_w.expect("power cap advised"));
     }
     assert!(
@@ -227,11 +241,11 @@ fn roofline_thermal_barrier_and_power_cap_advisor() {
         duration_s: 0.25,
         snapshot: &cool_snap,
     };
-    let restore_dec = ctrl.observe_and_control(&mut backend, &restore_obs).unwrap();
+    let (_, restore_dec) = ctrl.observe_profiles(&profiles, &restore_obs).unwrap();
     assert_eq!(restore_dec.recommended_power_cap_w, Some(150.0));
 
     // Trim once again before testing thermal throttle override.
-    backend.select_profile(2).unwrap();
+    ctrl.sync_active_index(2);
     for _ in 0..2 {
         let obs = RooflineObservation {
             latencies_ms: &slack_lats,
@@ -241,16 +255,12 @@ fn roofline_thermal_barrier_and_power_cap_advisor() {
             duration_s: 0.25,
             snapshot: &cool_snap,
         };
-        let _ = ctrl.observe_and_control(&mut backend, &obs).unwrap();
+        let _ = ctrl.observe_profiles(&profiles, &obs).unwrap();
     }
     assert!(ctrl.recommended_power_cap_w().unwrap() < 150.0);
 
     // 3. Active thermal throttle flag forces immediate fallback to profile 0 and restores power cap.
-    let throttled_snap = GpuSnapshot {
-        power_w: Some(135.0),
-        power_limit_w: Some(150.0),
-        ..GpuSnapshot::synthetic(76, 87, 20, THERMAL_THROTTLE_MASK)
-    };
+    let throttled_snap = make_snapshot(76, Some(87), 90, 20, 135.0, 150.0, THERMAL_THROTTLE_MASK);
     let th_obs = RooflineObservation {
         latencies_ms: &slack_lats,
         urgent_ops_completed: 32,
@@ -259,19 +269,15 @@ fn roofline_thermal_barrier_and_power_cap_advisor() {
         duration_s: 0.25,
         snapshot: &throttled_snap,
     };
-    let th_dec = ctrl.observe_and_control(&mut backend, &th_obs).unwrap();
+    let (th_idx, th_dec) = ctrl.observe_profiles(&profiles, &th_obs).unwrap();
     assert_eq!(th_dec.action, "thermal_fallback");
     assert_eq!(th_dec.next_label, "unpartitioned");
-    assert_eq!(backend.active_index(), 0);
+    assert_eq!(th_idx, 0);
     assert_eq!(th_dec.recommended_power_cap_w, Some(150.0));
 
     // 4. Low thermal headroom (< 8.0 C) without throttle bit also triggers hard thermal barrier.
-    backend.select_profile(1).unwrap();
-    let low_headroom_snap = GpuSnapshot {
-        power_w: Some(130.0),
-        power_limit_w: Some(150.0),
-        ..GpuSnapshot::synthetic(82, 87, 20, 0) // headroom = 5 C < 8 C
-    };
+    ctrl.sync_active_index(1);
+    let low_headroom_snap = make_snapshot(82, Some(87), 90, 20, 130.0, 150.0, 0);
     let lh_obs = RooflineObservation {
         latencies_ms: &slack_lats,
         urgent_ops_completed: 32,
@@ -280,94 +286,73 @@ fn roofline_thermal_barrier_and_power_cap_advisor() {
         duration_s: 0.25,
         snapshot: &low_headroom_snap,
     };
-    let lh_dec = ctrl.observe_and_control(&mut backend, &lh_obs).unwrap();
+    let (lh_idx, lh_dec) = ctrl.observe_profiles(&profiles, &lh_obs).unwrap();
     assert_eq!(lh_dec.action, "thermal_fallback");
-    assert_eq!(backend.active_index(), 0);
+    assert_eq!(lh_idx, 0);
 
     // 5. Disabling the advisor turns off power-cap recommendations cleanly.
     ctrl.set_power_cap_advisor_enabled(false);
-    let disabled_dec = ctrl.observe_and_control(&mut backend, &restore_obs).unwrap();
+    let (_, disabled_dec) = ctrl.observe_profiles(&profiles, &restore_obs).unwrap();
     assert_eq!(disabled_dec.recommended_power_cap_w, None);
 }
 
 #[test]
-fn simulated_backend_and_telemetry_never_masquerade_as_real_hardware() {
-    // Attempt to spoof a real NVIDIA GPU inside DeviceCapabilities; both simulated types must reject spoofing.
-    let spoofed = DeviceCapabilities {
+fn nway_split_safety_validates_thermal_headroom_and_throttling() {
+    let info = DeviceSmInfo {
         device_index: 0,
-        name: "Spoofed H100 SXM".to_string(),
-        vendor: GpuVendor::Nvidia,
-        compute_capability: Some("9.0".to_string()),
-        total_compute_units: 132,
+        device_name: "NVIDIA GeForce RTX 5080 Laptop GPU".to_string(),
+        compute_capability: "12.0".to_string(),
+        total_sms: 60,
         min_partition_size: 8,
-        partition_alignment: 8,
-        l2_cache_bytes: 50 * 1024 * 1024,
-        total_memory_bytes: 80 * 1024 * 1024 * 1024,
-        pci_bus_id: Some("0000:01:00.0".to_string()),
-        partition_capability: PartitionCapability::HardwareGreenContext,
-        supports_balanced_wq: true,
-        supports_power_cap: true,
-        supports_hw_energy: true,
-        is_simulated: false,
+        coscheduled_alignment: 8,
+        l2_cache_mb: 48.0,
+        total_memory_mb: 16303.0,
     };
 
-    let sim_backend = SimulatedGpuBackend::custom(spoofed.clone(), &[8, 16, 32]);
-    assert!(sim_backend.capabilities().is_simulated);
-    assert_eq!(sim_backend.capabilities().vendor, GpuVendor::Simulated);
+    let cool_snap = make_snapshot(55, Some(97), 25, 25, 45.0, 80.0, 0);
+    let ok = evaluate_nway_split_safety(&info, &[8, 8, 16, 28], Some(&cool_snap), false, 8.0, true);
+    assert!(ok.passed, "unexpected failure: {:?}", ok.reasons);
 
-    let rtx_sim = SimulatedGpuBackend::rtx5080_like(0, &[8, 16, 24]);
-    assert!(rtx_sim.capabilities().is_simulated);
-    assert_eq!(rtx_sim.capabilities().vendor, GpuVendor::Simulated);
+    let hot_snap = make_snapshot(92, Some(97), 85, 25, 78.0, 80.0, 0); // headroom = 5 C < 8 C
+    let hot = evaluate_nway_split_safety(&info, &[8, 8, 16, 28], Some(&hot_snap), false, 8.0, true);
+    assert!(!hot.passed);
+    assert!(hot.reasons.iter().any(|r| r.contains("Thermal headroom")));
 
-    let sim_prov = SimulatedTelemetryProvider::new(vec![spoofed]);
-    assert!(sim_prov.is_simulated());
-    assert_eq!(sim_prov.backend_name(), "simulated");
-    let prov_caps = sim_prov.device_capabilities(0).unwrap();
-    assert!(prov_caps.is_simulated);
-    assert_eq!(prov_caps.vendor, GpuVendor::Simulated);
+    let throttled_snap = make_snapshot(70, Some(97), 85, 25, 78.0, 80.0, THERMAL_THROTTLE_MASK);
+    let th = evaluate_nway_split_safety(
+        &info,
+        &[8, 8, 16, 28],
+        Some(&throttled_snap),
+        false,
+        8.0,
+        true,
+    );
+    assert!(!th.passed);
+    assert!(th.reasons.iter().any(|r| r.contains("thermal-throttled")));
+}
 
-    // Honesty check on discover_telemetry(false, 4): NEVER silently returns a simulated provider.
-    match discover_telemetry(false, 4) {
+#[test]
+fn discover_telemetry_contract_reports_live_hardware_or_explicit_unavailable() {
+    match discover_telemetry() {
         Ok(live) => {
-            assert!(
-                !live.is_simulated(),
-                "discover_telemetry(false, 4) returned a simulated provider!"
-            );
             assert_ne!(live.backend_name(), "simulated");
+            assert!(live.device_count() >= 1);
             for idx in 0..live.device_count() {
-                let c = live.device_capabilities(idx).expect("live device capabilities");
-                assert!(!c.is_simulated, "live device {idx} flagged is_simulated=true");
-                assert_ne!(c.vendor, GpuVendor::Simulated);
+                let c = live
+                    .device_capabilities(idx)
+                    .expect("live device capabilities");
+                assert!(matches!(c.vendor, GpuVendor::Nvidia | GpuVendor::Amd));
             }
         }
         Err(err) => {
-            let msg = err.to_string();
+            if cfg!(feature = "live-gpu-tests") {
+                panic!("live-gpu-tests enabled, expected live telemetry provider: {err}");
+            }
             assert!(
-                msg.contains("No live GPU telemetry"),
-                "unexpected error message: {msg}"
+                matches!(err, CoreWeirError::TelemetryUnavailable(_)),
+                "unexpected error variant: {err}"
             );
         }
-    }
-
-    // Without NVML on non-Linux hosts, no live provider exists so allow_simulated_fallback=false MUST fail.
-    #[cfg(all(not(feature = "nvml"), not(target_os = "linux")))]
-    assert!(
-        discover_telemetry(false, 4).is_err(),
-        "zero-NVML non-Linux discover_telemetry(false, 4) must return Err"
-    );
-
-    // Explicit opt-in fallback returns honest simulated metadata whenever no live hardware provider is active.
-    let opt_in = discover_telemetry(true, 4).expect("discover_telemetry(true, 4) must succeed");
-    if opt_in.is_simulated() {
-        assert_eq!(opt_in.backend_name(), "simulated");
-        assert_eq!(opt_in.device_count(), 4);
-        for idx in 0..4 {
-            let c = opt_in.device_capabilities(idx).unwrap();
-            assert!(c.is_simulated);
-            assert_eq!(c.vendor, GpuVendor::Simulated);
-        }
-    } else {
-        assert_ne!(opt_in.backend_name(), "simulated");
     }
 }
 
@@ -390,4 +375,132 @@ fn cbf_admission_gate_rejects_zero_sla_and_handles_max_queue_without_overflow() 
     assert_eq!(d_max.action, CbfAction::FallbackSwitch);
     assert_eq!(d_max.next_idx, 2);
     assert!(d_max.barrier_h_ms < 0.0);
+}
+
+#[test]
+fn soh_score_and_pci_normalization_boundary_cases() {
+    assert_eq!(normalize_pci_bus_id(""), None);
+    assert_eq!(normalize_pci_bus_id("   "), None);
+    assert_eq!(normalize_pci_bus_id("invalid"), None);
+    assert_eq!(normalize_pci_bus_id("0000:01"), None);
+    assert_eq!(normalize_pci_bus_id("0000:01:00.0:1"), None);
+    assert_eq!(normalize_pci_bus_id("0000:zz:00.0"), None);
+    assert_eq!(
+        normalize_pci_bus_id("0000:01:00.0"),
+        Some("00000000:01:00.0".to_string())
+    );
+    assert_eq!(
+        normalize_pci_bus_id("00000000:01:00.0"),
+        Some("00000000:01:00.0".to_string())
+    );
+    assert_eq!(
+        normalize_pci_bus_id("  0000:AB:0C.1 "),
+        Some("00000000:ab:0c.1".to_string())
+    );
+    assert_eq!(
+        normalize_pci_bus_id("0000:01:00"),
+        Some("00000000:01:00.0".to_string())
+    );
+
+    let mut snap = make_snapshot(60, Some(87), 80, 20, 50.0, 80.0, 0);
+    assert_eq!(snap.thermal_headroom_c(), Some(27.0));
+    assert_eq!(snap.soh_score(), Some(100.0));
+
+    // Missing temp_c disables both thermal_headroom_c and soh_score.
+    let mut no_temp = snap.clone();
+    no_temp.temp_c = None;
+    assert_eq!(no_temp.thermal_headroom_c(), None);
+    assert_eq!(no_temp.soh_score(), None);
+
+    // Missing power_w disables soh_score even when temp_c and temp_slowdown_c exist.
+    let mut no_power = snap.clone();
+    no_power.power_w = None;
+    assert_eq!(no_power.thermal_headroom_c(), Some(27.0));
+    assert_eq!(no_power.soh_score(), None);
+
+    // Missing temp_slowdown_c disables thermal_headroom_c but soh_score still runs with temp_c + power_w.
+    snap.temp_slowdown_c = None;
+    assert_eq!(snap.thermal_headroom_c(), None);
+    assert_eq!(snap.soh_score(), Some(100.0));
+    snap.temp_c = Some(85);
+    assert_eq!(snap.soh_score(), Some(88.0));
+}
+
+#[test]
+fn controller_mid_epoch_all_optional_telemetry_drop_preserves_epoch_and_unit() {
+    let profiles = rtx5080_profiles();
+    let cfg = RooflineConfig {
+        confirm_steps: 2,
+        cooldown_steps: 0,
+        ..RooflineConfig::default()
+    };
+    let mut ctrl = RooflineEtaController::new(1.50, cfg).expect("init controller");
+
+    // Step 0 starts without sm_clock_mhz (normalized in microseconds), then clock appears mid-epoch.
+    let no_clk_snap = GpuSnapshot {
+        power_w: Some(115.0),
+        power_limit_w: Some(150.0),
+        temp_c: Some(60),
+        temp_slowdown_c: Some(87),
+        gpu_util_pct: Some(94),
+        mem_util_pct: Some(20),
+        sm_clock_mhz: None,
+        ..GpuSnapshot::default()
+    };
+    let breach_lats = [2.2, 2.3, 2.4, 2.5];
+    let obs0 = RooflineObservation {
+        latencies_ms: &breach_lats,
+        urgent_ops_completed: 40,
+        bg_progress: 25.0,
+        energy_j: 28.0,
+        duration_s: 0.25,
+        snapshot: &no_clk_snap,
+    };
+    let (idx0, d0) = ctrl.observe_profiles(&profiles, &obs0).unwrap();
+    assert!(idx0 > 0, "expected step-up from unpartitioned on breach");
+    assert!((d0.p95_kcycles - d0.observed_p95_ms * 1000.0).abs() < 1e-6);
+
+    // Now real sm_clock_mhz (2200 MHz) arrives cleanly without triggering a false rollback.
+    let full_snap = GpuSnapshot {
+        sm_clock_mhz: Some(2200),
+        ..no_clk_snap
+    };
+    let ok_lats = [0.75, 0.78, 0.80, 0.82];
+    let obs1 = RooflineObservation {
+        latencies_ms: &ok_lats,
+        urgent_ops_completed: 50,
+        bg_progress: 28.0,
+        energy_j: 26.0,
+        duration_s: 0.25,
+        snapshot: &full_snap,
+    };
+    let (_, d1) = ctrl.observe_profiles(&profiles, &obs1).unwrap();
+    assert_ne!(d1.action, "rollback_regression");
+    assert!((d1.p95_kcycles - d1.observed_p95_ms * 2200.0).abs() < 1e-6);
+    let epoch_before = ctrl.regime_epoch();
+
+    // Mid-epoch drop of gpu_util_pct, mem_util_pct, and sm_clock_mhz to None must retain
+    // prior EWMA utilization and epoch clock without flipping regime or jumping units.
+    let dropped_snap = GpuSnapshot {
+        power_w: Some(115.0),
+        power_limit_w: Some(150.0),
+        temp_c: Some(61),
+        temp_slowdown_c: Some(87),
+        gpu_util_pct: None,
+        mem_util_pct: None,
+        sm_clock_mhz: None,
+        ..GpuSnapshot::default()
+    };
+    let obs2 = RooflineObservation {
+        latencies_ms: &ok_lats,
+        urgent_ops_completed: 50,
+        bg_progress: 28.0,
+        energy_j: 26.0,
+        duration_s: 0.25,
+        snapshot: &dropped_snap,
+    };
+    let (_, d2) = ctrl.observe_profiles(&profiles, &obs2).unwrap();
+    assert_ne!(d2.action, "rollback_regression");
+    assert!((d2.p95_kcycles - d2.observed_p95_ms * 2200.0).abs() < 1e-6);
+    assert_eq!(ctrl.regime_epoch(), epoch_before);
 }

@@ -1,7 +1,7 @@
 //! Online roofline workload regime classifier and primal-dual $\eta_{\mathrm{CW}}$ controller.
 //!
-//! Operates over any [`GpuPartitionBackend`] (native CUDA Green Contexts, CUDA Stream
-//! Priorities, or [`crate::backend::SimulatedGpuBackend`]) and also exposes a slice interface
+//! Operates over any [`GpuPartitionBackend`] (native CUDA Green Contexts or CUDA Stream
+//! Priorities) and also exposes a pure-Rust slice interface
 //! ([`RooflineEtaController::observe_profiles`]) with $O(1)$ profile switching, a reusable
 //! `p95`/`p99` quantile scratch buffer, and a bounded decision ring.
 //!
@@ -27,7 +27,7 @@
 //!
 //! ### Cross-Regime Epoch Isolation & Safety Guards
 //! - **Regime epochs:** Confirmed transitions in [`WorkloadRegime`] increment `regime_epoch`,
-//!   invalidating stale cross-regime [`ProfileStats`] and resetting classifier baselines and SM
+//!   invalidating stale cross-regime `ProfileStats` and resetting classifier baselines and SM
 //!   elasticity so high-contention compute baselines never mask memory-bandwidth regressions.
 //! - **Active unpartitioned probe (`probe_unpart`):** When `MemoryBandwidthBound` is confirmed while
 //!   operating on a partitioned slice and profile `0` is stale in the current epoch, the controller
@@ -99,8 +99,8 @@ impl fmt::Display for WorkloadRegime {
 pub struct RegimeClassifier {
     alpha: f64,
     ewma_kcycles: f64,
-    ewma_mem_util_pct: f64,
-    ewma_gpu_util_pct: f64,
+    ewma_mem_util_pct: Option<f64>,
+    ewma_gpu_util_pct: Option<f64>,
     ewma_power_ratio: f64,
     ewma_elasticity: f64,
     elasticity_samples: usize,
@@ -125,8 +125,8 @@ impl RegimeClassifier {
         Self {
             alpha,
             ewma_kcycles: 0.0,
-            ewma_mem_util_pct: 0.0,
-            ewma_gpu_util_pct: 0.0,
+            ewma_mem_util_pct: None,
+            ewma_gpu_util_pct: None,
             ewma_power_ratio: 0.70,
             ewma_elasticity: 0.50,
             elasticity_samples: 0,
@@ -170,18 +170,18 @@ impl RegimeClassifier {
         self.ewma_kcycles
     }
 
-    /// Smoothed memory controller utilization percentage in `[0, 100]`.
+    /// Smoothed memory controller utilization percentage in `[0, 100]` (`0.0` until observed).
     #[inline]
     #[must_use]
     pub fn ewma_mem_util_pct(&self) -> f64 {
-        self.ewma_mem_util_pct
+        self.ewma_mem_util_pct.unwrap_or(0.0)
     }
 
-    /// Smoothed GPU compute utilization percentage in `[0, 100]`.
+    /// Smoothed GPU compute utilization percentage in `[0, 100]` (`0.0` until observed).
     #[inline]
     #[must_use]
     pub fn ewma_gpu_util_pct(&self) -> f64 {
-        self.ewma_gpu_util_pct
+        self.ewma_gpu_util_pct.unwrap_or(0.0)
     }
 
     /// Empirical SM elasticity $\hat{\epsilon} = -\Delta \ln(\mathrm{kCycles}) / \Delta \ln(\mathrm{SM}_{\mathrm{urgent}})$.
@@ -253,39 +253,48 @@ impl RegimeClassifier {
         mem_block_steps: usize,
     ) -> WorkloadRegime {
         let a = self.alpha;
-        let gpu_u = f64::from(snapshot.gpu_util_pct.unwrap_or(50)).clamp(0.0, 100.0);
-        let mem_u = f64::from(snapshot.mem_util_pct.unwrap_or(0)).clamp(0.0, 100.0);
         let pwr_ratio = match (snapshot.power_w, snapshot.power_limit_w) {
             (Some(p), Some(lim)) if lim > 1.0 => (p / lim).clamp(0.0, 1.5),
             _ => self.ewma_power_ratio,
         };
 
+        if let Some(raw_gpu_u) = snapshot.gpu_util_pct {
+            let gpu_u = f64::from(raw_gpu_u).clamp(0.0, 100.0);
+            self.ewma_gpu_util_pct = Some(match self.ewma_gpu_util_pct {
+                Some(prev) => (1.0 - a) * prev + a * gpu_u,
+                None => gpu_u,
+            });
+        }
+        if let Some(raw_mem_u) = snapshot.mem_util_pct {
+            let mem_u = f64::from(raw_mem_u).clamp(0.0, 100.0);
+            self.ewma_mem_util_pct = Some(match self.ewma_mem_util_pct {
+                Some(prev) => {
+                    // Step-change phase shifts (> 25 percentage points jump in DRAM utilization)
+                    // adapt faster so 300-400 ms phase windows are not masked by old-regime lag.
+                    let a_mem = if (mem_u - prev).abs() > 25.0 {
+                        a.max(0.68)
+                    } else {
+                        a
+                    };
+                    (1.0 - a_mem) * prev + a_mem * mem_u
+                }
+                None => mem_u,
+            });
+        }
+
         if !self.initialized {
             self.ewma_kcycles = p95_kcycles.max(0.0);
-            self.ewma_gpu_util_pct = gpu_u;
-            self.ewma_mem_util_pct = mem_u;
             self.ewma_power_ratio = pwr_ratio;
             self.initialized = true;
         } else {
             self.ewma_kcycles = (1.0 - a) * self.ewma_kcycles + a * p95_kcycles.max(0.0);
-            self.ewma_gpu_util_pct = (1.0 - a) * self.ewma_gpu_util_pct + a * gpu_u;
-            if snapshot.mem_util_pct.is_some() {
-                // Step-change phase shifts (> 25 percentage points jump in DRAM utilization)
-                // adapt faster so 300-400 ms phase windows are not masked by old-regime lag.
-                let a_mem = if (mem_u - self.ewma_mem_util_pct).abs() > 25.0 {
-                    a.max(0.68)
-                } else {
-                    a
-                };
-                self.ewma_mem_util_pct = (1.0 - a_mem) * self.ewma_mem_util_pct + a_mem * mem_u;
-            }
             if snapshot.power_w.is_some() && snapshot.power_limit_w.is_some() {
                 self.ewma_power_ratio = (1.0 - a) * self.ewma_power_ratio + a * pwr_ratio;
             }
         }
 
         let mem_thresh = f64::from(mem_bw_threshold_pct);
-        let now_high_mem = self.ewma_mem_util_pct >= mem_thresh;
+        let now_high_mem = self.ewma_mem_util_pct.is_some_and(|m| m >= mem_thresh);
         if now_high_mem != self.was_high_mem {
             // Crossing the DRAM saturation boundary invalidates SM elasticity measured in the
             // opposite memory regime.
@@ -363,15 +372,17 @@ impl RegimeClassifier {
         let unproven_or_low_elasticity =
             self.elasticity_samples == 0 || self.ewma_elasticity < 0.15;
 
-        self.regime = if self.ewma_gpu_util_pct < 10.0 && sample_rate_hz < idle_sample_rate_hz {
+        self.regime = if self.ewma_gpu_util_pct.is_some_and(|g| g < 10.0)
+            && sample_rate_hz < idle_sample_rate_hz
+        {
             WorkloadRegime::Idle
         } else if now_high_mem && (unproven_or_low_elasticity || self.regression_ttl > 0) {
             WorkloadRegime::MemoryBandwidthBound
-        } else if self.ewma_gpu_util_pct >= 55.0
+        } else if self.ewma_gpu_util_pct.is_some_and(|g| g >= 55.0)
             && self.ewma_elasticity >= 0.15
-            && self.ewma_mem_util_pct < mem_thresh * 0.88
+            && self.ewma_mem_util_pct.is_none_or(|m| m < mem_thresh * 0.88)
         {
-            if self.ewma_mem_util_pct >= 30.0 && self.ewma_power_ratio >= 0.86 {
+            if self.ewma_mem_util_pct.is_some_and(|m| m >= 30.0) && self.ewma_power_ratio >= 0.86 {
                 WorkloadRegime::TensorBound
             } else {
                 WorkloadRegime::ComputeBound
@@ -565,6 +576,8 @@ pub struct RooflineEtaController {
     blocked_narrow_steps: usize,
     blocked_max_urgent_units: u32,
     last_transition: Option<TransitionRecord>,
+    last_epoch_sm_clock_mhz: Option<u32>,
+    epoch_uses_clock_kc: Option<bool>,
     nominal_power_w: Option<f64>,
     current_power_cap_w: Option<f64>,
     profile_stats: Vec<ProfileStats>,
@@ -635,6 +648,8 @@ impl RooflineEtaController {
             blocked_narrow_steps: 0,
             blocked_max_urgent_units: 0,
             last_transition: None,
+            last_epoch_sm_clock_mhz: None,
+            epoch_uses_clock_kc: None,
             profile_stats: Vec::with_capacity(16),
             scratch: Vec::with_capacity(4096),
             history: VecDeque::with_capacity(history_cap.min(4096)),
@@ -881,19 +896,30 @@ impl RooflineEtaController {
 
     /// Selects a single consistent latency-normalization unit per confirmed `regime_epoch`:
     /// `p95_ms * 1000.0` (microseconds, invariant to SM DVFS trims) in `MemoryBandwidthBound`,
-    /// and `p95_ms * sm_clock_mhz` (`kCycles`) in all other regimes. Never switches mid-epoch
-    /// on instantaneous `mem_util_pct`.
+    /// and `p95_ms * sm_clock_mhz` (`kCycles`) in all other regimes when an SM clock has been
+    /// observed in the current epoch (reusing `last_epoch_sm_clock_mhz` on transient `None`).
+    /// Never injects a fake `1000` MHz clock, and resets epoch cycle baselines if the unit
+    /// mode ever changes cleanly.
     #[inline]
-    fn normalized_kcycles_for(
-        confirmed_regime: Option<WorkloadRegime>,
+    fn normalized_kcycles_and_sync_unit(
+        &mut self,
+        regime: Option<WorkloadRegime>,
         p95_ms: f64,
         snap: &GpuSnapshot,
-    ) -> f64 {
-        if confirmed_regime == Some(WorkloadRegime::MemoryBandwidthBound) {
-            p95_ms * 1000.0
+    ) -> (f64, bool) {
+        if regime == Some(WorkloadRegime::MemoryBandwidthBound) {
+            (p95_ms * 1000.0, false)
         } else {
-            let sm_clk = f64::from(snap.sm_clock_mhz.unwrap_or(1000)).max(1.0);
-            p95_ms * sm_clk
+            if let Some(clk) = snap.sm_clock_mhz.filter(|&c| c > 0) {
+                self.last_epoch_sm_clock_mhz = Some(clk);
+            }
+            if let Some(clk) = self.last_epoch_sm_clock_mhz {
+                (p95_ms * f64::from(clk), true)
+            } else {
+                // No SM clock observed yet in this epoch: normalize in microseconds rather than
+                // inventing a synthetic 1000 MHz clock.
+                (p95_ms * 1000.0, false)
+            }
         }
     }
 
@@ -921,6 +947,8 @@ impl RooflineEtaController {
                     self.pending_probe = None;
                     self.breach_streak = 0;
                     self.slack_streak = 0;
+                    self.last_epoch_sm_clock_mhz = None;
+                    self.epoch_uses_clock_kc = None;
                     if raw_regime != WorkloadRegime::MemoryBandwidthBound {
                         self.blocked_narrow_steps = 0;
                         self.blocked_max_urgent_units = 0;
@@ -1009,7 +1037,8 @@ impl RooflineEtaController {
         };
 
         let first_epoch_init = self.confirmed_regime.is_none();
-        let pre_kc = Self::normalized_kcycles_for(self.confirmed_regime, p95_ms, obs.snapshot);
+        let (pre_kc, _) =
+            self.normalized_kcycles_and_sync_unit(self.confirmed_regime, p95_ms, obs.snapshot);
         let sample_rate_hz = if obs.urgent_ops_completed > 0 {
             (obs.urgent_ops_completed as f64) / obs.duration_s
         } else {
@@ -1027,9 +1056,16 @@ impl RooflineEtaController {
             self.cfg.mem_block_steps,
         );
         let regime = self.update_regime_epoch(raw_regime);
-        let p95_kcycles = Self::normalized_kcycles_for(Some(regime), p95_ms, obs.snapshot);
-        if first_epoch_init && regime == WorkloadRegime::MemoryBandwidthBound {
-            // Keep epoch 1 classifier baselines in the exact confirmed MemoryBandwidthBound unit.
+        let (p95_kcycles, uses_clock_kc) =
+            self.normalized_kcycles_and_sync_unit(Some(regime), p95_ms, obs.snapshot);
+        let unit_mode_changed = self
+            .epoch_uses_clock_kc
+            .is_some_and(|prev| prev != uses_clock_kc);
+        self.epoch_uses_clock_kc = Some(uses_clock_kc);
+
+        if (first_epoch_init && regime == WorkloadRegime::MemoryBandwidthBound) || unit_mode_changed
+        {
+            // Keep epoch classifier baselines in a consistent unit without cross-unit regression jumps.
             self.classifier.ewma_kcycles = p95_kcycles;
             self.classifier.unpart_baseline_kcycles =
                 if !cur_profile.is_partitioned && p95_kcycles > 0.0 {
@@ -1048,6 +1084,14 @@ impl RooflineEtaController {
                 cur_profile.is_partitioned,
                 p95_kcycles,
             ));
+            if unit_mode_changed {
+                self.last_transition = None;
+                for st in &mut self.profile_stats {
+                    if st.is_valid_in(self.regime_epoch) {
+                        st.ewma_p95_kcycles = p95_kcycles;
+                    }
+                }
+            }
         }
 
         // Update current-epoch empirical EWMA statistics for `prev_idx`.
@@ -2020,53 +2064,134 @@ impl CbfAdmissionGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{SimWorkloadKind, SimulatedGpuBackend};
-    use crate::nvml::THERMAL_THROTTLE_MASK;
+    use crate::backend::PartitionCapability;
+    use crate::nvml::{decode_throttle_reasons, THERMAL_THROTTLE_MASK};
+
+    fn test_profiles() -> Vec<PartitionProfile> {
+        vec![
+            PartitionProfile {
+                index: 0,
+                label: "unpartitioned".to_string(),
+                compute_units_per_class: vec![60, 60],
+                urgent_units: 60,
+                background_units: 60,
+                is_partitioned: false,
+                capability: PartitionCapability::HardwareGreenContext,
+                urgent_stream: 0,
+                background_stream: 0,
+            },
+            PartitionProfile {
+                index: 1,
+                label: "green_8u_52b".to_string(),
+                compute_units_per_class: vec![8, 52],
+                urgent_units: 8,
+                background_units: 52,
+                is_partitioned: true,
+                capability: PartitionCapability::HardwareGreenContext,
+                urgent_stream: 0,
+                background_stream: 0,
+            },
+            PartitionProfile {
+                index: 2,
+                label: "green_16u_44b".to_string(),
+                compute_units_per_class: vec![16, 44],
+                urgent_units: 16,
+                background_units: 44,
+                is_partitioned: true,
+                capability: PartitionCapability::HardwareGreenContext,
+                urgent_stream: 0,
+                background_stream: 0,
+            },
+            PartitionProfile {
+                index: 3,
+                label: "green_24u_36b".to_string(),
+                compute_units_per_class: vec![24, 36],
+                urgent_units: 24,
+                background_units: 36,
+                is_partitioned: true,
+                capability: PartitionCapability::HardwareGreenContext,
+                urgent_stream: 0,
+                background_stream: 0,
+            },
+        ]
+    }
+
+    fn snap_with(
+        temp_c: u32,
+        temp_slowdown_c: Option<u32>,
+        gpu_util_pct: Option<u32>,
+        mem_util_pct: Option<u32>,
+        power_w: Option<f64>,
+        power_limit_w: Option<f64>,
+        sm_clock_mhz: Option<u32>,
+        throttle_mask: u64,
+    ) -> GpuSnapshot {
+        GpuSnapshot {
+            power_w,
+            power_limit_w,
+            temp_c: Some(temp_c),
+            temp_slowdown_c,
+            sm_clock_mhz,
+            mem_clock_mhz: Some(14001),
+            gpu_util_pct,
+            mem_util_pct,
+            throttle_mask: Some(throttle_mask),
+            throttle_labels: decode_throttle_reasons(throttle_mask),
+            ..GpuSnapshot::default()
+        }
+    }
 
     #[test]
     fn regime_classifier_separates_compute_tensor_membw_and_idle() {
         let mut clf = RegimeClassifier::new(0.6);
-        let idle_snap = GpuSnapshot {
-            gpu_util_pct: Some(3),
-            mem_util_pct: Some(2),
-            ..GpuSnapshot::synthetic(48, 87, 2, 0)
-        };
+        let idle_snap = snap_with(48, Some(87), Some(3), Some(2), Some(20.0), Some(150.0), Some(1000), 0);
         assert_eq!(
             clf.observe(60, false, 0.0, 0.5, &idle_snap, 60, 5.0, 6),
             WorkloadRegime::Idle
         );
 
         let mut clf_comp = RegimeClassifier::new(0.8);
-        let comp_snap = GpuSnapshot {
-            gpu_util_pct: Some(94),
-            mem_util_pct: Some(18),
-            power_w: Some(115.0),
-            power_limit_w: Some(150.0),
-            ..GpuSnapshot::synthetic(62, 87, 18, 0)
-        };
+        let comp_snap = snap_with(
+            62,
+            Some(87),
+            Some(94),
+            Some(18),
+            Some(115.0),
+            Some(150.0),
+            Some(2100),
+            0,
+        );
         let _ = clf_comp.observe(8, true, 2000.0, 500.0, &comp_snap, 60, 5.0, 6);
         let reg = clf_comp.observe(16, true, 1100.0, 900.0, &comp_snap, 60, 5.0, 6);
         assert_eq!(reg, WorkloadRegime::ComputeBound);
         assert!(clf_comp.sm_elasticity() > 0.5);
 
         let mut clf_tensor = RegimeClassifier::new(0.8);
-        let tensor_snap = GpuSnapshot {
-            gpu_util_pct: Some(96),
-            mem_util_pct: Some(39),
-            power_w: Some(144.0),
-            power_limit_w: Some(150.0),
-            ..GpuSnapshot::synthetic(66, 87, 39, 0)
-        };
+        let tensor_snap = snap_with(
+            66,
+            Some(87),
+            Some(96),
+            Some(39),
+            Some(144.0),
+            Some(150.0),
+            Some(2100),
+            0,
+        );
         let _ = clf_tensor.observe(8, true, 3000.0, 400.0, &tensor_snap, 60, 5.0, 6);
         let reg_t = clf_tensor.observe(16, true, 1750.0, 700.0, &tensor_snap, 60, 5.0, 6);
         assert_eq!(reg_t, WorkloadRegime::TensorBound);
 
         let mut clf_mem = RegimeClassifier::new(0.8);
-        let mem_snap = GpuSnapshot {
-            gpu_util_pct: Some(80),
-            mem_util_pct: Some(78),
-            ..GpuSnapshot::synthetic(64, 87, 78, 0)
-        };
+        let mem_snap = snap_with(
+            64,
+            Some(87),
+            Some(80),
+            Some(78),
+            Some(110.0),
+            Some(150.0),
+            Some(2100),
+            0,
+        );
         let _ = clf_mem.observe(8, true, 3200.0, 300.0, &mem_snap, 60, 5.0, 6);
         let reg_m = clf_mem.observe(16, true, 3150.0, 305.0, &mem_snap, 60, 5.0, 6);
         assert_eq!(reg_m, WorkloadRegime::MemoryBandwidthBound);
@@ -2074,51 +2199,121 @@ mod tests {
     }
 
     #[test]
+    fn missing_util_and_clock_sensors_do_not_inject_magic_constants() {
+        let mut clf = RegimeClassifier::new(0.5);
+        let first_missing = GpuSnapshot {
+            power_w: Some(45.0),
+            power_limit_w: Some(80.0),
+            temp_c: Some(58),
+            ..GpuSnapshot::default()
+        };
+        let r0 = clf.observe(60, false, 500.0, 200.0, &first_missing, 60, 5.0, 6);
+        // Must NOT inject fake gpu_util=50 or mem_util=0 into EWMA state.
+        assert_eq!(clf.ewma_gpu_util_pct(), 0.0);
+        assert_eq!(clf.ewma_mem_util_pct(), 0.0);
+        assert_eq!(r0, WorkloadRegime::Mixed);
+
+        // Once real util is observed, a transient None must retain the prior EWMA instead of 50.
+        let real_snap = snap_with(60, Some(87), Some(92), Some(30), Some(65.0), Some(80.0), Some(2200), 0);
+        let _ = clf.observe(16, true, 1000.0, 400.0, &real_snap, 60, 5.0, 6);
+        assert!((clf.ewma_gpu_util_pct() - 92.0).abs() < 1e-9);
+        assert!((clf.ewma_mem_util_pct() - 30.0).abs() < 1e-9);
+
+        let _ = clf.observe(16, true, 1000.0, 400.0, &first_missing, 60, 5.0, 6);
+        assert!((clf.ewma_gpu_util_pct() - 92.0).abs() < 1e-9);
+        assert!((clf.ewma_mem_util_pct() - 30.0).abs() < 1e-9);
+
+        // Epoch clock reuse on transient None without falling back to magic 1000 MHz.
+        let profiles = test_profiles();
+        let mut ctrl = RooflineEtaController::new(2.0, RooflineConfig::default()).unwrap();
+        let lats = [1.0, 1.0, 1.0];
+        let obs_clk = RooflineObservation {
+            latencies_ms: &lats,
+            urgent_ops_completed: 3,
+            bg_progress: 10.0,
+            energy_j: 10.0,
+            duration_s: 0.2,
+            snapshot: &real_snap, // sm_clock_mhz = 2200
+        };
+        let (_, d1) = ctrl.observe_profiles(&profiles, &obs_clk).unwrap();
+        assert!((d1.p95_kcycles - 2200.0).abs() < 1e-6);
+
+        let obs_none_clk = RooflineObservation {
+            latencies_ms: &lats,
+            urgent_ops_completed: 3,
+            bg_progress: 10.0,
+            energy_j: 10.0,
+            duration_s: 0.2,
+            snapshot: &first_missing, // sm_clock_mhz = None
+        };
+        let (_, d2) = ctrl.observe_profiles(&profiles, &obs_none_clk).unwrap();
+        assert!((d2.p95_kcycles - 2200.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn compute_to_memory_bw_phase_shift_probes_unpart_and_rolls_back() {
-        let mut backend = SimulatedGpuBackend::rtx5080_like(0, &[8, 16, 24]);
+        let profiles = test_profiles();
         let mut ctrl = RooflineEtaController::new(1.55, RooflineConfig::default()).unwrap();
 
-        // Phase 1: ComputeBound drives controller onto an isolated partition (> 0).
-        for step in 0..6 {
-            let out = backend.simulate_window(
-                SimWorkloadKind::ComputeBound,
-                0.25,
-                ctrl.recommended_power_cap_w(),
-                10_000 + step,
-            );
-            let obs = RooflineObservation {
-                latencies_ms: &out.latencies_ms,
-                urgent_ops_completed: out.urgent_ops,
-                bg_progress: out.bg_ops,
-                energy_j: out.energy_j,
-                duration_s: out.duration_s,
-                snapshot: &out.snapshot,
+        let comp_snap = snap_with(
+            60,
+            Some(87),
+            Some(94),
+            Some(20),
+            Some(115.0),
+            Some(150.0),
+            Some(2100),
+            0,
+        );
+        let mem_snap = snap_with(
+            64,
+            Some(87),
+            Some(84),
+            Some(78),
+            Some(110.0),
+            Some(150.0),
+            Some(2100),
+            0,
+        );
+
+        // Phase 1: ComputeBound breaches SLA on unpartitioned, steps up, then thrives isolated.
+        for _ in 0..4 {
+            let lats = if ctrl.active_index() == 0 {
+                [2.0, 2.2, 2.5, 2.7]
+            } else {
+                [0.65, 0.70, 0.72, 0.75]
             };
-            let _ = ctrl.observe_and_control(&mut backend, &obs).unwrap();
+            let obs = RooflineObservation {
+                latencies_ms: &lats,
+                urgent_ops_completed: 50,
+                bg_progress: 25.0,
+                energy_j: 28.0,
+                duration_s: 0.25,
+                snapshot: &comp_snap,
+            };
+            let _ = ctrl.observe_profiles(&profiles, &obs).unwrap();
         }
         let epoch_compute = ctrl.regime_epoch();
-        assert!(backend.active_index() > 0, "must be partitioned after ComputeBound");
+        assert!(ctrl.active_index() > 0, "must be partitioned after ComputeBound");
 
-        // Phase 2: Transition directly into MemoryBwBound while already partitioned!
-        // Must increment regime_epoch, issue `probe_unpart` to profile 0, and stay unpartitioned
-        // (or `rollback_mem_bound` if tight SLA attempts a narrow slice).
+        // Phase 2: Transition directly into MemoryBandwidthBound while partitioned.
+        // Must advance regime_epoch, emit `probe_unpart` or `rollback_mem_bound`, and return to 0.
         let mut saw_probe_or_rollback = false;
-        for step in 0..6 {
-            let out = backend.simulate_window(
-                SimWorkloadKind::MemoryBwBound,
-                0.25,
-                ctrl.recommended_power_cap_w(),
-                20_000 + step,
-            );
-            let obs = RooflineObservation {
-                latencies_ms: &out.latencies_ms,
-                urgent_ops_completed: out.urgent_ops,
-                bg_progress: out.bg_ops,
-                energy_j: out.energy_j,
-                duration_s: out.duration_s,
-                snapshot: &out.snapshot,
+        for _ in 0..6 {
+            let lats = if ctrl.active_index() == 0 {
+                [1.35, 1.38, 1.40, 1.42]
+            } else {
+                [1.75, 1.80, 1.85, 1.90]
             };
-            let dec = ctrl.observe_and_control(&mut backend, &obs).unwrap();
+            let obs = RooflineObservation {
+                latencies_ms: &lats,
+                urgent_ops_completed: 45,
+                bg_progress: 20.0,
+                energy_j: 27.0,
+                duration_s: 0.25,
+                snapshot: &mem_snap,
+            };
+            let (_, dec) = ctrl.observe_profiles(&profiles, &obs).unwrap();
             if dec.action == "probe_unpart" || dec.action == "rollback_mem_bound" {
                 saw_probe_or_rollback = true;
             }
@@ -2129,41 +2324,49 @@ mod tests {
         );
         assert!(
             saw_probe_or_rollback,
-            "expected probe_unpart or rollback_mem_bound on ComputeBound -> MemoryBwBound shift"
+            "expected probe_unpart or rollback_mem_bound on ComputeBound -> MemoryBandwidthBound shift"
         );
         assert_eq!(
-            backend.active_index(),
+            ctrl.active_index(),
             0,
-            "controller must return to unpartitioned (index 0) during MemoryBwBound"
+            "controller must return to unpartitioned (index 0) during MemoryBandwidthBound"
         );
     }
 
     #[test]
     fn primal_dual_controller_isolates_compute_and_trims_power_on_slack() {
-        let mut backend = SimulatedGpuBackend::rtx5080_like(0, &[8, 16, 24]);
+        let profiles = test_profiles();
         let mut ctrl = RooflineEtaController::new(1.80, RooflineConfig::default()).unwrap();
+        let snap = snap_with(
+            62,
+            Some(87),
+            Some(92),
+            Some(20),
+            Some(120.0),
+            Some(150.0),
+            Some(2100),
+            0,
+        );
 
         let mut initial_eta = 0.0;
         let mut final_eta = 0.0;
         let mut trimmed_cap = None;
 
         for step in 0..10 {
-            let cap = ctrl.recommended_power_cap_w();
-            let out = backend.simulate_window(
-                SimWorkloadKind::ComputeBound,
-                0.25,
-                cap,
-                20_261_204 + step,
-            );
-            let obs = RooflineObservation {
-                latencies_ms: &out.latencies_ms,
-                urgent_ops_completed: out.urgent_ops,
-                bg_progress: out.bg_ops,
-                energy_j: out.energy_j,
-                duration_s: out.duration_s,
-                snapshot: &out.snapshot,
+            let (lats, ops, energy) = if ctrl.active_index() == 0 {
+                ([2.5, 2.7, 2.8, 3.0], 10, 32.0)
+            } else {
+                ([0.75, 0.80, 0.82, 0.85], 50, 26.0)
             };
-            let dec = ctrl.observe_and_control(&mut backend, &obs).unwrap();
+            let obs = RooflineObservation {
+                latencies_ms: &lats,
+                urgent_ops_completed: ops,
+                bg_progress: 25.0,
+                energy_j: energy,
+                duration_s: 0.25,
+                snapshot: &snap,
+            };
+            let (_, dec) = ctrl.observe_profiles(&profiles, &obs).unwrap();
             if step == 0 {
                 initial_eta = dec.eta_cw;
                 assert_eq!(dec.action, "step_up");
@@ -2174,20 +2377,13 @@ mod tests {
             }
         }
 
-        assert!(backend.active_index() > 0, "expected isolated partition");
-        assert!(
-            final_eta > initial_eta * 1.2,
-            "expected simulator sanity eta_cw gain: initial={initial_eta}, final={final_eta}"
-        );
+        assert!(ctrl.active_index() > 0, "expected isolated partition");
+        assert!(final_eta > initial_eta * 1.2);
         assert!(
             trimmed_cap.is_some_and(|w| w < 150.0 && w >= 85.0),
             "expected power cap trim below 150 W, got {trimmed_cap:?}"
         );
 
-        let snap = GpuSnapshot {
-            power_limit_w: Some(150.0),
-            ..GpuSnapshot::synthetic(64, 87, 20, 0)
-        };
         let high_lats = [1.68, 1.70, 1.72, 1.74];
         let restore_obs = RooflineObservation {
             latencies_ms: &high_lats,
@@ -2197,42 +2393,63 @@ mod tests {
             duration_s: 0.25,
             snapshot: &snap,
         };
-        let restore_dec = ctrl.observe_and_control(&mut backend, &restore_obs).unwrap();
+        let (_, restore_dec) = ctrl.observe_profiles(&profiles, &restore_obs).unwrap();
         assert_eq!(restore_dec.recommended_power_cap_w, Some(150.0));
     }
 
     #[test]
     fn memory_bandwidth_rollback_and_thermal_barrier_override() {
-        let mut backend = SimulatedGpuBackend::rtx5080_like(0, &[8, 16, 24]);
+        let profiles = test_profiles();
         let mut ctrl = RooflineEtaController::new(1.30, RooflineConfig::default()).unwrap();
+        let mem_snap = snap_with(
+            64,
+            Some(87),
+            Some(82),
+            Some(80),
+            Some(110.0),
+            Some(150.0),
+            Some(2100),
+            0,
+        );
 
+        // Establish unpartitioned baseline, step up on breach, then observe narrow regression -> rollback.
+        let base_lats = [1.35, 1.38, 1.40, 1.42];
+        let narrow_lats = [1.80, 1.85, 1.90, 1.95];
         let mut saw_rollback = false;
-        for step in 0..5 {
-            let out = backend.simulate_window(
-                SimWorkloadKind::MemoryBwBound,
-                0.25,
-                None,
-                99_000 + step,
-            );
-            let obs = RooflineObservation {
-                latencies_ms: &out.latencies_ms,
-                urgent_ops_completed: out.urgent_ops,
-                bg_progress: out.bg_ops,
-                energy_j: out.energy_j,
-                duration_s: out.duration_s,
-                snapshot: &out.snapshot,
+        for _ in 0..6 {
+            let lats = if ctrl.active_index() == 0 {
+                &base_lats
+            } else {
+                &narrow_lats
             };
-            let dec = ctrl.observe_and_control(&mut backend, &obs).unwrap();
+            let obs = RooflineObservation {
+                latencies_ms: lats,
+                urgent_ops_completed: 4,
+                bg_progress: 10.0,
+                energy_j: 25.0,
+                duration_s: 0.25,
+                snapshot: &mem_snap,
+            };
+            let (_, dec) = ctrl.observe_profiles(&profiles, &obs).unwrap();
             if dec.action == "rollback_mem_bound" {
                 saw_rollback = true;
-                assert_eq!(backend.active_index(), 0);
+                assert_eq!(ctrl.active_index(), 0);
                 break;
             }
         }
-        assert!(saw_rollback, "expected rollback_mem_bound on MemoryBwBound");
+        assert!(saw_rollback, "expected rollback_mem_bound on MemoryBandwidthBound");
 
-        backend.select_profile(2).unwrap();
-        let hot_snap = GpuSnapshot::synthetic(85, 87, 20, THERMAL_THROTTLE_MASK);
+        ctrl.sync_active_index(2);
+        let hot_snap = snap_with(
+            85,
+            Some(87),
+            Some(80),
+            Some(20),
+            Some(120.0),
+            Some(150.0),
+            Some(1800),
+            THERMAL_THROTTLE_MASK,
+        );
         let lats = [0.55, 0.58, 0.60, 0.62];
         let obs = RooflineObservation {
             latencies_ms: &lats,
@@ -2242,16 +2459,15 @@ mod tests {
             duration_s: 0.25,
             snapshot: &hot_snap,
         };
-        let dec = ctrl.observe_and_control(&mut backend, &obs).unwrap();
+        let (_, dec) = ctrl.observe_profiles(&profiles, &obs).unwrap();
         assert_eq!(dec.action, "thermal_fallback");
-        assert_eq!(backend.active_index(), 0);
         assert_eq!(dec.recommended_power_cap_w, Some(150.0));
+        assert_eq!(ctrl.active_index(), 0);
     }
 
     #[test]
     fn near_zero_energy_skips_scale_blowup_and_reuses_scratch() {
-        let backend = SimulatedGpuBackend::rtx5080_like(0, &[8, 16, 24]);
-        let profiles = backend.profiles().to_vec();
+        let profiles = test_profiles();
         let cfg = RooflineConfig {
             history_cap: 8,
             ..RooflineConfig::default()
@@ -2263,7 +2479,7 @@ mod tests {
         assert!((p95 - 0.96).abs() < 1e-12);
         assert!((p99 - 1.00).abs() < 1e-12);
 
-        let snap = GpuSnapshot::synthetic(60, 87, 20, 0);
+        let snap = snap_with(60, Some(87), Some(90), Some(20), Some(100.0), Some(150.0), Some(2000), 0);
         let scratch_cap_before = ctrl.scratch.capacity();
 
         // Feed a near-zero energy glitch (1e-9 J): must NOT blow up max_observed_eta_cw!
@@ -2295,7 +2511,7 @@ mod tests {
 
     #[test]
     fn mid_epoch_mem_util_crossing_keeps_consistent_normalization_unit() {
-        let mut backend = SimulatedGpuBackend::rtx5080_like(0, &[8, 16, 24]);
+        let profiles = test_profiles();
         let cfg = RooflineConfig {
             confirm_steps: 3,
             ..RooflineConfig::default()
@@ -2303,13 +2519,16 @@ mod tests {
         let mut ctrl = RooflineEtaController::new(2.0, cfg).unwrap();
 
         let lats_breach = [3.1, 3.2, 3.3, 3.4];
-        let snap_low_mem = GpuSnapshot {
-            sm_clock_mhz: Some(2000),
-            mem_clock_mhz: Some(14001),
-            gpu_util_pct: Some(92),
-            mem_util_pct: Some(25),
-            ..GpuSnapshot::synthetic(60, 87, 25, 0)
-        };
+        let snap_low_mem = snap_with(
+            60,
+            Some(87),
+            Some(92),
+            Some(25),
+            Some(100.0),
+            Some(150.0),
+            Some(2000),
+            0,
+        );
         // Step up onto isolated slice 1 in ComputeBound epoch 1.
         let obs0 = RooflineObservation {
             latencies_ms: &lats_breach,
@@ -2319,7 +2538,7 @@ mod tests {
             duration_s: 0.25,
             snapshot: &snap_low_mem,
         };
-        let dec0 = ctrl.observe_and_control(&mut backend, &obs0).unwrap();
+        let (_, dec0) = ctrl.observe_profiles(&profiles, &obs0).unwrap();
         assert_eq!(dec0.action, "step_up");
         let epoch0 = ctrl.regime_epoch();
 
@@ -2339,13 +2558,12 @@ mod tests {
             duration_s: 0.25,
             snapshot: &snap_transient_mem,
         };
-        let dec1 = ctrl
-            .observe_and_control(&mut backend, &obs1)
-            .unwrap()
-            .clone();
+        let (_, dec1) = ctrl.observe_profiles(&profiles, &obs1).unwrap();
+        let action1 = dec1.action.clone();
+        let kc1 = dec1.p95_kcycles;
         assert_eq!(ctrl.regime_epoch(), epoch0);
-        assert_ne!(dec1.action, "rollback_regression");
-        assert!((dec1.p95_kcycles - 2000.0).abs() < 20.0);
+        assert_ne!(action1, "rollback_regression");
+        assert!((kc1 - 2000.0).abs() < 20.0);
     }
 
     #[test]
@@ -2425,7 +2643,7 @@ mod tests {
                 urgent_units: 8,
                 background_units: 44,
                 is_partitioned: true,
-                capability: crate::backend::PartitionCapability::HardwareGreenContext,
+                capability: PartitionCapability::HardwareGreenContext,
                 urgent_stream: 1,
                 background_stream: 2,
             },
@@ -2436,7 +2654,7 @@ mod tests {
                 urgent_units: 16,
                 background_units: 36,
                 is_partitioned: true,
-                capability: crate::backend::PartitionCapability::HardwareGreenContext,
+                capability: PartitionCapability::HardwareGreenContext,
                 urgent_stream: 3,
                 background_stream: 4,
             },
@@ -2460,11 +2678,16 @@ mod tests {
         // Under MemoryBandwidthBound on partitioned index 1 with partitioned profile 0,
         // `probe_unpart` must NEVER fire (main traffic never drops to unpartitioned).
         ctrl.sync_active_index(1);
-        let mem_snap = GpuSnapshot {
-            gpu_util_pct: Some(85),
-            mem_util_pct: Some(80),
-            ..GpuSnapshot::synthetic(64, 87, 80, 0)
-        };
+        let mem_snap = snap_with(
+            64,
+            Some(87),
+            Some(85),
+            Some(80),
+            Some(90.0),
+            Some(150.0),
+            Some(2000),
+            0,
+        );
         let lats = [0.75, 0.80, 0.85, 0.90];
         for _ in 0..4 {
             let obs = RooflineObservation {

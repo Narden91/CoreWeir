@@ -1,6 +1,7 @@
 //! CLI runner for the steady-state ABBA-interleaved silicon benchmark.
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use clap::Parser;
 use coreweir::bench::{format_benchmark_report, run_benchmark, BenchConfig, BenchRegime};
@@ -8,7 +9,10 @@ use coreweir::bench::{format_benchmark_report, run_benchmark, BenchConfig, Bench
 #[derive(Debug, Parser)]
 #[command(
     name = "bench_rtx5080",
-    about = "Steady-state open-loop ABBA silicon benchmark"
+    version,
+    about = "Steady-state open-loop ABBA silicon benchmark (standalone equivalent of `coreweir bench`)",
+    long_about = "Standalone runner for the steady-state open-loop ABBA-interleaved silicon\nbenchmark (equivalent to `coreweir bench`; runs under default zero-nvcc driver or `--features full`).\nCompares unpartitioned execution, static Green Context SM splits, and the\nadaptive roofline controller across compute, memory, GEMM, and phase-shift regimes.",
+    after_help = "Examples:\n  cargo run --release --bin bench_rtx5080 -- --rounds 4 --window-s 1.6\n  cargo run --release --features full --bin bench_rtx5080 -- --targets 8,16,24 --regimes phase_shift_mixed"
 )]
 struct Args {
     /// Number of ABBA-interleaved rounds (default: 4).
@@ -49,17 +53,49 @@ struct Args {
     regimes: Vec<String>,
 }
 
-fn main() {
+fn validate_args(args: &Args) -> Result<(), String> {
+    if args.rounds == 0 {
+        return Err("--rounds must be >= 1 (got 0)".to_string());
+    }
+    if !args.window_s.is_finite() || args.window_s <= 0.0 {
+        return Err(format!(
+            "--window-s must be a finite number > 0 (got {})",
+            args.window_s
+        ));
+    }
+    if !args.warmup_s.is_finite() || args.warmup_s < 0.0 {
+        return Err(format!(
+            "--warmup-s must be a finite number >= 0 (got {})",
+            args.warmup_s
+        ));
+    }
+    if args.targets.is_empty() || args.targets.iter().any(|&t| t <= 0) {
+        return Err("--targets must be non-empty with all values > 0".to_string());
+    }
+    if args.regimes.is_empty() {
+        return Err("--regimes must contain at least one regime".to_string());
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
     let args = Args::parse();
-    let regimes = args
+    if let Err(msg) = validate_args(&args) {
+        eprintln!("Argument error: {msg}");
+        return ExitCode::from(2);
+    }
+    let regimes = match args
         .regimes
         .iter()
         .map(|s| BenchRegime::parse(s))
         .collect::<Result<Vec<_>, _>>()
-        .unwrap_or_else(|e| {
+    {
+        Ok(r) => r,
+        Err(e) => {
             eprintln!("Argument error: {e}");
-            std::process::exit(2);
-        });
+            return ExitCode::from(2);
+        }
+    };
 
     let cfg = BenchConfig {
         rounds: args.rounds,
@@ -72,11 +108,50 @@ fn main() {
         ..BenchConfig::default()
     };
 
-    let report = run_benchmark(&cfg).unwrap_or_else(|e| {
-        eprintln!("Benchmark failed: {e}");
-        std::process::exit(1);
-    });
+    let report = match run_benchmark(&cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Benchmark failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     print!("{}", format_benchmark_report(&report));
     println!("\nSaved full JSON results to: {}", args.output.display());
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_and_validate_defaults() {
+        let args = Args::try_parse_from(["bench_rtx5080"]).unwrap();
+        assert_eq!(args.rounds, 4);
+        assert!(validate_args(&args).is_ok());
+
+        let bad_rounds = Args::try_parse_from(["bench_rtx5080", "--rounds", "0"]).unwrap();
+        assert!(validate_args(&bad_rounds).is_err());
+
+        let bad_targets = Args::try_parse_from(["bench_rtx5080", "--targets", "0,8"]).unwrap();
+        assert!(validate_args(&bad_targets).is_err());
+
+        let bad_win = Args::try_parse_from(["bench_rtx5080", "--window-s=-1.0"]).unwrap();
+        assert!(validate_args(&bad_win).is_err());
+
+        let bad_warm = Args::try_parse_from(["bench_rtx5080", "--warmup-s=-0.5"]).unwrap();
+        assert!(validate_args(&bad_warm).is_err());
+
+        assert!(validate_args(&Args {
+            targets: vec![],
+            ..Args::try_parse_from(["bench_rtx5080"]).unwrap()
+        })
+        .is_err());
+        assert!(validate_args(&Args {
+            regimes: vec![],
+            ..Args::try_parse_from(["bench_rtx5080"]).unwrap()
+        })
+        .is_err());
+    }
 }

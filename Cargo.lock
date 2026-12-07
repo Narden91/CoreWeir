@@ -156,7 +156,6 @@ dependencies = [
  "clap",
  "coreweir",
  "microlp",
- "rand",
  "serde",
  "serde_json",
 ]

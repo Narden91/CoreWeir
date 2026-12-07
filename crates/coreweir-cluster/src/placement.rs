@@ -309,19 +309,46 @@ pub fn evaluate_placement(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::soh::{build_default_fleet, fit_default_risk_model};
+    use crate::soh::{throttle_slowdown, GpuFeatures};
+
+    fn fixture_gpu(gpu_id: usize, p7: f64, headroom_c: f64) -> GpuRecord {
+        GpuRecord {
+            gpu_id,
+            device_index: gpu_id as u32,
+            pci_bus_id: format!("00000000:{:02x}:00.0", gpu_id + 1),
+            node: gpu_id / 8,
+            slot: gpu_id % 8,
+            name: format!("Fixture-GPU-{gpu_id}"),
+            soh_source: "caller_provided",
+            features: GpuFeatures {
+                thermal_margin_norm: headroom_c / 30.0,
+                util_load: 0.5,
+                ecc_or_replay_log: 0.0,
+                throttle_events: 0.0,
+                clock_health_ratio: 1.0,
+            },
+            p7,
+            soh: 100.0 * (1.0 - p7),
+            slowdown: throttle_slowdown(headroom_c),
+        }
+    }
 
     #[test]
     fn placement_bounds_and_min_waste_dominance() {
-        let risk = fit_default_risk_model().unwrap();
-        let fleet = build_default_fleet(&risk).unwrap();
+        let fleet: Vec<GpuRecord> = (0..16)
+            .map(|i| {
+                let p7 = 0.005 + (i as f64) * 0.004;
+                let headroom = if i == 0 { 0.5 } else { 18.0 };
+                fixture_gpu(i, p7, headroom)
+            })
+            .collect();
 
         assert!(place_first_fit(&fleet, 0).is_err());
         assert!(place_first_fit(&fleet, fleet.len() + 1).is_err());
 
-        let crash_idx = place_min_crash_risk(&fleet, 64).unwrap();
+        let crash_idx = place_min_crash_risk(&fleet, 8).unwrap();
         let waste_idx =
-            place_min_waste(&fleet, 64, DEFAULT_CKPT_MIN, DEFAULT_RESTART_MIN).unwrap();
+            place_min_waste(&fleet, 8, DEFAULT_CKPT_MIN, DEFAULT_RESTART_MIN).unwrap();
 
         let crash_plan = evaluate_placement(
             &fleet,

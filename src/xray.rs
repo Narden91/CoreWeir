@@ -135,8 +135,6 @@ pub struct XrayReport {
     pub schema_version: String,
     /// CoreWeir crate version.
     pub coreweir_version: String,
-    /// Always `false` for physical GPU audits.
-    pub is_simulated: bool,
     /// CUDA driver version string (e.g. `"13.1"`).
     pub driver_version: String,
     /// `true` iff a dynamic cuBLAS shared library was discovered and loaded.
@@ -508,7 +506,7 @@ pub fn render_xray_svg(report: &XrayReport) -> String {
     } else {
         let _ = writeln!(
             out,
-            "  <text x=\"472\" y=\"376\" fill=\"#ef4444\" font-family=\"ui-monospace, SFMono-Regular, Menlo, monospace\" font-size=\"15\" font-weight=\"700\">Memory Triad: 0.0% SLA (shared L2/GDDR7)</text>"
+            "  <text x=\"472\" y=\"376\" fill=\"#ef4444\" font-family=\"ui-monospace, SFMono-Regular, Menlo, monospace\" font-size=\"15\" font-weight=\"700\">Memory Triad: skipped / unsupported</text>"
         );
         let _ = writeln!(
             out,
@@ -532,7 +530,7 @@ pub fn render_xray_svg(report: &XrayReport) -> String {
     );
     let _ = writeln!(
         out,
-        "  <text x=\"852\" y=\"502\" text-anchor=\"end\" fill=\"#6e7782\" font-family=\"ui-monospace, SFMono-Regular, Menlo, monospace\" font-size=\"11\">is_simulated=false</text>"
+        "  <text x=\"852\" y=\"502\" text-anchor=\"end\" fill=\"#6e7782\" font-family=\"ui-monospace, SFMono-Regular, Menlo, monospace\" font-size=\"11\">source=live_cuda_nvml</text>"
     );
     let _ = writeln!(out, "</svg>");
     out
@@ -1177,9 +1175,9 @@ mod live {
             }
         }
 
-        let ew: EnergyWindow = sampler.stop()?;
         ctx.stream_synchronize(u_stream)?;
         ctx.stream_synchronize(b_stream)?;
+        let ew: EnergyWindow = sampler.stop()?;
 
         let mut uncompleted: Vec<f64> = Vec::new();
         if let Some((sched_s, _)) = in_flight {
@@ -1454,22 +1452,7 @@ mod live {
     }
 
     fn open_nvml_for_cuda(ctx: &DriverContext) -> Result<Arc<NvmlMonitor>> {
-        let target_pci = ctx.meta().pci_bus_id.trim().to_ascii_lowercase();
-        if !target_pci.is_empty() {
-            if let Ok(count) = NvmlMonitor::device_count() {
-                for idx in 0..count {
-                    if let Ok(mon) = NvmlMonitor::new(idx) {
-                        if mon
-                            .pci_bus_id()
-                            .is_some_and(|p| p.trim().to_ascii_lowercase() == target_pci)
-                        {
-                            return Ok(Arc::new(mon));
-                        }
-                    }
-                }
-            }
-        }
-        NvmlMonitor::new_shared(ctx.device_index().max(0) as u32)
+        NvmlMonitor::open_matching_pci(&ctx.meta().pci_bus_id, ctx.device_index())
     }
 
     /// Executes the non-destructive ~20-second zero-`nvcc` Silicon X-Ray audit.
@@ -1530,7 +1513,6 @@ mod live {
             return Ok(XrayReport {
                 schema_version: "1".to_string(),
                 coreweir_version: env!("CARGO_PKG_VERSION").to_string(),
-                is_simulated: false,
                 driver_version: driver.driver_version_string(),
                 cublas_loaded,
                 cublas_source,
@@ -1641,7 +1623,6 @@ mod live {
         Ok(XrayReport {
             schema_version: "1".to_string(),
             coreweir_version: env!("CARGO_PKG_VERSION").to_string(),
-            is_simulated: false,
             driver_version: driver.driver_version_string(),
             cublas_loaded,
             cublas_source,
@@ -1669,7 +1650,6 @@ mod tests {
         XrayReport {
             schema_version: "1".to_string(),
             coreweir_version: "0.4.0".to_string(),
-            is_simulated: false,
             driver_version: "13.1".to_string(),
             cublas_loaded: supports_green_ctx,
             cublas_source: supports_green_ctx.then(|| "pytorch:torch/lib/cublas64_12.dll".to_string()),
@@ -1804,7 +1784,8 @@ mod tests {
         let cap_only = sample_report(false);
         let cap_svg = render_xray_svg(&cap_only);
         assert!(cap_svg.contains("GREEN CONTEXTS UNSUPPORTED"));
-        assert!(cap_svg.contains("Memory Triad: 0.0% SLA (shared L2/GDDR7)"));
+        assert!(cap_svg.contains("Memory Triad: skipped / unsupported"));
+        assert!(cap_svg.contains("source=live_cuda_nvml"));
 
         assert_eq!(
             sanitize_cublas_source(

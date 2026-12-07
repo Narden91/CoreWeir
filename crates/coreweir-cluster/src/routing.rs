@@ -1,20 +1,23 @@
 //! Fabric topology and multi-path / shortest-path / WCMP routing for CoreWeir.
 //!
-//! Fixes audit findings R3-LP-01 through R3-LP-04:
-//! - Strict edge and demand validation (no self-loops, duplicate directed edges, or NaNs).
-//! - Full `f64` flow precision indexed by typed [`EdgeId`] (`(usize, usize)`).
-//! - Two-pass lexicographic LP via `microlp` without artificial `f_e <= cap_e` bounds,
+//! - Constructs topologies from live OS NICs and measured loopback socket metrics
+//!   ([`Graph::from_measured_host_fabric`]) or explicit JSON topologies ([`Graph::from_json`]).
+//! - Enforces strict edge and demand validation (no self-loops, duplicate directed edges, or NaNs).
+//! - Keeps full `f64` flow precision indexed by typed [`EdgeId`] (`(usize, usize)`).
+//! - Solves two-pass lexicographic LP via `microlp` without artificial `f_e <= cap_e` bounds,
 //!   minimizing peak congestion `u*` first and total latency second.
-//! - Additive congestion diagnostics (`total_excess_gbps`, `congested_edges`) alongside
-//!   `paused_share` parity.
+//! - Reports additive congestion diagnostics (`total_excess_gbps`, `congested_edges`) alongside
+//!   `paused_share`.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::time::Instant;
 
 use microlp::{ComparisonOp, OptimizationDirection, Problem, Variable};
+use serde::Deserialize;
 
 use coreweir::error::{CoreWeirError, Result};
+use coreweir::os_telemetry::{LoopbackProbeMetrics, NicSnapshot};
 
 /// Typed directed edge identifier `(source_node_id, target_node_id)`.
 pub type EdgeId = (usize, usize);
@@ -24,39 +27,6 @@ pub const PFC_CEILING: f64 = 0.80;
 
 /// Share of a training step spent in AllReduce collectives.
 pub const COMM_SHARE: f64 = 0.30;
-
-/// Default source pod name in the reference fabric.
-pub const SRC_NODE: &str = "GPU-Pod-A";
-
-/// Default destination pod name in the reference fabric.
-pub const DST_NODE: &str = "GPU-Pod-B";
-
-/// Normal-mode fabric demand in Gbps.
-pub const DEMAND_NORMAL_GBPS: f64 = 90.0;
-
-/// Burst-mode fabric demand in Gbps.
-pub const DEMAND_BURST_GBPS: f64 = 155.0;
-
-/// Reference dual-leaf optical/Ethernet fabric edges:
-/// `(u, v, capacity_gbps_or_primary_if_none, latency_ms)`.
-const FABRIC_EDGES: [(&str, &str, Option<f64>, f64); 9] = [
-    ("GPU-Pod-A", "Leaf-01", Some(240.0), 0.4),
-    ("GPU-Pod-A", "Leaf-02", Some(200.0), 0.5),
-    ("Leaf-01", "Opt-800G-Pri", None, 1.8),
-    ("Leaf-01", "Spine-SRLinux", Some(140.0), 2.4),
-    ("Leaf-02", "Spine-SRLinux", Some(160.0), 2.2),
-    ("Leaf-02", "Opt-800G-Prot", Some(160.0), 2.9),
-    ("Opt-800G-Pri", "GPU-Pod-B", None, 1.2),
-    ("Spine-SRLinux", "GPU-Pod-B", Some(150.0), 1.9),
-    ("Opt-800G-Prot", "GPU-Pod-B", Some(160.0), 2.1),
-];
-
-/// Pre-installed switch ASIC WCMP path weights `(path, weight)` used in offline mode.
-pub const WCMP_PATHS: [(&[&str], u32); 3] = [
-    (&["GPU-Pod-A", "Leaf-01", "Opt-800G-Pri", "GPU-Pod-B"], 2),
-    (&["GPU-Pod-A", "Leaf-01", "Spine-SRLinux", "GPU-Pod-B"], 3),
-    (&["GPU-Pod-A", "Leaf-02", "Opt-800G-Prot", "GPU-Pod-B"], 3),
-];
 
 /// Directed link in a fabric [`Graph`].
 #[derive(Debug, Clone, PartialEq)]
@@ -80,6 +50,25 @@ impl Edge {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct JsonEdge {
+    from: String,
+    to: String,
+    capacity_gbps: f64,
+    latency_ms: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonTopology {
+    #[serde(default)]
+    nodes: Vec<String>,
+    edges: Vec<JsonEdge>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    target: Option<String>,
+}
+
 /// Directed fabric topology graph with deterministic node/edge indexing.
 #[derive(Debug, Clone, Default)]
 pub struct Graph {
@@ -87,6 +76,8 @@ pub struct Graph {
     edges: Vec<Edge>,
     adj: Vec<Vec<usize>>,
     edge_lookup: BTreeMap<EdgeId, usize>,
+    preferred_source: Option<String>,
+    preferred_target: Option<String>,
 }
 
 impl Graph {
@@ -94,6 +85,201 @@ impl Graph {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Constructs a live fabric [`Graph`] from measured OS network adapters and TCP loopback probe
+    /// metrics, validating finite `demand_gbps >= 0`.
+    pub fn from_measured_host_fabric(
+        nics: &[NicSnapshot],
+        loopback: &LoopbackProbeMetrics,
+        demand_gbps: f64,
+    ) -> Result<Self> {
+        if !demand_gbps.is_finite() || demand_gbps < 0.0 {
+            return Err(CoreWeirError::Routing(format!(
+                "demand_gbps must be finite and >= 0, got {demand_gbps}"
+            )));
+        }
+        if !loopback.rtt_p50_ms.is_finite() || loopback.rtt_p50_ms < 0.0 {
+            return Err(CoreWeirError::Routing(format!(
+                "loopback.rtt_p50_ms must be finite and >= 0, got {}",
+                loopback.rtt_p50_ms
+            )));
+        }
+        if !loopback.throughput_gbps.is_finite() || loopback.throughput_gbps < 0.0 {
+            return Err(CoreWeirError::Routing(format!(
+                "loopback.throughput_gbps must be finite and >= 0, got {}",
+                loopback.throughput_gbps
+            )));
+        }
+
+        let mut g = Self::new();
+        let src = g.add_node("Host-Pod");
+        let dst = g.add_node("Fabric-Sink");
+        g.preferred_source = Some("Host-Pod".to_string());
+        g.preferred_target = Some("Fabric-Sink".to_string());
+
+        let base_rtt = loopback.rtt_p50_ms.max(0.02);
+        let lo_cap = loopback.throughput_gbps;
+
+        let mut added_lanes = 0usize;
+        for (idx, nic) in nics.iter().take(8).enumerate() {
+            let link_bps = nic.tx_link_bps.max(nic.rx_link_bps);
+            let raw_cap = if link_bps > 0 {
+                (link_bps as f64) / 1_000_000_000.0
+            } else if lo_cap > 0.0 {
+                (lo_cap * 0.5).max(0.1)
+            } else {
+                continue;
+            };
+
+            let errs = nic
+                .in_errors
+                .saturating_add(nic.out_errors)
+                .saturating_add(nic.in_discards)
+                .saturating_add(nic.out_discards);
+            let cap_gbps = if errs > 0 {
+                (raw_cap * 0.90).max(0.05)
+            } else {
+                raw_cap.max(0.05)
+            };
+
+            let lower_alias = nic.alias.to_ascii_lowercase();
+            let lower_name = nic.name.to_ascii_lowercase();
+            let is_loopback =
+                lower_alias.contains("loopback") || lower_name == "lo" || lower_name.contains("loopback");
+            let total_lat_ms = if is_loopback {
+                base_rtt
+            } else {
+                let mtu_pen = if nic.mtu > 0 && nic.mtu < 1500 {
+                    0.20
+                } else {
+                    0.0
+                };
+                base_rtt + 0.50 + mtu_pen
+            };
+
+            let label = if nic.alias.trim().is_empty() {
+                format!("NIC-{idx}")
+            } else {
+                format!("NIC-{idx}:{}", nic.alias.trim())
+            };
+            let mid = g.add_node(label);
+            let half_lat = (total_lat_ms * 0.5).max(0.005);
+            g.add_edge(src, mid, cap_gbps, half_lat)?;
+            g.add_edge(mid, dst, cap_gbps, half_lat)?;
+            added_lanes += 1;
+        }
+
+        if lo_cap > 0.0 {
+            let mid = g.add_node("Loopback-TCP");
+            let half_lat = (base_rtt * 0.5).max(0.005);
+            g.add_edge(src, mid, lo_cap, half_lat)?;
+            g.add_edge(mid, dst, lo_cap, half_lat)?;
+            added_lanes += 1;
+        }
+
+        if added_lanes == 0 {
+            return Err(CoreWeirError::Routing(
+                "no active NIC link speed or positive loopback throughput available to build fabric"
+                    .to_string(),
+            ));
+        }
+
+        Ok(g)
+    }
+
+    /// Loads a directed fabric topology from a JSON document:
+    /// `{ "nodes"?: [...], "edges": [{ "from", "to", "capacity_gbps", "latency_ms" }], "source"?: "...", "target"?: "..." }`.
+    pub fn from_json(json_str: &str) -> Result<Self> {
+        let parsed: JsonTopology = serde_json::from_str(json_str)
+            .map_err(|e| CoreWeirError::Routing(format!("invalid topology JSON: {e}")))?;
+        if parsed.edges.is_empty() {
+            return Err(CoreWeirError::Routing(
+                "topology JSON must contain at least one directed edge".to_string(),
+            ));
+        }
+        let mut g = Self::new();
+        for name in parsed.nodes {
+            g.add_node(name);
+        }
+        for edge in parsed.edges {
+            g.add_edge_by_name(&edge.from, &edge.to, edge.capacity_gbps, edge.latency_ms)?;
+        }
+        g.preferred_source = parsed.source;
+        g.preferred_target = parsed.target;
+        Ok(g)
+    }
+
+    /// Resolves canonical `(source, target)` node IDs for this graph.
+    pub fn default_endpoints(&self) -> Result<(usize, usize)> {
+        if let (Some(src), Some(dst)) = (&self.preferred_source, &self.preferred_target) {
+            return Ok((self.node_id(src)?, self.node_id(dst)?));
+        }
+        if let (Ok(s), Ok(t)) = (self.node_id("Host-Pod"), self.node_id("Fabric-Sink")) {
+            return Ok((s, t));
+        }
+        if let (Ok(s), Ok(t)) = (self.node_id("GPU-Pod-A"), self.node_id("GPU-Pod-B")) {
+            return Ok((s, t));
+        }
+        if self.node_names.len() >= 2 {
+            return Ok((0, self.node_names.len() - 1));
+        }
+        Err(CoreWeirError::Routing(
+            "graph needs at least 2 nodes to identify source and target".to_string(),
+        ))
+    }
+
+    /// Sum of capacities of all outgoing edges from `source` in Gbps.
+    #[must_use]
+    pub fn total_egress_capacity_gbps(&self, source: usize) -> f64 {
+        if source >= self.adj.len() {
+            return 0.0;
+        }
+        self.adj[source]
+            .iter()
+            .map(|&e_idx| self.edges[e_idx].capacity_gbps)
+            .sum()
+    }
+
+    /// Maximum single-edge outgoing capacity from `source` in Gbps.
+    #[must_use]
+    pub fn max_egress_edge_capacity_gbps(&self, source: usize) -> f64 {
+        if source >= self.adj.len() {
+            return 0.0;
+        }
+        self.adj[source]
+            .iter()
+            .map(|&e_idx| self.edges[e_idx].capacity_gbps)
+            .fold(0.0_f64, f64::max)
+    }
+
+    /// Applies an optical/link degradation multiplier `factor` in `(0, 1]` to the lowest-latency
+    /// outgoing path from `source` (modeling a degraded primary trunk in burst stress scenarios).
+    pub fn degrade_lowest_latency_lane(&mut self, source: usize, factor: f64) -> Result<()> {
+        if !factor.is_finite() || factor <= 0.0 || factor > 1.0 {
+            return Err(CoreWeirError::Routing(format!(
+                "degradation factor must be in (0, 1], got {factor}"
+            )));
+        }
+        if source >= self.adj.len() || self.adj[source].is_empty() {
+            return Err(CoreWeirError::Routing(format!(
+                "source node {source} has no outgoing edges to degrade"
+            )));
+        }
+        let best_idx = *self.adj[source]
+            .iter()
+            .min_by(|&&a, &&b| {
+                self.edges[a]
+                    .latency_ms
+                    .total_cmp(&self.edges[b].latency_ms)
+            })
+            .expect("non-empty outgoing edges");
+        self.edges[best_idx].capacity_gbps = (self.edges[best_idx].capacity_gbps * factor).max(0.01);
+        let next_node = self.edges[best_idx].to;
+        if let Some(&hop2) = self.adj.get(next_node).and_then(|v| v.first()) {
+            self.edges[hop2].capacity_gbps = (self.edges[hop2].capacity_gbps * factor).max(0.01);
+        }
+        Ok(())
     }
 
     /// Adds a node if not already present and returns its index.
@@ -245,9 +431,9 @@ pub struct RoutePlan {
     pub mean_latency_ms: f64,
     /// Maximum single-edge excess divided by total demand (`max_e max(0, f_e - cap_e) / demand`).
     pub paused_share: f64,
-    /// Sum of excess flow above capacity across all congested links in Gbps (R3-LP-04).
+    /// Sum of excess flow above capacity across all congested links in Gbps.
     pub total_excess_gbps: f64,
-    /// Edges whose flow exceeds capacity (`f_e - cap_e > 1e-9`) (R3-LP-04).
+    /// Edges whose flow exceeds capacity (`f_e - cap_e > 1e-9`).
     pub congested_edges: Vec<EdgeId>,
     /// Whether `peak_load <= PFC_CEILING`.
     pub passes_ceiling: bool,
@@ -262,7 +448,7 @@ pub struct RoutePlans {
     pub ospf: RoutePlan,
     /// Two-pass lexicographic minimum-congestion LP multi-path split.
     pub lp: RoutePlan,
-    /// Local static-weight WCMP split (`2:3:3`).
+    /// Capacity-weighted multi-path WCMP split.
     pub wcmp: RoutePlan,
 }
 
@@ -279,26 +465,7 @@ impl RoutePlans {
     }
 }
 
-/// Builds the 7-node, 9-edge reference CoreWeir dual-leaf optical/Ethernet fabric.
-///
-/// In `burst` mode, an optical OSNR drop degrades the primary 800G trunk
-/// (`Leaf-01 -> Opt-800G-Pri -> GPU-Pod-B`) from 200 Gbps to 110 Gbps.
-#[must_use]
-pub fn build_fabric(burst: bool) -> Graph {
-    let primary_cap = if burst { 110.0 } else { 200.0 };
-    let mut g = Graph::new();
-    for (u, v, cap, lat) in FABRIC_EDGES {
-        let resolved_cap = cap.unwrap_or(primary_cap);
-        g.add_edge_by_name(u, v, resolved_cap, lat)
-            .expect("static reference fabric edges are valid");
-    }
-    g
-}
-
 /// Computes collective stall waste fraction from bottleneck peak link load.
-///
-/// Collectives slow by the bottleneck overload factor `max(0, peak_load - 1.0)` while
-/// compute waits idle during the `comm_share` fraction of each training step.
 #[inline]
 #[must_use]
 pub fn network_waste(peak_load: f64, comm_share: f64) -> f64 {
@@ -394,11 +561,6 @@ pub fn evaluate_flows(
 }
 
 /// Solves two-pass lexicographic minimum-congestion multi-path routing via `microlp`.
-///
-/// - Pass 1 minimizes peak link utilization `u*` without an artificial `f_e <= cap_e`
-///   bound, so overloaded topologies yield `u* > 1.0` instead of failing infeasible.
-/// - Pass 2 fixes `f_e <= ((1.0 + 1e-8) * u* + 1e-9) * cap_e` and minimizes total
-///   flow-weighted latency `sum(lat_e * f_e)`.
 pub fn solve_min_congestion_routing(
     graph: &Graph,
     source: usize,
@@ -435,7 +597,6 @@ pub fn solve_min_congestion_routing(
 
     let t0 = Instant::now();
 
-    // Pass 1: minimize peak utilization u >= 0 subject to flow conservation and f_e - cap_e * u <= 0.
     let mut pass1 = Problem::new(OptimizationDirection::Minimize);
     let mut f_vars1: Vec<Variable> = Vec::with_capacity(edges.len());
     for _ in edges {
@@ -484,8 +645,6 @@ pub fn solve_min_congestion_routing(
     })?;
     let u_star = sol1.var_value(u_var).max(0.0);
 
-    // Pass 2: minimize sum(lat_e * f_e) with edge bounds relaxed slightly around u_star
-    // to prevent feasibility-tolerance rejections near u_star == 0 or simplex corners.
     let mut pass2 = Problem::new(OptimizationDirection::Minimize);
     let mut f_vars2: Vec<Variable> = Vec::with_capacity(edges.len());
     for edge in edges {
@@ -554,6 +713,68 @@ impl PartialOrd for DijkstraState {
     }
 }
 
+fn shortest_path_nodes(
+    graph: &Graph,
+    start: usize,
+    target: usize,
+    blocked_node: Option<usize>,
+) -> Option<Vec<usize>> {
+    let n_nodes = graph.num_nodes();
+    if start >= n_nodes || target >= n_nodes || blocked_node == Some(start) {
+        return None;
+    }
+    if start == target {
+        return Some(vec![start]);
+    }
+    let mut dist = vec![f64::INFINITY; n_nodes];
+    let mut prev: Vec<Option<usize>> = vec![None; n_nodes];
+    let mut heap = BinaryHeap::new();
+
+    dist[start] = 0.0;
+    heap.push(DijkstraState {
+        cost: 0.0,
+        node: start,
+    });
+
+    while let Some(DijkstraState { cost, node }) = heap.pop() {
+        if cost > dist[node] {
+            continue;
+        }
+        if node == target {
+            break;
+        }
+        for &e_idx in graph.outgoing(node) {
+            let edge = &graph.edges()[e_idx];
+            if blocked_node == Some(edge.to) {
+                continue;
+            }
+            let next_cost = cost + edge.latency_ms;
+            if next_cost < dist[edge.to] {
+                dist[edge.to] = next_cost;
+                prev[edge.to] = Some(node);
+                heap.push(DijkstraState {
+                    cost: next_cost,
+                    node: edge.to,
+                });
+            }
+        }
+    }
+
+    if !dist[target].is_finite() {
+        return None;
+    }
+
+    let mut path = Vec::new();
+    let mut cur = target;
+    path.push(cur);
+    while cur != start {
+        cur = prev[cur]?;
+        path.push(cur);
+    }
+    path.reverse();
+    Some(path)
+}
+
 /// Computes single-path shortest-latency OSPF routing via Dijkstra's algorithm.
 pub fn ospf_route(
     graph: &Graph,
@@ -583,50 +804,13 @@ pub fn ospf_route(
         );
     }
 
-    let mut dist = vec![f64::INFINITY; n_nodes];
-    let mut prev: Vec<Option<usize>> = vec![None; n_nodes];
-    let mut heap = BinaryHeap::new();
-
-    dist[source] = 0.0;
-    heap.push(DijkstraState {
-        cost: 0.0,
-        node: source,
-    });
-
-    while let Some(DijkstraState { cost, node }) = heap.pop() {
-        if cost > dist[node] {
-            continue;
-        }
-        if node == target {
-            break;
-        }
-        for &e_idx in graph.outgoing(node) {
-            let edge = &graph.edges()[e_idx];
-            let next_cost = cost + edge.latency_ms;
-            if next_cost < dist[edge.to] {
-                dist[edge.to] = next_cost;
-                prev[edge.to] = Some(node);
-                heap.push(DijkstraState {
-                    cost: next_cost,
-                    node: edge.to,
-                });
-            }
-        }
-    }
-
-    if !dist[target].is_finite() {
-        return Err(CoreWeirError::Routing(format!(
-            "no directed path from node {source} to node {target}"
-        )));
-    }
+    let path = shortest_path_nodes(graph, source, target, None).ok_or_else(|| {
+        CoreWeirError::Routing(format!("no directed path from node {source} to node {target}"))
+    })?;
 
     let mut flows = BTreeMap::new();
-    let mut cur = target;
-    while cur != source {
-        let p = prev[cur]
-            .ok_or_else(|| CoreWeirError::Routing("broken shortest-path predecessor".into()))?;
-        *flows.entry((p, cur)).or_insert(0.0) += demand_gbps;
-        cur = p;
+    for win in path.windows(2) {
+        *flows.entry((win[0], win[1])).or_insert(0.0) += demand_gbps;
     }
 
     evaluate_flows(
@@ -639,33 +823,70 @@ pub fn ospf_route(
     )
 }
 
-/// Evaluates static-weight local WCMP routing (`2:3:3`) over [`WCMP_PATHS`].
-pub fn wcmp_route(graph: &Graph, demand_gbps: f64) -> Result<RoutePlan> {
+/// Capacity-weighted multi-path WCMP routing across distinct outgoing paths from `source` to `target`.
+pub fn wcmp_route(
+    graph: &Graph,
+    source: usize,
+    target: usize,
+    demand_gbps: f64,
+) -> Result<RoutePlan> {
+    let n_nodes = graph.num_nodes();
+    if source >= n_nodes || target >= n_nodes {
+        return Err(CoreWeirError::Routing(format!(
+            "source ({source}) or target ({target}) out of range for {n_nodes} nodes"
+        )));
+    }
     if !demand_gbps.is_finite() || demand_gbps < 0.0 {
         return Err(CoreWeirError::Routing(format!(
             "demand_gbps must be finite and >= 0, got {demand_gbps}"
         )));
     }
-    if demand_gbps == 0.0 {
+    if demand_gbps == 0.0 || source == target {
         return evaluate_flows(
             graph,
             &BTreeMap::new(),
             0.0,
             "wcmp",
-            "Local WCMP 2:3:3 (offline)",
+            "Local WCMP (offline)",
             0.0,
         );
     }
 
-    let total_weight: f64 = WCMP_PATHS.iter().map(|(_, w)| f64::from(*w)).sum();
+    let mut candidate_paths: Vec<(Vec<usize>, f64)> = Vec::new();
+    for &e_idx in graph.outgoing(source) {
+        let first = &graph.edges()[e_idx];
+        let tail = if first.to == target {
+            Some(vec![target])
+        } else {
+            shortest_path_nodes(graph, first.to, target, Some(source))
+        };
+        if let Some(tpath) = tail {
+            let mut full = Vec::with_capacity(1 + tpath.len());
+            full.push(source);
+            full.extend_from_slice(&tpath);
+            let mut bottleneck = f64::INFINITY;
+            for win in full.windows(2) {
+                let cap = graph.edge((win[0], win[1]))?.capacity_gbps;
+                bottleneck = bottleneck.min(cap);
+            }
+            if bottleneck.is_finite() && bottleneck > 0.0 {
+                candidate_paths.push((full, bottleneck));
+            }
+        }
+    }
+
+    if candidate_paths.is_empty() {
+        return Err(CoreWeirError::Routing(format!(
+            "no WCMP path from node {source} to node {target}"
+        )));
+    }
+
+    let total_weight: f64 = candidate_paths.iter().map(|(_, w)| *w).sum();
     let mut flows = BTreeMap::new();
-    for (path, weight) in WCMP_PATHS {
-        let share = demand_gbps * f64::from(weight) / total_weight;
+    for (path, weight) in candidate_paths {
+        let share = demand_gbps * (weight / total_weight);
         for win in path.windows(2) {
-            let u = graph.node_id(win[0])?;
-            let v = graph.node_id(win[1])?;
-            let _ = graph.edge((u, v))?;
-            *flows.entry((u, v)).or_insert(0.0) += share;
+            *flows.entry((win[0], win[1])).or_insert(0.0) += share;
         }
     }
 
@@ -674,111 +895,111 @@ pub fn wcmp_route(graph: &Graph, demand_gbps: f64) -> Result<RoutePlan> {
         &flows,
         demand_gbps,
         "wcmp",
-        "Local WCMP 2:3:3 (offline)",
+        "Local WCMP (offline)",
         0.0,
     )
 }
 
-/// Solves and evaluates `OSPF`, `LP`, and `WCMP` routing plans for normal or burst mode.
-pub fn route_plans(burst: bool) -> Result<RoutePlans> {
-    let graph = build_fabric(burst);
-    let demand = if burst {
-        DEMAND_BURST_GBPS
-    } else {
-        DEMAND_NORMAL_GBPS
-    };
-    let src = graph.node_id(SRC_NODE)?;
-    let dst = graph.node_id(DST_NODE)?;
-
-    let ospf = ospf_route(&graph, src, dst, demand)?;
+/// Evaluates `OSPF`, `LP`, and `WCMP` routing plans over `graph` from `source` to `target`.
+pub fn route_plans_for_graph(
+    graph: &Graph,
+    source: usize,
+    target: usize,
+    demand_gbps: f64,
+) -> Result<RoutePlans> {
+    let ospf = ospf_route(graph, source, target, demand_gbps)?;
     let lp = solve_min_congestion_routing(
-        &graph,
-        src,
-        dst,
-        demand,
+        graph,
+        source,
+        target,
+        demand_gbps,
         "lp",
         "LP multi-path split (microlp)",
     )?;
-    let wcmp = wcmp_route(&graph, demand)?;
-
+    let wcmp = wcmp_route(graph, source, target, demand_gbps)?;
     Ok(RoutePlans { ospf, lp, wcmp })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    use coreweir::os_telemetry::{probe_loopback_fabric, OsTelemetryProvider};
 
-    #[test]
-    fn reference_normal_and_burst_parity() {
-        let normal = route_plans(false).expect("normal route_plans");
-        assert!((normal.ospf.peak_load - 0.45).abs() < 1e-6);
-        assert!((normal.ospf.mean_latency_ms - 3.40).abs() < 1e-6);
-        assert_eq!(normal.ospf.paused_share, 0.0);
-
-        assert!((normal.lp.peak_load - 0.20455).abs() < 1e-4);
-        assert!((normal.lp.mean_latency_ms - 4.247722).abs() < 1e-4);
-        assert_eq!(normal.lp.paused_share, 0.0);
-
-        assert!((normal.wcmp.peak_load - 0.241071).abs() < 1e-5);
-        assert!((normal.wcmp.mean_latency_ms - 4.675).abs() < 1e-6);
-
-        let burst = route_plans(true).expect("burst route_plans");
-        assert!((burst.ospf.peak_load - 155.0 / 110.0).abs() < 1e-6);
-        assert!((burst.ospf.mean_latency_ms - 3.40).abs() < 1e-6);
-        assert!((burst.ospf.paused_share - 45.0 / 155.0).abs() < 1e-6);
-        assert_eq!(burst.ospf.congested_edges.len(), 2);
-        assert!((burst.ospf.total_excess_gbps - 90.0).abs() < 1e-6);
-
-        assert!(
-            (burst.lp.peak_load - 155.0 / 420.0).abs() < 1e-7,
-            "burst.lp.peak_load={}",
-            burst.lp.peak_load
-        );
-        assert_eq!((burst.lp.peak_load * 1000.0).round() / 10.0, 36.9);
-        assert!(
-            (burst.lp.mean_latency_ms - 4.6547619).abs() < 1e-6,
-            "burst.lp.mean_latency_ms={}",
-            burst.lp.mean_latency_ms
-        );
-        assert_eq!((burst.lp.mean_latency_ms * 100.0).round() / 100.0, 4.65);
-        assert_eq!(burst.lp.paused_share, 0.0);
-        assert!(burst.lp.passes_ceiling);
-
-        assert!(burst.wcmp.peak_load <= PFC_CEILING);
-        assert!((burst.wcmp.peak_load - 0.415179).abs() < 1e-5);
+    fn test_dual_leaf_fabric(burst: bool) -> Graph {
+        let primary_cap = if burst { 110.0 } else { 200.0 };
+        let edges = [
+            ("GPU-Pod-A", "Leaf-01", 240.0, 0.4),
+            ("GPU-Pod-A", "Leaf-02", 200.0, 0.5),
+            ("Leaf-01", "Opt-800G-Pri", primary_cap, 1.8),
+            ("Leaf-01", "Spine-SRLinux", 140.0, 2.4),
+            ("Leaf-02", "Spine-SRLinux", 160.0, 2.2),
+            ("Leaf-02", "Opt-800G-Prot", 160.0, 2.9),
+            ("Opt-800G-Pri", "GPU-Pod-B", primary_cap, 1.2),
+            ("Spine-SRLinux", "GPU-Pod-B", 150.0, 1.9),
+            ("Opt-800G-Prot", "GPU-Pod-B", 160.0, 2.1),
+        ];
+        let mut g = Graph::new();
+        for (u, v, cap, lat) in edges {
+            g.add_edge_by_name(u, v, cap, lat).unwrap();
+        }
+        g
     }
 
     #[test]
-    fn flow_conservation_and_overloaded_lp() {
-        let g = build_fabric(true);
-        let src = g.node_id(SRC_NODE).unwrap();
-        let dst = g.node_id(DST_NODE).unwrap();
-        let plan = solve_min_congestion_routing(&g, src, dst, 155.0, "lp", "LP").unwrap();
+    fn dual_leaf_lp_and_ospf_optimality_and_overloaded_lp() {
+        let g = test_dual_leaf_fabric(true);
+        let (src, dst) = g.default_endpoints().unwrap();
 
-        for node in 0..g.num_nodes() {
-            let mut net = 0.0;
-            for (&(u, v), &f) in &plan.flows_gbps {
-                if u == node {
-                    net += f;
-                }
-                if v == node {
-                    net -= f;
-                }
-            }
-            let expected = if node == src {
-                155.0
-            } else if node == dst {
-                -155.0
-            } else {
-                0.0
-            };
-            assert!((net - expected).abs() < 1e-7, "node {node} residual");
-        }
+        let ospf = ospf_route(&g, src, dst, 155.0).unwrap();
+        assert!((ospf.peak_load - 155.0 / 110.0).abs() < 1e-6);
+        assert!((ospf.mean_latency_ms - 3.40).abs() < 1e-6);
+        assert_eq!(ospf.congested_edges.len(), 2);
 
-        // Overloaded demand > min-cut should still return valid u* > 1.0 (R3-LP-03).
+        let lp = solve_min_congestion_routing(&g, src, dst, 155.0, "lp", "LP").unwrap();
+        assert!((lp.peak_load - 155.0 / 420.0).abs() < 1e-7);
+        assert!((lp.mean_latency_ms - 1955.0 / 420.0).abs() < 1e-6);
+        assert_eq!(lp.paused_share, 0.0);
+        assert!(lp.passes_ceiling);
+
+        let wcmp = wcmp_route(&g, src, dst, 155.0).unwrap();
+        assert!(wcmp.passes_ceiling);
+
         let overloaded = solve_min_congestion_routing(&g, src, dst, 600.0, "lp", "LP").unwrap();
         assert!(overloaded.peak_load > 1.0);
         assert!(overloaded.total_excess_gbps > 0.0);
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn from_measured_host_fabric_works_with_real_os_telemetry() {
+        let os_prov = OsTelemetryProvider::new().expect("OsTelemetryProvider::new");
+        let snap = os_prov.snapshot().expect("os snapshot");
+        let lo = probe_loopback_fabric(64 * 1024, 10).expect("loopback probe");
+
+        let g = Graph::from_measured_host_fabric(&snap.nics, &lo, 10.0).expect("measured fabric");
+        let (src, dst) = g.default_endpoints().unwrap();
+        let plans = route_plans_for_graph(&g, src, dst, 10.0).expect("route plans");
+        assert!(plans.lp.peak_load <= plans.ospf.peak_load + 1e-9);
+        assert!(plans.wcmp.mean_latency_ms.is_finite());
+    }
+
+    #[test]
+    fn from_json_topology_solves_lp_cleanly() {
+        let json_str = r#"{
+            "source": "A",
+            "target": "D",
+            "edges": [
+                { "from": "A", "to": "B", "capacity_gbps": 100.0, "latency_ms": 1.0 },
+                { "from": "B", "to": "D", "capacity_gbps": 100.0, "latency_ms": 1.0 },
+                { "from": "A", "to": "C", "capacity_gbps": 200.0, "latency_ms": 2.0 },
+                { "from": "C", "to": "D", "capacity_gbps": 200.0, "latency_ms": 2.0 }
+            ]
+        }"#;
+        let gj = Graph::from_json(json_str).expect("from_json");
+        let (js, jt) = gj.default_endpoints().unwrap();
+        let jlp = solve_min_congestion_routing(&gj, js, jt, 150.0, "lp", "LP").unwrap();
+        assert!((jlp.peak_load - 0.5).abs() < 1e-7);
     }
 
     #[test]

@@ -1,9 +1,10 @@
 //! Yearly site energy, water, and cost impact plus Nokia EDA dry-run transaction payload.
 //!
-//! Fixes audit findings R3-ML-04 and R3-ML-05:
 //! - Accepts cached burst [`RoutePlans`] in [`site_impact`] instead of re-solving the LP.
+//! - Grounds `kw_per_gpu` in live NVML board power via [`SiteAssumptions::from_measured_node`]
+//!   when available and marks analytical reference-site scaling (`is_reference_projection`,
+//!   `reference_gpus`, `measured_kw_per_gpu`).
 //! - Reports both additive annual waste and annualized multiplicative effective time loss.
-//! - Derives [`EdaPayload`] cleanly with `serde::Serialize` / `serde_json`.
 
 use std::collections::BTreeMap;
 
@@ -20,10 +21,12 @@ pub const HOURS_PER_YEAR: f64 = 8760.0;
 /// Site-level power, cooling, tariff, and burst duty-cycle assumptions.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct SiteAssumptions {
-    /// Total fleet GPUs at the site (default `1024`, ~1 MW).
+    /// Total fleet GPUs at the reference site (default `1024`).
     pub gpus: usize,
-    /// All-in site IT + facility power per GPU in kW (default `0.98`).
+    /// All-in site IT + facility power per GPU in kW (default `0.98`, or NVML-measured when set).
     pub kw_per_gpu: f64,
+    /// Measured per-GPU kW grounded in live NVML power (`None` when using analytical default).
+    pub measured_kw_per_gpu: Option<f64>,
     /// Water Usage Effectiveness in liters per kWh (default `1.5`).
     pub wue_l_per_kwh: f64,
     /// All-in GPU-hour economic value in EUR (default `2.2`).
@@ -41,12 +44,36 @@ impl Default for SiteAssumptions {
         Self {
             gpus: 1024,
             kw_per_gpu: 0.98,
+            measured_kw_per_gpu: None,
             wue_l_per_kwh: 1.5,
             eur_per_gpu_h: 2.2,
             burst_duty: 0.25,
             nordic_shift_share: 0.20,
             nordic_wue_l_per_kwh: 0.1,
         }
+    }
+}
+
+impl SiteAssumptions {
+    /// Grounds `kw_per_gpu` in live measured NVML GPU power (`measured_gpu_power_w * pue / 1000`)
+    /// when available, while tracking `measured_kw_per_gpu` explicitly.
+    #[must_use]
+    pub fn from_measured_node(
+        measured_gpu_power_w: Option<f64>,
+        pue: f64,
+        reference_gpus: usize,
+    ) -> Self {
+        let mut base = Self::default();
+        if reference_gpus > 0 {
+            base.gpus = reference_gpus;
+        }
+        let clean_pue = if pue.is_finite() && pue >= 1.0 { pue } else { 1.2 };
+        if let Some(pw) = measured_gpu_power_w.filter(|w| w.is_finite() && *w > 0.0) {
+            let kw = (pw * clean_pue) / 1000.0;
+            base.kw_per_gpu = kw;
+            base.measured_kw_per_gpu = Some(kw);
+        }
+        base
     }
 }
 
@@ -73,6 +100,12 @@ impl WasteBreakdown {
 /// Annualized site impact summary comparing `selected` against `baseline`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct SiteImpact {
+    /// `true` when scaled analytically to a reference site beyond local measured GPUs.
+    pub is_reference_projection: bool,
+    /// GPU count used for the site projection.
+    pub reference_gpus: usize,
+    /// Measured IT+PUE kW per GPU from NVML (`None` if projected from analytical default).
+    pub measured_kw_per_gpu: Option<f64>,
     /// Waste breakdown for the static baseline (`OSPF` + first-fit).
     pub parts_baseline: WasteBreakdown,
     /// Waste breakdown for the selected CoreWeir plan.
@@ -138,8 +171,7 @@ fn annualized_effective_time_loss(
         ))
     })?;
     let burst_stretch = network_waste(burst_route.peak_load, comm_share);
-    let normal_stretch = 0.0_f64;
-    let effective_net = 1.0 + site.burst_duty * burst_stretch + (1.0 - site.burst_duty) * normal_stretch;
+    let effective_net = 1.0 + site.burst_duty * burst_stretch;
     let loss = 1.0
         - (1.0 - check.placement.rollback_share).max(0.0)
             / (check.placement.straggler_slowdown * effective_net);
@@ -168,6 +200,9 @@ pub fn site_impact(
     let nordic_kwh = site_kwh * site.nordic_shift_share;
 
     Ok(SiteImpact {
+        is_reference_projection: site.gpus > run.selected.placement.gpu_idx.len().max(1),
+        reference_gpus: site.gpus,
+        measured_kw_per_gpu: site.measured_kw_per_gpu,
         parts_baseline,
         parts_new,
         baseline_waste,
@@ -255,27 +290,79 @@ pub fn eda_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routing::{build_fabric, route_plans, COMM_SHARE};
-    use crate::soh::{build_default_fleet, fit_default_risk_model};
+    use crate::routing::{route_plans_for_graph, COMM_SHARE};
+    use crate::soh::{throttle_slowdown, GpuFeatures};
     use crate::twin::run_controller;
 
-    #[test]
-    fn site_impact_and_eda_payload_succeed() {
-        let risk = fit_default_risk_model().unwrap();
-        let fleet = build_default_fleet(&risk).unwrap();
-        let burst_routes = route_plans(true).unwrap();
-        let run = run_controller(&fleet, true, false, 64, 0.35, 60.0, COMM_SHARE).unwrap();
-        let impact = site_impact(&run, &burst_routes, &SiteAssumptions::default()).unwrap();
+    fn fixture_gpu(gpu_id: usize, p7: f64, headroom_c: f64) -> GpuRecord {
+        GpuRecord {
+            gpu_id,
+            device_index: gpu_id as u32,
+            pci_bus_id: format!("00000000:{:02x}:00.0", gpu_id + 1),
+            node: gpu_id / 8,
+            slot: gpu_id % 8,
+            name: format!("Fixture-GPU-{gpu_id}"),
+            soh_source: "caller_provided",
+            features: GpuFeatures {
+                thermal_margin_norm: headroom_c / 30.0,
+                util_load: 0.5,
+                ecc_or_replay_log: 0.0,
+                throttle_events: 0.0,
+                clock_health_ratio: 1.0,
+            },
+            p7,
+            soh: 100.0 * (1.0 - p7),
+            slowdown: throttle_slowdown(headroom_c),
+        }
+    }
 
+    fn test_fabric() -> Graph {
+        let mut g = Graph::new();
+        g.add_edge_by_name("GPU-Pod-A", "Leaf-01", 240.0, 0.4).unwrap();
+        g.add_edge_by_name("GPU-Pod-A", "Leaf-02", 200.0, 0.5).unwrap();
+        g.add_edge_by_name("Leaf-01", "Opt-800G-Pri", 110.0, 1.8).unwrap();
+        g.add_edge_by_name("Leaf-01", "Spine-SRLinux", 140.0, 2.4).unwrap();
+        g.add_edge_by_name("Leaf-02", "Spine-SRLinux", 160.0, 2.2).unwrap();
+        g.add_edge_by_name("Leaf-02", "Opt-800G-Prot", 160.0, 2.9).unwrap();
+        g.add_edge_by_name("Opt-800G-Pri", "GPU-Pod-B", 110.0, 1.2).unwrap();
+        g.add_edge_by_name("Spine-SRLinux", "GPU-Pod-B", 150.0, 1.9).unwrap();
+        g.add_edge_by_name("Opt-800G-Prot", "GPU-Pod-B", 160.0, 2.1).unwrap();
+        g
+    }
+
+    #[test]
+    fn site_impact_measured_assumptions_and_eda_payload_succeed() {
+        let g = test_fabric();
+        let (src, dst) = g.default_endpoints().unwrap();
+        let fleet: Vec<GpuRecord> = (0..16)
+            .map(|i| {
+                if i < 4 {
+                    fixture_gpu(i, 0.25, 0.5)
+                } else {
+                    fixture_gpu(i, 0.004, 22.0)
+                }
+            })
+            .collect();
+
+        let burst_routes = route_plans_for_graph(&g, src, dst, 155.0).unwrap();
+        let run = run_controller(&g, src, dst, 155.0, &fleet, true, false, 8, 0.35, 60.0, COMM_SHARE)
+            .unwrap();
+        let site = SiteAssumptions::from_measured_node(Some(55.0), 1.2, 1024);
+        assert_eq!(site.measured_kw_per_gpu, Some(0.066));
+        assert!((site.kw_per_gpu - 0.066).abs() < 1e-12);
+
+        let impact = site_impact(&run, &burst_routes, &site).unwrap();
+        assert!(impact.is_reference_projection);
+        assert_eq!(impact.reference_gpus, 1024);
+        assert_eq!(impact.measured_kw_per_gpu, Some(0.066));
         assert!(impact.saved_share > 0.0);
         assert!(impact.new_waste <= impact.baseline_waste);
         assert!(impact.saved_mwh > 0.0);
         assert!(impact.saved_eur > 0.0);
 
-        let g = build_fabric(true);
         let payload = eda_payload(&run, &g, &fleet).unwrap();
         assert!(payload.dry_run_verified);
-        assert_eq!(payload.training_gpus.len(), 64);
+        assert_eq!(payload.training_gpus.len(), 8);
         let json = payload.to_json_pretty().unwrap();
         assert!(json.contains("coreweir"));
     }

@@ -1,55 +1,44 @@
 //! Full 4-tier closed-loop hierarchical controller coupling Site (`L3`), Cluster (`L2`),
-//! Multi-GPU Node (`L1`), and Silicon Roofline (`L0`) optimization.
+//! Multi-GPU Node (`L1`), and Silicon Roofline (`L0`) optimization over live hardware & OS telemetry.
 //!
 //! ### Timescale & Safety Architecture
-//! - **Tier 3 — [`SitePolicy`] (`L3`):** Maps facility [`SiteAssumptions`] (power, WUE cooling
-//!   intensity, Nordic hydro batch-shift capacity) and upward [`ClusterTelemetrySummary`] into a
-//!   site-wide [`SiteBudget`].
-//! - **Tier 2 — [`ClusterCoordinator`] (`L2`):** Bridges live per-GPU [`GpuSnapshot`] readings
-//!   into heuristic [`GpuRecord`] health proxies via [`live_snapshot_to_gpu_record_smoothed`],
-//!   solves $O(N^2)$ joint crash+straggler placement ([`place_min_waste`]) and two-pass
-//!   lexicographic minimum-congestion routing ([`solve_min_congestion_routing`]), and gates
-//!   every candidate through [`verify_plan`]. Cleanly enters autonomous `WCMP` + local-SoH
-//!   fallback (`offline_fallback = true`) when the controller link is offline, and surfaces
-//!   any rejected cycle explicitly via `Err(CoreWeirError::SafetyTwin)` (`twin_rejections`).
-//! - **Tier 1 — [`NodeSupervisor`] (`L1`):** Supervises $M \ge 1$ GPUs on a node (each paired
-//!   with a [`GpuPartitionBackend`] and an `L0` [`RooflineEtaController`]), conserves total
-//!   node-level offered urgent and background load across healthy siblings, deduplicates hardware
-//!   power-cap writes, and refuses simulated steps on non-simulated backends.
+//! - **Tier 3 — [`SitePolicy`] (`L3`):** Maps facility [`SiteAssumptions`] (grounded in measured
+//!   NVML power when available) and upward [`ClusterTelemetrySummary`] into a site-wide [`SiteBudget`].
+//! - **Tier 2 — [`ClusterCoordinator`] (`L2`):** Converts live [`GpuSnapshot`],
+//!   [`DeviceCapabilities`], and [`OsHostSnapshot`] readings into [`GpuRecord`]s via
+//!   [`GpuRecord::from_measured_telemetry_with_model`], solves $O(N^2)$ joint crash+straggler
+//!   placement ([`place_min_waste`]) and two-pass lexicographic minimum-congestion routing
+//!   ([`solve_min_congestion_routing`]) over [`Graph::from_measured_host_fabric`], and gates
+//!   every candidate through [`verify_plan`].
+//! - **Tier 1 — [`NodeSupervisor`] (`L1`):** Supervises $M \ge 1$ live [`GpuPartitionBackend`]
+//!   slots (each paired with an `L0` [`RooflineEtaController`]), enforces real measured energy/power
+//!   inputs (returning `Err` if absent), deduplicates hardware power-cap writes clamped to
+//!   `TelemetryProvider::power_limit_bounds_w`, and sheds/migrates load off thermally throttled
+//!   or degraded siblings.
 //! - **Tier 0 — [`RooflineEtaController`] (`L0`):** Sub-second primal-dual SM partition and
 //!   DVFS power-cap controller with regime-epoch isolation.
 
 use std::collections::BTreeSet;
 
-use rand::rngs::ChaCha8Rng;
-use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 
-use coreweir::backend::{
-    GpuPartitionBackend, SimWorkloadKind, SimulatedGpuBackend, DEFAULT_SIM_URGENT_RATE_OPS_S,
-};
+use coreweir::backend::{DeviceCapabilities, GpuPartitionBackend};
 use coreweir::error::{CoreWeirError, Result};
-use crate::impact::{site_impact, SiteAssumptions, SiteImpact};
-use coreweir::nvml::GpuSnapshot;
-use crate::placement::{
-    evaluate_placement, place_first_fit, place_min_waste, PlacementPlan, DEFAULT_CKPT_MIN,
-    DEFAULT_HOURS, DEFAULT_RESTART_MIN,
-};
+use coreweir::nvml::{normalize_pci_bus_id, GpuSnapshot};
+use coreweir::os_telemetry::{LoopbackProbeMetrics, OsHostSnapshot};
 use coreweir::roofline::{
     RooflineConfig, RooflineDecision, RooflineEtaController, RooflineObservation,
 };
-use crate::routing::{
-    build_fabric, network_waste, ospf_route, route_plans, solve_min_congestion_routing,
-    wcmp_route, RoutePlan, COMM_SHARE, DEMAND_BURST_GBPS, DEMAND_NORMAL_GBPS, DST_NODE, SRC_NODE,
-};
-use crate::soh::{
-    fit_default_risk_model, throttle_slowdown, GpuFeatures, GpuRecord, RiskModel, SEED, SOH_MIN,
-};
 use coreweir::telemetry::TelemetryProvider;
-use crate::twin::{run_controller, verify_plan};
 
-/// Nominal simulated background throughput scale matching [`SimulatedGpuBackend`] (`ops/s` at 1.0 load).
-const NOMINAL_BG_OPS_PER_S: f64 = 120.0;
+use crate::impact::{SiteAssumptions, SiteImpact};
+use crate::placement::{
+    evaluate_placement, place_min_waste, PlacementPlan, DEFAULT_CKPT_MIN, DEFAULT_HOURS,
+    DEFAULT_RESTART_MIN,
+};
+use crate::routing::{solve_min_congestion_routing, wcmp_route, Graph, RoutePlan, COMM_SHARE};
+use crate::soh::{GpuRecord, RiskModel, SOH_MIN};
+use crate::twin::verify_plan;
 
 /// Downward site-level power, SLA, carbon/water, and batch-shifting envelope emitted by `L3`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -83,7 +72,7 @@ pub struct ClusterTelemetrySummary {
     pub active_gpus: usize,
     /// Count of GPUs currently below [`SOH_MIN`] or thermally throttled.
     pub degraded_gpus: usize,
-    /// Mean heuristic GPU State-of-Health score (`0..=100`).
+    /// Mean GPU State-of-Health score (`0..=100`).
     pub mean_soh: f64,
     /// Cumulative count of `L2` cycles rejected by the Safety-Twin (forcing safe hold).
     pub twin_rejections: usize,
@@ -100,7 +89,7 @@ impl Default for ClusterTelemetrySummary {
             mean_sla_compliance: 1.0,
             active_gpus: 0,
             degraded_gpus: 0,
-            mean_soh: 98.0,
+            mean_soh: 100.0,
             twin_rejections: 0,
             unsafe_plans_executed: 0,
         }
@@ -156,7 +145,6 @@ impl SitePolicy {
             + 0.15 * soh_deficit)
             .clamp(0.0, 0.65);
 
-        // Protect urgent SLAs first: never trim site power if SLA compliance dips below 96%.
         let sla_healthy = summary.active_gpus == 0 || summary.mean_sla_compliance >= 0.96;
         let site_power_budget_w = if sla_healthy {
             nominal_site_power_w * (1.0 - 0.10 * batch_shift_fraction).clamp(0.84, 1.0)
@@ -181,97 +169,6 @@ impl SitePolicy {
     }
 }
 
-/// Maps an instantaneous [`GpuSnapshot`] and cumulative wear estimate into a **heuristic `SoH`
-/// proxy** [`GpuRecord`] using default single-tick throttle weight (`0.35`).
-///
-/// **Note on Scientific Interpretation:** Because [`GpuSnapshot`] provides instantaneous board
-/// telemetry rather than longitudinal ECC/thermal-cycle logs, the resulting `p7` / `soh` fields
-/// act as a bounded **heuristic health proxy** for online placement ranking rather than a
-/// calibrated 7-day hardware survival probability. Prefer [`live_snapshot_to_gpu_record_smoothed`]
-/// when longitudinal throttle EWMA state is available so single transient ticks do not trigger
-/// cluster-wide GPU draining.
-pub fn live_snapshot_to_gpu_record(
-    gpu_id: usize,
-    node_id: usize,
-    snap: &GpuSnapshot,
-    risk_model: &RiskModel,
-    wear_est: f64,
-) -> Result<GpuRecord> {
-    let inst_throttle = if snap.is_thermal_throttled() {
-        0.35
-    } else {
-        0.0
-    };
-    live_snapshot_to_gpu_record_smoothed(gpu_id, node_id, snap, risk_model, wear_est, inst_throttle)
-}
-
-/// Maps a [`GpuSnapshot`], cumulative `wear_est` in `[0, 1]`, and EWMA-smoothed thermal-throttle
-/// duty cycle `ewma_throttle_frac` in `[0, 1]` into a **heuristic `SoH` proxy** [`GpuRecord`].
-///
-/// Smoothing `ewma_throttle_frac` enforces timescale separation: `L0`/`L1` react immediately to
-/// a single throttled window locally, whereas `L2` cluster placement only drains a healthy GPU
-/// once thermal throttling persists across multiple windows.
-pub fn live_snapshot_to_gpu_record_smoothed(
-    gpu_id: usize,
-    node_id: usize,
-    snap: &GpuSnapshot,
-    risk_model: &RiskModel,
-    wear_est: f64,
-    ewma_throttle_frac: f64,
-) -> Result<GpuRecord> {
-    let w = if wear_est.is_finite() {
-        wear_est.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let smooth_th = if ewma_throttle_frac.is_finite() {
-        ewma_throttle_frac.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-
-    let live_headroom = snap
-        .thermal_headroom_c()
-        .unwrap_or_else(|| (24.0 - 22.0 * w).max(0.0))
-        .max(0.0);
-
-    // Heuristic thermal-stress proxy: 1 transient tick (`smooth_th = 0.35`) stays ~0.24 (< 0.54
-    // SOH_MIN boundary), whereas sustained throttling (`smooth_th >= 0.55` with low headroom)
-    // crosses ~0.64 to trigger L2 draining cleanly.
-    let headroom_penalty = if smooth_th >= 0.50 && live_headroom < 4.0 {
-        0.24 * ((4.0 - live_headroom) / 4.0)
-    } else {
-        0.0
-    };
-    let proxy_wear = w.max((0.68 * smooth_th + headroom_penalty).clamp(0.0, 0.90));
-    let throttle_bonus = 8.0 * smooth_th + if snap.is_power_throttled() { 0.5 } else { 0.0 };
-
-    let features = GpuFeatures {
-        thermal_cycles_k: (2.0 + 18.0 * proxy_wear).max(0.0),
-        temp_headroom_c: live_headroom,
-        ecc_rate_log: (0.5 + 4.0 * proxy_wear).max(0.0),
-        throttle_events_7d: (1.0 + 14.0 * proxy_wear + throttle_bonus).max(0.0),
-        age_months: (6.0 + 36.0 * w).max(1.0),
-    };
-
-    let p7 = risk_model.predict_proba(&features)?;
-    let soh = 100.0 * (1.0 - p7);
-    let slowdown = throttle_slowdown(live_headroom);
-    let true_fault_p7 = 1.0 / (1.0 + (5.5 - 7.0 * w).exp());
-
-    Ok(GpuRecord {
-        gpu_id,
-        node: node_id,
-        slot: gpu_id % 8,
-        name: format!("N{node_id:02}-G{gpu_id:03}"),
-        features,
-        true_fault_p7,
-        p7,
-        soh,
-        slowdown,
-    })
-}
-
 /// Verified downward directive emitted by [`ClusterCoordinator`] (`L2`) to [`NodeSupervisor`] (`L1`).
 #[derive(Debug, Clone)]
 pub struct ClusterDirective {
@@ -285,12 +182,25 @@ pub struct ClusterDirective {
     pub verified_by_twin: bool,
     /// Per-GPU urgent latency SLA target in milliseconds.
     pub per_gpu_sla_ms: f64,
-    /// Optional per-GPU board power budget ceiling in Watts.
+    /// Optional per-GPU board power budget ceiling in Watts (clamped to real NVML bounds).
     pub per_gpu_power_cap_w: Option<f64>,
     /// Global GPU IDs marked for background drain due to sustained low `SoH` or severe slowdown.
     pub draining_gpu_ids: Vec<usize>,
     /// `true` when operating in autonomous local-node fallback (`WCMP` + local `SoH`).
     pub offline_fallback: bool,
+}
+
+/// Live GPU telemetry observation fed into [`ClusterCoordinator::build_live_fleet`].
+#[derive(Debug, Clone)]
+pub struct MeasuredGpuObservation<'a> {
+    /// Hardware capability descriptor for this GPU.
+    pub capabilities: &'a DeviceCapabilities,
+    /// Measured instantaneous NVML/sysfs snapshot.
+    pub snapshot: &'a GpuSnapshot,
+    /// Observed urgent p95 latency (ms) in the current window (`0.0` if idle).
+    pub p95_ms: f64,
+    /// Active urgent SLA target (ms).
+    pub target_sla_ms: f64,
 }
 
 /// Tier 2 (`L2`) Cluster, Fabric & Safety-Twin Coordinator.
@@ -299,6 +209,7 @@ pub struct ClusterCoordinator {
     risk_model: RiskModel,
     base_sla_ms: f64,
     nominal_gpu_power_w: f64,
+    power_bounds_w: Option<(f64, f64)>,
     crash_limit: f64,
     ckpt_min: f64,
     comm_share: f64,
@@ -306,11 +217,13 @@ pub struct ClusterCoordinator {
 }
 
 impl ClusterCoordinator {
-    /// Creates a new `L2` cluster coordinator with a fitted [`RiskModel`].
+    /// Creates a new `L2` cluster coordinator grounded in real hardware `nominal_gpu_power_w`
+    /// and optional `(min_w, max_w)` NVML power bounds.
     pub fn new(
         risk_model: RiskModel,
         base_sla_ms: f64,
         nominal_gpu_power_w: f64,
+        power_bounds_w: Option<(f64, f64)>,
         crash_limit: f64,
     ) -> Result<Self> {
         if !base_sla_ms.is_finite() || base_sla_ms <= 0.0 {
@@ -332,6 +245,7 @@ impl ClusterCoordinator {
             risk_model,
             base_sla_ms,
             nominal_gpu_power_w,
+            power_bounds_w,
             crash_limit,
             ckpt_min: DEFAULT_CKPT_MIN,
             comm_share: COMM_SHARE,
@@ -339,59 +253,45 @@ impl ClusterCoordinator {
         })
     }
 
-    /// Reference to the fitted `L2` [`RiskModel`].
+    /// Reference to the [`RiskModel`] used by this coordinator.
     #[inline]
     #[must_use]
     pub fn risk_model(&self) -> &RiskModel {
         &self.risk_model
     }
 
-    /// Builds a heuristic [`GpuRecord`] fleet from `(node_id, snapshot, wear_est)` tuples.
-    pub fn build_live_fleet(&self, observations: &[(usize, GpuSnapshot, f64)]) -> Result<Vec<GpuRecord>> {
-        let mut fleet = Vec::with_capacity(observations.len());
-        for (gpu_id, (node_id, snap, wear)) in observations.iter().enumerate() {
-            fleet.push(live_snapshot_to_gpu_record(
-                gpu_id,
-                *node_id,
-                snap,
-                &self.risk_model,
-                *wear,
-            )?);
-        }
-        Ok(fleet)
-    }
-
-    /// Builds a heuristic [`GpuRecord`] fleet using EWMA-smoothed throttle fractions
-    /// `(node_id, snapshot, wear_est, ewma_throttle_frac)`.
-    pub fn build_live_fleet_smoothed(
+    /// Builds a [`GpuRecord`] fleet strictly from measured GPU and OS telemetry.
+    pub fn build_live_fleet(
         &self,
-        observations: &[(usize, GpuSnapshot, f64, f64)],
+        observations: &[MeasuredGpuObservation<'_>],
+        os_host: &OsHostSnapshot,
     ) -> Result<Vec<GpuRecord>> {
         let mut fleet = Vec::with_capacity(observations.len());
-        for (gpu_id, &(node_id, ref snap, wear, ewma_th)) in observations.iter().enumerate() {
-            fleet.push(live_snapshot_to_gpu_record_smoothed(
+        for (gpu_id, obs) in observations.iter().enumerate() {
+            fleet.push(GpuRecord::from_measured_telemetry_with_model(
                 gpu_id,
-                node_id,
-                snap,
+                obs.capabilities,
+                obs.snapshot,
+                os_host,
+                obs.p95_ms,
+                obs.target_sla_ms,
                 &self.risk_model,
-                wear,
-                ewma_th,
             )?);
         }
         Ok(fleet)
     }
 
-    /// Solves placement + routing on the exact fabric demand (`DEMAND_NORMAL_GBPS` /
-    /// `DEMAND_BURST_GBPS`) and enforces Safety-Twin verification before emitting a
-    /// [`ClusterDirective`].
-    ///
-    /// Returns `Err(CoreWeirError::SafetyTwin)` if no candidate plan passes [`verify_plan`].
+    /// Solves placement + routing on a measured fabric `graph` and enforces Safety-Twin
+    /// verification before emitting a [`ClusterDirective`].
+    #[allow(clippy::too_many_arguments)]
     pub fn compute_directive(
         &mut self,
+        graph: &Graph,
+        source: usize,
+        target: usize,
+        demand_gbps: f64,
         fleet: &[GpuRecord],
         site_budget: &SiteBudget,
-        _site_gpus: usize,
-        burst: bool,
         job_gpus: usize,
     ) -> Result<ClusterDirective> {
         if fleet.is_empty() {
@@ -407,25 +307,15 @@ impl ClusterCoordinator {
             .map(|g| g.gpu_id)
             .collect();
 
-        let graph = build_fabric(burst);
-        let src = graph.node_id(SRC_NODE)?;
-        let dst = graph.node_id(DST_NODE)?;
-        // Identical routed fabric demand across all policies (no policy-specific demand discount).
-        let demand = if burst {
-            DEMAND_BURST_GBPS
-        } else {
-            DEMAND_NORMAL_GBPS
-        };
-
         let offline = site_budget.offline_mode;
         let route = if offline {
-            wcmp_route(&graph, demand)?
+            wcmp_route(graph, source, target, demand_gbps)?
         } else {
             solve_min_congestion_routing(
-                &graph,
-                src,
-                dst,
-                demand,
+                graph,
+                source,
+                target,
+                demand_gbps,
                 "lp",
                 "LP multi-path split (microlp)",
             )?
@@ -513,7 +403,12 @@ impl ClusterCoordinator {
         let site_trim_ratio = (site_budget.site_power_budget_w
             / site_budget.nominal_site_power_w.max(1.0))
         .clamp(0.80, 1.0);
-        let per_gpu_power_cap_w = Some(self.nominal_gpu_power_w * site_trim_ratio);
+        let raw_cap = self.nominal_gpu_power_w * site_trim_ratio;
+        let clamped_cap = match self.power_bounds_w {
+            Some((lo, hi)) if hi >= lo && lo > 0.0 => raw_cap.clamp(lo, hi),
+            _ => raw_cap,
+        };
+        let per_gpu_power_cap_w = Some(clamped_cap);
         let per_gpu_sla_ms = (self.base_sla_ms * site_budget.sla_multiplier).max(0.05);
 
         let verified_by_twin = check.passed();
@@ -540,7 +435,7 @@ pub struct LiveGpuWindow {
     pub urgent_ops_completed: u64,
     /// Completed background throughput progress in this window.
     pub bg_progress: f64,
-    /// Measured window energy in Joules (`None` estimates `power_w * duration_s` from snapshot).
+    /// Measured window energy in Joules (`None` uses measured `snap.power_w * duration_s`).
     pub energy_j: Option<f64>,
     /// Window duration in seconds (`> 0`).
     pub duration_s: f64,
@@ -555,7 +450,7 @@ pub struct NodeTelemetrySummary {
     pub gpu_ids: Vec<usize>,
     /// Latest [`GpuSnapshot`] per GPU slot.
     pub snapshots: Vec<GpuSnapshot>,
-    /// Latest heuristic `SoH` score (`0..=100`) per GPU slot.
+    /// Latest `SoH` score (`0..=100`) per GPU slot.
     pub soh_scores: Vec<f64>,
     /// Window SLA compliance fraction (`0..=1`) per GPU slot.
     pub sla_compliance: Vec<f64>,
@@ -579,46 +474,22 @@ pub struct NodeTelemetrySummary {
     pub failover_events: usize,
 }
 
-/// Full per-step report returned by [`NodeSupervisor::step_live`] and [`NodeSupervisor::step_simulated`].
+/// Full per-step report returned by [`NodeSupervisor::step_live`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeStepReport {
-    /// `true` iff any backend or telemetry provider in this step is simulated rather than physical silicon.
-    pub is_simulated: bool,
     /// Aggregated upward node summary for `L2`/`L3`.
     pub summary: NodeTelemetrySummary,
     /// Per-GPU `L0` [`RooflineDecision`] records emitted in this step.
     pub l0_decisions: Vec<RooflineDecision>,
 }
 
-enum ManagedBackend {
-    Dynamic(Box<dyn GpuPartitionBackend>),
-    Simulated(SimulatedGpuBackend),
-}
-
-impl ManagedBackend {
-    fn as_backend(&self) -> &dyn GpuPartitionBackend {
-        match self {
-            Self::Dynamic(b) => b.as_ref(),
-            Self::Simulated(s) => s,
-        }
-    }
-
-    fn as_backend_mut(&mut self) -> &mut dyn GpuPartitionBackend {
-        match self {
-            Self::Dynamic(b) => b.as_mut(),
-            Self::Simulated(s) => s,
-        }
-    }
-}
-
 struct NodeGpuSlot {
     gpu_id: usize,
-    backend: ManagedBackend,
+    backend: Box<dyn GpuPartitionBackend>,
     l0: RooflineEtaController,
-    wear_est: f64,
     ewma_throttle: f64,
-    last_soh: f64,
-    last_headroom_c: f64,
+    last_soh: Option<f64>,
+    last_headroom_c: Option<f64>,
     last_throttled: bool,
     last_sla_compliance: f64,
     draining: bool,
@@ -636,7 +507,7 @@ pub struct NodeSupervisor {
 }
 
 impl NodeSupervisor {
-    /// Creates an `L1` supervisor managing $M \ge 1$ boxed [`GpuPartitionBackend`] instances.
+    /// Creates an `L1` supervisor managing $M \ge 1$ boxed live [`GpuPartitionBackend`] instances.
     pub fn new(
         node_id: usize,
         base_gpu_id: usize,
@@ -654,62 +525,25 @@ impl NodeSupervisor {
         let min_thermal_headroom_c = l0_cfg.min_thermal_headroom_c;
         let mut slots = Vec::with_capacity(m);
         for (idx, backend) in backends.into_iter().enumerate() {
-            let power_cap_supported = backend.capabilities().supports_power_cap;
-            let l0 = RooflineEtaController::new(sla_ms, l0_cfg.clone())?;
+            let caps = backend.capabilities().clone();
+            let mut slot_cfg = l0_cfg.clone();
+            if let Some((min_w, max_w)) = caps.power_bounds_w {
+                slot_cfg.min_power_w = min_w;
+                if let Some(cur_max) = slot_cfg.max_power_w {
+                    slot_cfg.max_power_w = Some(cur_max.clamp(min_w, max_w));
+                } else {
+                    slot_cfg.max_power_w = caps.power_default_limit_w.map(|d| d.clamp(min_w, max_w));
+                }
+            }
+            let power_cap_supported = caps.supports_power_cap;
+            let l0 = RooflineEtaController::new(sla_ms, slot_cfg)?;
             slots.push(NodeGpuSlot {
                 gpu_id: base_gpu_id + idx,
-                backend: ManagedBackend::Dynamic(backend),
+                backend,
                 l0,
-                wear_est: 0.05,
                 ewma_throttle: 0.0,
-                last_soh: 98.0,
-                last_headroom_c: 25.0,
-                last_throttled: false,
-                last_sla_compliance: 1.0,
-                draining: false,
-                dispatch_weight: uniform_w,
-                bg_allocation: 1.0,
-                power_cap_supported,
-                applied_power_cap_w: None,
-            });
-        }
-        Ok(Self {
-            node_id,
-            slots,
-            min_thermal_headroom_c,
-        })
-    }
-
-    /// Creates an `L1` supervisor managing $M \ge 1$ [`SimulatedGpuBackend`] instances for
-    /// deterministic load-conserving closed-loop simulation and fault-injection benchmarks.
-    pub fn new_simulated(
-        node_id: usize,
-        base_gpu_id: usize,
-        backends: Vec<SimulatedGpuBackend>,
-        sla_ms: f64,
-        l0_cfg: RooflineConfig,
-    ) -> Result<Self> {
-        if backends.is_empty() {
-            return Err(CoreWeirError::Hierarchy(
-                "NodeSupervisor requires at least 1 SimulatedGpuBackend".to_string(),
-            ));
-        }
-        let m = backends.len();
-        let uniform_w = 1.0 / (m as f64);
-        let min_thermal_headroom_c = l0_cfg.min_thermal_headroom_c;
-        let mut slots = Vec::with_capacity(m);
-        for (idx, sim) in backends.into_iter().enumerate() {
-            let wear_est = sim.degradation();
-            let power_cap_supported = sim.capabilities().supports_power_cap;
-            let l0 = RooflineEtaController::new(sla_ms, l0_cfg.clone())?;
-            slots.push(NodeGpuSlot {
-                gpu_id: base_gpu_id + idx,
-                backend: ManagedBackend::Simulated(sim),
-                l0,
-                wear_est,
-                ewma_throttle: 0.0,
-                last_soh: 98.0,
-                last_headroom_c: 25.0,
+                last_soh: None,
+                last_headroom_c: None,
                 last_throttled: false,
                 last_sla_compliance: 1.0,
                 draining: false,
@@ -740,28 +574,22 @@ impl NodeSupervisor {
         self.slots.len()
     }
 
+    /// Current urgent dispatch weights across node GPU slots (summing to `1.0`).
+    #[must_use]
+    pub fn dispatch_weights(&self) -> Vec<f64> {
+        self.slots.iter().map(|s| s.dispatch_weight).collect()
+    }
+
     /// Smoothed thermal-throttle duty cycle per local GPU slot.
+    #[must_use]
     pub fn ewma_throttle_fractions(&self) -> Vec<f64> {
         self.slots.iter().map(|s| s.ewma_throttle).collect()
     }
 
-    /// Injects deterministic thermal stress and/or wear degradation onto local GPU `slot`.
-    pub fn inject_fault(&mut self, slot: usize, extra_temp_c: f64, wear: f64) -> Result<()> {
-        let num_gpus = self.slots.len();
-        let node_id = self.node_id;
-        let s = self.slots.get_mut(slot).ok_or_else(|| {
-            CoreWeirError::Hierarchy(format!(
-                "GPU slot {slot} out of bounds for node {node_id} (num_gpus={num_gpus})"
-            ))
-        })?;
-        if wear.is_finite() {
-            s.wear_est = wear.clamp(0.0, 1.0);
-        }
-        if let ManagedBackend::Simulated(sim) = &mut s.backend {
-            sim.set_degradation(s.wear_est);
-            sim.inject_thermal_stress(extra_temp_c);
-        }
-        Ok(())
+    /// Currently applied hardware power caps in Watts per slot (`None` if unset/unsupported).
+    #[must_use]
+    pub fn applied_power_caps(&self) -> Vec<Option<f64>> {
+        self.slots.iter().map(|s| s.applied_power_cap_w).collect()
     }
 
     /// Applies a verified downward [`ClusterDirective`] (`L2 -> L1 -> L0`), updating per-GPU
@@ -795,14 +623,17 @@ impl NodeSupervisor {
         let mut failover_events = 0usize;
 
         for slot in &self.slots {
-            let soh_factor = ((slot.last_soh - 50.0) / 50.0).clamp(0.05, 1.0);
+            let soh_val = slot.last_soh.unwrap_or(100.0);
+            let soh_factor = ((soh_val - 50.0) / 50.0).clamp(0.05, 1.0);
             let therm_factor = if slot.last_throttled {
                 0.08
+            } else if let Some(h) = slot.last_headroom_c {
+                (h / 16.0).clamp(0.10, 1.0)
             } else {
-                (slot.last_headroom_c / 16.0).clamp(0.10, 1.0)
+                1.0
             };
             let sla_factor = slot.last_sla_compliance.clamp(0.20, 1.0);
-            let drain_factor = if slot.draining || slot.last_soh < SOH_MIN {
+            let drain_factor = if slot.draining || soh_val < SOH_MIN {
                 0.15
             } else {
                 1.0
@@ -810,10 +641,10 @@ impl NodeSupervisor {
 
             raw_weights.push(soh_factor * therm_factor * sla_factor * drain_factor);
 
-            let unhealthy = slot.last_throttled
-                || slot.last_headroom_c < self.min_thermal_headroom_c
-                || slot.last_soh < SOH_MIN
-                || slot.draining;
+            let low_headroom = slot
+                .last_headroom_c
+                .is_some_and(|h| h < self.min_thermal_headroom_c);
+            let unhealthy = slot.last_throttled || low_headroom || soh_val < SOH_MIN || slot.draining;
             if unhealthy {
                 shed_demand += 1.0;
                 failover_events += 1;
@@ -847,14 +678,16 @@ impl NodeSupervisor {
         failover_events
     }
 
-    /// Executes one live hardware (or `SimulatedTelemetryProvider`) control window across all
-    /// node GPUs using `telemetry` snapshots and measured `windows`.
+    /// Executes one live hardware control window across all node GPUs using `telemetry`
+    /// snapshots, `os_host` telemetry, and measured kernel `windows`.
     ///
-    /// Deduplicates `set_power_limit_w` writes and disables the power-cap advisor on any GPU
-    /// returning `Ok(false)` or `Err(_)` (preventing controller-hardware state divergence).
+    /// Fails loudly (`Err`) if energy/power or core thermal telemetry is unavailable.
+    /// Deduplicates `set_power_limit_w` writes (clamped to `power_limit_bounds_w`) and
+    /// disables the power-cap advisor on any GPU returning `Ok(false)` or `Err(_)`.
     pub fn step_live(
         &mut self,
         telemetry: &dyn TelemetryProvider,
+        os_host: &OsHostSnapshot,
         windows: &[LiveGpuWindow],
         risk_model: &RiskModel,
     ) -> Result<NodeStepReport> {
@@ -867,11 +700,6 @@ impl NodeSupervisor {
         }
 
         let failover_before = self.recompute_weights_and_bg_failover();
-        let any_sim_backend = self
-            .slots
-            .iter()
-            .any(|s| s.backend.as_backend().capabilities().is_simulated);
-        let is_simulated = telemetry.is_simulated() || any_sim_backend;
 
         let mut gpu_ids = Vec::with_capacity(self.slots.len());
         let mut snapshots = Vec::with_capacity(self.slots.len());
@@ -892,11 +720,31 @@ impl NodeSupervisor {
                     win.duration_s
                 )));
             }
-            let dev_idx = slot.backend.as_backend().capabilities().device_index;
+            let caps = slot.backend.capabilities().clone();
+            let dev_idx = resolve_telemetry_device_index(telemetry, &caps);
             let snap = telemetry.snapshot(dev_idx)?;
-            let energy_j = win
-                .energy_j
-                .unwrap_or_else(|| snap.power_w.unwrap_or(60.0).max(1.0) * win.duration_s);
+
+            let energy_j = match win.energy_j {
+                Some(e) if e.is_finite() && e > 0.0 => e,
+                Some(e) => {
+                    return Err(CoreWeirError::TelemetryUnavailable(format!(
+                        "GPU {dev_idx} reported invalid window energy {e} J"
+                    )));
+                }
+                None => {
+                    let pw = snap.power_w.ok_or_else(|| {
+                        CoreWeirError::TelemetryUnavailable(format!(
+                            "GPU {dev_idx} missing both LiveGpuWindow.energy_j and live snap.power_w"
+                        ))
+                    })?;
+                    if !pw.is_finite() || pw <= 0.0 {
+                        return Err(CoreWeirError::TelemetryUnavailable(format!(
+                            "GPU {dev_idx} reported non-positive power_w {pw}"
+                        )));
+                    }
+                    pw * win.duration_s
+                }
+            };
 
             node_offered_bg += win.bg_progress;
             let effective_bg = win.bg_progress * slot.bg_allocation;
@@ -918,15 +766,23 @@ impl NodeSupervisor {
             };
             let useful = ((win.urgent_ops_completed as f64) * comp).round() as u64;
 
+            let (p95_ms, _) = slot.l0.compute_p95_p99(&win.latencies_ms)?;
             let dec = slot
                 .l0
-                .observe_and_control(slot.backend.as_backend_mut(), &obs)?
+                .observe_and_control(slot.backend.as_mut(), &obs)?
                 .clone();
 
-            // Write power limit only on meaningful change (> 0.05 W); disable advisor if
-            // hardware/OS denies permission (`Ok(false)` or `Err`).
             if slot.power_cap_supported {
-                if let Some(cap_w) = dec.recommended_power_cap_w {
+                if let Some(raw_cap_w) = dec.recommended_power_cap_w {
+                    let bounds = telemetry
+                        .power_limit_bounds_w(dev_idx)
+                        .ok()
+                        .flatten()
+                        .or(caps.power_bounds_w);
+                    let cap_w = match bounds {
+                        Some((lo, hi)) if hi >= lo && lo > 0.0 => raw_cap_w.clamp(lo, hi),
+                        _ => raw_cap_w,
+                    };
                     let changed = slot
                         .applied_power_cap_w
                         .is_none_or(|prev| (prev - cap_w).abs() > 0.05);
@@ -952,17 +808,18 @@ impl NodeSupervisor {
             };
             slot.ewma_throttle = 0.65 * slot.ewma_throttle + 0.35 * inst_th;
 
-            let rec = live_snapshot_to_gpu_record_smoothed(
+            let rec = GpuRecord::from_measured_telemetry_with_model(
                 slot.gpu_id,
-                self.node_id,
+                &caps,
                 &snap,
+                os_host,
+                p95_ms,
+                sla_target,
                 risk_model,
-                slot.wear_est,
-                slot.ewma_throttle,
             )?;
 
-            slot.last_soh = rec.soh;
-            slot.last_headroom_c = snap.thermal_headroom_c().unwrap_or(20.0);
+            slot.last_soh = Some(rec.soh);
+            slot.last_headroom_c = snap.thermal_headroom_c();
             slot.last_throttled = snap.is_thermal_throttled();
             slot.last_sla_compliance = comp;
 
@@ -987,7 +844,6 @@ impl NodeSupervisor {
         let bg_shortfall = (node_offered_bg - node_bg_ops).max(0.0);
 
         Ok(NodeStepReport {
-            is_simulated,
             summary: NodeTelemetrySummary {
                 node_id: self.node_id,
                 gpu_ids,
@@ -1007,303 +863,180 @@ impl NodeSupervisor {
             l0_decisions,
         })
     }
+}
 
-    /// Executes one deterministic load-conserving simulated window across all node GPUs via
-    /// [`SimulatedGpuBackend::simulate_window_with_load`].
-    ///
-    /// Returns `Err(CoreWeirError::Hierarchy)` if this supervisor was constructed with dynamic
-    /// (potentially live hardware) backends via [`Self::new`], guaranteeing simulated physics
-    /// can never mutate physical GPU partitions.
-    pub fn step_simulated(
-        &mut self,
-        workload: SimWorkloadKind,
-        window_s: f64,
-        risk_model: &RiskModel,
-        seed: u64,
-    ) -> Result<NodeStepReport> {
-        self.step_simulated_with_rate(
-            workload,
-            window_s,
-            DEFAULT_SIM_URGENT_RATE_OPS_S,
-            risk_model,
-            seed,
-        )
+fn resolve_telemetry_device_index(
+    telemetry: &dyn TelemetryProvider,
+    caps: &DeviceCapabilities,
+) -> u32 {
+    let count = telemetry.device_count();
+    if count <= 1 {
+        return caps.device_index.min(count.saturating_sub(1));
     }
-
-    /// Load-conserving simulated step with explicit per-GPU nominal urgent arrival rate (`ops/s`).
-    ///
-    /// Total node offered urgent rate is strictly `num_gpus * per_gpu_urgent_rate_ops_s`, and
-    /// total node offered background work is `num_gpus * window_s * 120.0`.
-    pub fn step_simulated_with_rate(
-        &mut self,
-        workload: SimWorkloadKind,
-        window_s: f64,
-        per_gpu_urgent_rate_ops_s: f64,
-        risk_model: &RiskModel,
-        seed: u64,
-    ) -> Result<NodeStepReport> {
-        if self
-            .slots
-            .iter()
-            .any(|s| matches!(s.backend, ManagedBackend::Dynamic(_)))
-        {
-            return Err(CoreWeirError::Hierarchy(
-                "step_simulated requires SimulatedGpuBackend slots; refusing to run simulated physics on a live/dynamic backend".to_string(),
-            ));
-        }
-
-        let failover_before = self.recompute_weights_and_bg_failover();
-
-        let num_slots = self.slots.len();
-        let num_slots_f = num_slots as f64;
-        let total_node_urgent_rate = num_slots_f * per_gpu_urgent_rate_ops_s.max(0.0);
-        let dur_clean = if window_s.is_finite() && window_s > 1e-3 {
-            window_s
-        } else {
-            0.25
-        };
-        let total_offered_node_bg_ops = num_slots_f * dur_clean * NOMINAL_BG_OPS_PER_S;
-
-        let mut gpu_ids = Vec::with_capacity(num_slots);
-        let mut snapshots = Vec::with_capacity(num_slots);
-        let mut soh_scores = Vec::with_capacity(num_slots);
-        let mut sla_compliance = Vec::with_capacity(num_slots);
-        let mut l0_decisions = Vec::with_capacity(num_slots);
-
-        let mut node_useful_ops = 0u64;
-        let mut node_bg_ops = 0.0_f64;
-        let mut node_energy_j = 0.0_f64;
-        let mut degraded_gpus = 0usize;
-
-        for slot in &mut self.slots {
-            let cap_w = slot.l0.recommended_power_cap_w();
-            let slot_seed = seed ^ ((slot.gpu_id as u64).wrapping_mul(0x517C_C1B7_2722_0A95));
-
-            // Strictly conserved node urgent arrival rate (`sum_m(dispatch_weight_m) == 1.0`)
-            // and strictly conserved/shed background load passed directly into simulator physics.
-            let offered_urgent_rate = total_node_urgent_rate * slot.dispatch_weight;
-            let offered_bg_load = slot.bg_allocation;
-
-            let sim = match &mut slot.backend {
-                ManagedBackend::Simulated(sim) => sim,
-                ManagedBackend::Dynamic(_) => unreachable!("checked above"),
-            };
-            let out = sim.simulate_window_with_load(
-                workload,
-                dur_clean,
-                offered_urgent_rate,
-                offered_bg_load,
-                cap_w,
-                slot_seed,
-            );
-
-            let sla_target = slot.l0.sla_ms();
-            let hits = out.latencies_ms.iter().filter(|&&l| l <= sla_target).count();
-            let comp = if out.latencies_ms.is_empty() {
-                1.0
-            } else {
-                (hits as f64) / (out.latencies_ms.len() as f64)
-            };
-            let useful = ((out.urgent_ops as f64) * comp).round() as u64;
-
-            let obs = RooflineObservation {
-                latencies_ms: &out.latencies_ms,
-                urgent_ops_completed: out.urgent_ops,
-                bg_progress: out.bg_ops,
-                energy_j: out.energy_j,
-                duration_s: out.duration_s,
-                snapshot: &out.snapshot,
-            };
-
-            let dec = slot.l0.observe_and_control(sim, &obs)?.clone();
-
-            let inst_th = if out.snapshot.is_thermal_throttled() {
-                1.0
-            } else {
-                0.0
-            };
-            slot.ewma_throttle = 0.65 * slot.ewma_throttle + 0.35 * inst_th;
-
-            let rec = live_snapshot_to_gpu_record_smoothed(
-                slot.gpu_id,
-                self.node_id,
-                &out.snapshot,
-                risk_model,
-                slot.wear_est,
-                slot.ewma_throttle,
-            )?;
-
-            slot.last_soh = rec.soh;
-            slot.last_headroom_c = out.snapshot.thermal_headroom_c().unwrap_or(20.0);
-            slot.last_throttled = out.snapshot.is_thermal_throttled();
-            slot.last_sla_compliance = comp;
-
-            if rec.soh < SOH_MIN || out.snapshot.is_thermal_throttled() {
-                degraded_gpus += 1;
+    if let Some(want) = caps.pci_bus_id.as_deref().and_then(normalize_pci_bus_id) {
+        for idx in 0..count {
+            if let Ok(tcaps) = telemetry.device_capabilities(idx) {
+                if tcaps
+                    .pci_bus_id
+                    .as_deref()
+                    .and_then(normalize_pci_bus_id)
+                    .as_deref()
+                    == Some(want.as_str())
+                {
+                    return idx;
+                }
             }
-
-            gpu_ids.push(slot.gpu_id);
-            snapshots.push(out.snapshot);
-            soh_scores.push(rec.soh);
-            sla_compliance.push(comp);
-            l0_decisions.push(dec);
-
-            node_useful_ops += useful;
-            node_bg_ops += out.bg_ops;
-            node_energy_j += out.energy_j;
         }
-
-        let failover_after = self.recompute_weights_and_bg_failover();
-        let dispatch_weights = self.slots.iter().map(|s| s.dispatch_weight).collect();
-        let bg_allocations = self.slots.iter().map(|s| s.bg_allocation).collect();
-        let bg_shortfall = (total_offered_node_bg_ops - node_bg_ops).max(0.0);
-
-        Ok(NodeStepReport {
-            is_simulated: true,
-            summary: NodeTelemetrySummary {
-                node_id: self.node_id,
-                gpu_ids,
-                snapshots,
-                soh_scores,
-                sla_compliance,
-                dispatch_weights,
-                bg_allocations,
-                useful_ops: node_useful_ops,
-                bg_ops: node_bg_ops,
-                bg_shortfall,
-                energy_j: node_energy_j,
-                node_eta_cw: (node_useful_ops as f64) / node_energy_j.max(1e-6),
-                degraded_gpus,
-                failover_events: failover_before.max(failover_after),
-            },
-            l0_decisions,
-        })
     }
+    caps.device_index.min(count.saturating_sub(1))
 }
 
-fn default_n_seeds() -> usize {
-    10
+/// Configuration for the live hardware 4-tier closed-loop benchmark ([`run_live_hierarchy_benchmark`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveHierarchyConfig {
+    /// Number of concurrent GPU or Green-Context workers (`1..=8`, default `2`).
+    pub workers: usize,
+    /// Number of paired comparison rounds (`1..=20`, default `2`).
+    pub rounds: usize,
+    /// Measured execution window duration per arm per round in seconds (`0.1..=30.0`, default `0.8`).
+    pub window_s: f64,
+    /// Base CUDA device ordinal when running on a single GPU (`0`).
+    pub device_index: i32,
 }
 
-/// Configuration for the end-to-end 4-tier closed-loop benchmark ([`run_hierarchy_benchmark`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HierarchyConfig {
-    /// Number of multi-GPU nodes in the cluster (`>= 1`).
-    pub n_nodes: usize,
-    /// Number of GPUs managed per node (`>= 1`).
-    pub gpus_per_node: usize,
-    /// Total discrete simulation control steps (`>= 1`).
-    pub steps: usize,
-    /// Half-open step interval `[start, end)` with burst demand + degraded optical trunk.
-    pub burst_step_range: (usize, usize),
-    /// Control step at which an acute GPU thermal runaway + degradation fault is injected.
-    pub thermal_fault_step: usize,
-    /// Half-open step interval `[start, end)` during which the centralized L2/L3 link is offline.
-    pub offline_step_range: (usize, usize),
-    /// Base deterministic `ChaCha8Rng` seed.
-    pub seed: u64,
-    /// Number of independent stochastic fleet/workload seeds evaluated for mean ± 95% CI (`>= 1`).
-    #[serde(default = "default_n_seeds")]
-    pub n_seeds: usize,
-    /// `L2` cluster coordination period in `L0` steps (`>= 1`).
-    pub l2_period_steps: usize,
-    /// `L3` site budget update period in `L0` steps (`>= 1`).
-    pub l3_period_steps: usize,
-}
-
-impl Default for HierarchyConfig {
+impl Default for LiveHierarchyConfig {
     fn default() -> Self {
         Self {
-            n_nodes: 4,
-            gpus_per_node: 4,
-            steps: 24,
-            burst_step_range: (4, 16),
-            thermal_fault_step: 6,
-            offline_step_range: (11, 16),
-            seed: SEED,
-            n_seeds: 10,
-            l2_period_steps: 2,
-            l3_period_steps: 4,
+            workers: 2,
+            rounds: 2,
+            window_s: 0.8,
+            device_index: 0,
         }
     }
 }
 
-/// Multi-seed aggregated closed-loop metrics (mean ± 95% Student-$t$ CI) for one evaluated arm.
+impl LiveHierarchyConfig {
+    /// Validates live benchmark arguments cleanly.
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=8).contains(&self.workers) {
+            return Err(CoreWeirError::Hierarchy(format!(
+                "workers must be in 1..=8, got {}",
+                self.workers
+            )));
+        }
+        if !(1..=20).contains(&self.rounds) {
+            return Err(CoreWeirError::Hierarchy(format!(
+                "rounds must be in 1..=20, got {}",
+                self.rounds
+            )));
+        }
+        if !self.window_s.is_finite() || !(0.1..=30.0).contains(&self.window_s) {
+            return Err(CoreWeirError::Hierarchy(format!(
+                "window_s must be finite and in [0.1, 30.0], got {}",
+                self.window_s
+            )));
+        }
+        if self.device_index < 0 {
+            return Err(CoreWeirError::Hierarchy(format!(
+                "device_index must be >= 0, got {}",
+                self.device_index
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Metadata summarizing the live hardware configuration executed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PolicyRunMetrics {
-    /// Policy identifier (`"static_first_fit_unpartitioned"`, `"ablation_static_split_24u"`,
-    /// `"ablation_health_only_unpartitioned"`, or `"coreweir_4tier"`).
+pub struct LiveHierarchyConfigSummary {
+    /// Actual number of physical GPUs or verified Green Context workers executed.
+    pub n_workers: usize,
+    /// Number of paired comparison rounds executed.
+    pub rounds: usize,
+    /// Window duration per arm per round in seconds.
+    pub window_s: f64,
+    /// Hardware GPU device name reported by CUDA/NVML.
+    pub device_name: String,
+    /// Execution topology (`"single_gpu_1way"`, `"single_gpu_Nway_green_context"`, `"multi_gpu_N"`).
+    pub hardware_mode: String,
+}
+
+/// Aggregated live metrics (mean ± 95% Student-$t$ CI) for one control arm.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveArmSummary {
+    /// Policy identifier (`"static_first_fit_unpartitioned"`, `"ablation_static_split"`,
+    /// `"ablation_health_only"`, `"coreweir_4tier"`).
     pub policy_name: String,
-    /// Mean per-seed SLA-compliant urgent operations completed.
+    /// Mean per-round SLA-compliant urgent operations completed.
     pub total_useful_ops: u64,
-    /// Mean per-seed background throughput work units completed.
+    /// Mean per-round background work units completed.
     pub total_bg_ops: f64,
-    /// Mean per-seed uncompleted / shed offered background work units (`offered - completed`).
+    /// Mean per-round background shortfall relative to measured baseline throughput.
     pub bg_shortfall: f64,
-    /// Mean per-seed GPU board energy consumed in Joules.
+    /// Mean per-round measured GPU board energy in Joules.
     pub total_energy_j: f64,
-    /// Mean across seeds of per-seed $\eta_{\mathrm{CW}}$ (`useful_ops / energy_j`).
+    /// Mean $\eta_{\mathrm{CW}}$ (`useful_ops / energy_j`) across rounds.
     pub eta_cw: f64,
-    /// Two-sided 95% Student-$t$ confidence interval on `eta_cw` across `n_seeds`.
+    /// Two-sided 95% Student-$t$ CI on `eta_cw`.
     pub eta_cw_ci95: [f64; 2],
-    /// Mean across seeds of urgent SLA compliance fraction (`0..=1`).
+    /// Mean urgent SLA compliance fraction in `[0, 1]`.
     pub mean_sla_compliance: f64,
-    /// Two-sided 95% Student-$t$ confidence interval on `mean_sla_compliance`.
+    /// Two-sided 95% Student-$t$ CI on `mean_sla_compliance`.
     pub sla_compliance_ci95: [f64; 2],
-    /// Mean across seeds of cluster `effective_time_loss` (`0..=1`).
+    /// Mean cluster `effective_time_loss` in `[0, 1]`.
     pub effective_time_loss: f64,
-    /// Two-sided 95% Student-$t$ confidence interval on `effective_time_loss`.
+    /// Two-sided 95% Student-$t$ CI on `effective_time_loss`.
     pub effective_time_loss_ci95: [f64; 2],
-    /// Total count of `L2` cycles rejected by Safety-Twin across all evaluated seeds.
+    /// Total `L2` cycles rejected by Safety-Twin across rounds.
     pub twin_rejections: usize,
-    /// Total count of unverified / invariant-violating plans executed across all evaluated seeds.
+    /// Total unverified / invariant-violating plans executed across rounds (`0` for Safety-Twin arms).
     pub unsafe_plans_executed: usize,
-    /// Total `L1` thermal/degradation sibling failover events across evaluated seeds.
+    /// Total `L1` thermal/degradation failover events across rounds.
     pub thermal_failover_events: usize,
-    /// Total steps executed in autonomous offline fallback mode across evaluated seeds.
+    /// Total steps executed in autonomous offline fallback mode across rounds.
     pub offline_fallback_steps: usize,
-    /// Total `L0` partition profile switches across evaluated seeds.
+    /// Total `L0` partition profile switches across rounds.
     pub partition_switches: usize,
-    /// Total GPU-steps operating with an active DVFS power-cap trim across evaluated seeds.
+    /// Total GPU-steps operating with an active DVFS power-cap trim below baseline limit.
     pub power_cap_trim_steps: usize,
 }
 
-/// Multi-seed 4-arm ablation benchmark report emitted by [`run_hierarchy_benchmark`].
-///
-/// Explicitly tagged `is_simulated = true` because GPU execution windows come from
-/// [`SimulatedGpuBackend::simulate_window_with_load`] rather than physical silicon.
+/// Live 4-arm paired ablation benchmark report emitted by [`run_live_hierarchy_benchmark`].
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct HierarchyReport {
-    /// Always `true` for [`run_hierarchy_benchmark`] (simulated physics model).
-    pub is_simulated: bool,
-    /// Benchmark configuration executed.
-    pub config: HierarchyConfig,
+pub struct LiveHierarchyReport {
+    /// Hardware & execution summary.
+    pub config: LiveHierarchyConfigSummary,
+    /// Live host CPU, RAM, process, and active NIC telemetry snapshot.
+    pub os_host: OsHostSnapshot,
+    /// Live TCP loopback RTT & throughput probe metrics.
+    pub loopback_fabric: LoopbackProbeMetrics,
+    /// Final `L3` [`SiteBudget`] from the CoreWeir arm.
+    pub final_site_budget: SiteBudget,
     /// Arm 1: Static Unpartitioned + Health-Blind First-Fit + Static OSPF.
-    pub baseline: PolicyRunMetrics,
-    /// Arm 2: Best Static SM Split (`green_24u_36b`) + Health-Blind First-Fit + Static OSPF.
-    pub ablation_static_split: PolicyRunMetrics,
-    /// Arm 3: Unpartitioned + `SoH` `place_min_waste` + `LP`/`WCMP` + Safety-Twin (`L2` only).
-    pub ablation_health_only: PolicyRunMetrics,
+    pub baseline: LiveArmSummary,
+    /// Arm 2: Static Hardware SM Split + Health-Blind First-Fit + Static OSPF.
+    pub ablation_static_split: LiveArmSummary,
+    /// Arm 3: Unpartitioned + `SoH` `place_min_waste` + LP + Safety-Twin (`L2` only).
+    pub ablation_health_only: LiveArmSummary,
     /// Arm 4: Full CoreWeir 4-Tier Hierarchical Controller (`L3 -> L2 -> L1 -> L0`).
-    pub coreweir: PolicyRunMetrics,
+    pub coreweir: LiveArmSummary,
     /// Mean paired percentage gain in $\eta_{\mathrm{CW}}$ (`coreweir` vs `baseline`).
     pub eta_cw_gain_pct: f64,
     /// Two-sided 95% Student-$t$ CI on paired $\eta_{\mathrm{CW}}$ percentage gain vs `baseline`.
     pub eta_cw_gain_pct_ci95: [f64; 2],
-    /// Mean paired percentage gain in $\eta_{\mathrm{CW}}$ (`coreweir` vs `ablation_static_split`).
-    pub eta_cw_vs_static_split_pct: f64,
     /// Mean absolute SLA compliance gain in percentage points (`coreweir` vs `baseline`).
     pub sla_gain_pct_pts: f64,
     /// Mean absolute reduction in cluster `effective_time_loss` (`baseline - coreweir`).
     pub effective_time_loss_reduction: f64,
-    /// Annualized facility energy (MWh), cooling water (L), and EUR savings via [`site_impact`].
+    /// Mean paired percentage gain in $\eta_{\mathrm{CW}}$ (`coreweir` vs `ablation_static_split`).
+    pub eta_cw_vs_static_split_pct: f64,
+    /// Annualized site projection grounded in live measured NVML power.
     pub site_impact: SiteImpact,
-    /// Final `L3` [`SiteBudget`] from the CoreWeir run.
-    pub final_site_budget: SiteBudget,
 }
 
+#[cfg(any(feature = "cuda", feature = "driver"))]
 #[derive(Debug, Clone, Copy, Default)]
-struct SingleSeedMetrics {
+struct LiveRoundMetrics {
     useful_ops: u64,
     bg_ops: f64,
     bg_shortfall: f64,
@@ -1319,6 +1052,7 @@ struct SingleSeedMetrics {
     power_trims: usize,
 }
 
+#[cfg(any(feature = "cuda", feature = "driver"))]
 fn t_crit_95(df: usize) -> f64 {
     const TABLE: [f64; 30] = [
         12.7062, 4.3027, 3.1824, 2.7764, 2.5706, 2.4469, 2.3646, 2.3060, 2.2622, 2.2281,
@@ -1336,6 +1070,7 @@ fn t_crit_95(df: usize) -> f64 {
     }
 }
 
+#[cfg(any(feature = "cuda", feature = "driver"))]
 fn mean_and_t_ci95(vals: &[f64]) -> (f64, [f64; 2]) {
     if vals.is_empty() {
         return (0.0, [0.0, 0.0]);
@@ -1351,7 +1086,8 @@ fn mean_and_t_ci95(vals: &[f64]) -> (f64, [f64; 2]) {
     (mean, [mean - half, mean + half])
 }
 
-fn aggregate_seed_runs(policy_name: &str, runs: &[SingleSeedMetrics]) -> PolicyRunMetrics {
+#[cfg(any(feature = "cuda", feature = "driver"))]
+fn aggregate_live_rounds(policy_name: &str, runs: &[LiveRoundMetrics]) -> LiveArmSummary {
     let n_f = (runs.len().max(1)) as f64;
     let total_useful_ops =
         (runs.iter().map(|r| r.useful_ops as f64).sum::<f64>() / n_f).round() as u64;
@@ -1367,7 +1103,7 @@ fn aggregate_seed_runs(policy_name: &str, runs: &[SingleSeedMetrics]) -> PolicyR
     let (mean_sla_compliance, sla_ci_raw) = mean_and_t_ci95(&slas);
     let (effective_time_loss, loss_ci_raw) = mean_and_t_ci95(&losses);
 
-    PolicyRunMetrics {
+    LiveArmSummary {
         policy_name: policy_name.to_string(),
         total_useful_ops,
         total_bg_ops,
@@ -1391,839 +1127,1248 @@ fn aggregate_seed_runs(policy_name: &str, runs: &[SingleSeedMetrics]) -> PolicyR
     }
 }
 
-/// Multi-phase step workload including Compute, Tensor, and a contiguous Memory-BW phase
-/// (`[2*steps/3 .. 5*steps/6)`) so online regime switching and MemBW rollback are tested fairly
-/// against static SM splits.
-fn step_workload_kind(step: usize, total_steps: usize, burst: bool) -> SimWorkloadKind {
-    let mem_start = (total_steps * 2) / 3;
-    let mem_end = ((total_steps * 5) / 6).max(mem_start + 1);
-    if step >= mem_start && step < mem_end && total_steps >= 6 {
-        SimWorkloadKind::MemoryBwBound
-    } else if burst {
-        if step % 2 == 0 {
-            SimWorkloadKind::ComputeBound
-        } else {
-            SimWorkloadKind::TensorBound
-        }
-    } else {
-        SimWorkloadKind::ComputeBound
+/// Runs a live 4-arm paired ablation (`baseline`, `ablation_static_split`,
+/// `ablation_health_only`, `coreweir`) on physical GPU hardware, NVML energy telemetry,
+/// and OS/loopback fabric measurements.
+///
+/// Fails loudly (`Err`) if no live CUDA GPU or NVML/OS telemetry is available.
+pub fn run_live_hierarchy_benchmark(cfg: &LiveHierarchyConfig) -> Result<LiveHierarchyReport> {
+    cfg.validate()?;
+
+    #[cfg(not(any(feature = "cuda", feature = "driver")))]
+    {
+        Err(CoreWeirError::TelemetryUnavailable(
+            "run_live_hierarchy_benchmark requires the `driver` or `cuda` feature".to_string(),
+        ))
+    }
+
+    #[cfg(any(feature = "cuda", feature = "driver"))]
+    {
+        live_impl::execute_live_hierarchy(cfg)
     }
 }
 
-#[inline]
-fn sample_unit_open01(rng: &mut ChaCha8Rng) -> f64 {
-    loop {
-        let u: f64 = rng.random();
-        if u > 0.0 && u < 1.0 {
-            return u;
-        }
-    }
-}
+#[cfg(any(feature = "cuda", feature = "driver"))]
+mod live_impl {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
-#[inline]
-fn sample_normal(rng: &mut ChaCha8Rng) -> f64 {
-    let u1 = sample_unit_open01(rng);
-    let u2: f64 = rng.random();
-    (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
-}
-
-/// Marsaglia-Tsang Gamma(shape, 1.0) matching `crate::soh` fleet wear distribution.
-fn sample_gamma(rng: &mut ChaCha8Rng, shape: f64) -> f64 {
-    if shape < 1.0 {
-        let g = sample_gamma(rng, shape + 1.0);
-        return g * sample_unit_open01(rng).powf(1.0 / shape);
-    }
-    let d = shape - 1.0 / 3.0;
-    let c = 1.0 / (9.0 * d).sqrt();
-    loop {
-        let z = sample_normal(rng);
-        let v_root = 1.0 + c * z;
-        if v_root <= 0.0 {
-            continue;
-        }
-        let v = v_root * v_root * v_root;
-        let u = sample_unit_open01(rng);
-        let z2 = z * z;
-        if u < 1.0 - 0.0331 * z2 * z2 || u.ln() < 0.5 * z2 + d * (1.0 - v + v.ln()) {
-            return d * v;
-        }
-    }
-}
-
-#[inline]
-fn sample_beta(rng: &mut ChaCha8Rng, alpha: f64, beta: f64) -> f64 {
-    let x = sample_gamma(rng, alpha);
-    let y = sample_gamma(rng, beta);
-    x / (x + y)
-}
-
-/// Draws i.i.d. fleet wear from the exact `soh::draw_wear` mixture (`0.12` `Beta(6, 3)` degraded
-/// share, `0.88` `Beta(2, 7)` healthy share) plus a uniformly sampled thermal-fault target GPU.
-fn draw_stochastic_cluster_wear(seed: u64, total_gpus: usize) -> (Vec<f64>, usize) {
-    let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    let degraded_share = 0.12;
-    let mut wear = Vec::with_capacity(total_gpus);
-    for _ in 0..total_gpus {
-        let u: f64 = rng.random();
-        if u < degraded_share {
-            wear.push(sample_beta(&mut rng, 6.0, 3.0));
-        } else {
-            wear.push(sample_beta(&mut rng, 2.0, 7.0));
-        }
-    }
-    let fault_gpu = rng.random_range(0..total_gpus.max(1));
-    (wear, fault_gpu)
-}
-
-/// Runs the deterministic multi-seed 4-arm ablation benchmark comparing:
-/// 1. `baseline` (Unpartitioned + First-Fit + OSPF)
-/// 2. `ablation_static_split` (Static `green_24u_36b` + First-Fit + OSPF)
-/// 3. `ablation_health_only` (Unpartitioned + `place_min_waste` + LP/WCMP + Safety-Twin)
-/// 4. `coreweir` (Full 4-Tier Hierarchical Controller `L3 -> L2 -> L1 -> L0`)
-pub fn run_hierarchy_benchmark(cfg: &HierarchyConfig) -> Result<HierarchyReport> {
-    if cfg.n_nodes == 0 || cfg.gpus_per_node == 0 || cfg.steps == 0 || cfg.n_seeds == 0 {
-        return Err(CoreWeirError::Hierarchy(format!(
-            "n_nodes ({}), gpus_per_node ({}), steps ({}), and n_seeds ({}) must all be >= 1",
-            cfg.n_nodes, cfg.gpus_per_node, cfg.steps, cfg.n_seeds
-        )));
-    }
-    let l2_period = cfg.l2_period_steps.max(1);
-    let l3_period = cfg.l3_period_steps.max(1);
-
-    let total_gpus = cfg.n_nodes * cfg.gpus_per_node;
-    let job_gpus = (total_gpus / 2).max(1);
-    let base_sla_ms = 1.65;
-    let window_s = 0.25;
-    let crash_limit = 0.35;
-
-    let risk_model = fit_default_risk_model()?;
-    let site_assumptions = SiteAssumptions::default();
-
-    let mut base_runs = Vec::with_capacity(cfg.n_seeds);
-    let mut static_split_runs = Vec::with_capacity(cfg.n_seeds);
-    let mut health_only_runs = Vec::with_capacity(cfg.n_seeds);
-    let mut cw_runs = Vec::with_capacity(cfg.n_seeds);
-    let mut paired_gain_vs_base_pct = Vec::with_capacity(cfg.n_seeds);
-    let mut paired_gain_vs_split_pct = Vec::with_capacity(cfg.n_seeds);
-
-    let mut final_site_budget =
-        SitePolicy::new(site_assumptions).compute_budget(&ClusterTelemetrySummary::default(), false);
-
-    for s_idx in 0..cfg.n_seeds {
-        let trial_seed = cfg
-            .seed
-            .wrapping_add((s_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let (initial_wear, fault_gpu) = draw_stochastic_cluster_wear(trial_seed, total_gpus);
-
-        let b_res = run_fixed_l0_arm(
-            cfg,
-            &risk_model,
-            &initial_wear,
-            fault_gpu,
-            trial_seed,
-            job_gpus,
-            base_sla_ms,
-            window_s,
-            crash_limit,
-            l2_period,
-            0,     // profile 0 ("unpartitioned")
-            false, // First-Fit + OSPF (unverified)
-        )?;
-
-        let sp_res = run_fixed_l0_arm(
-            cfg,
-            &risk_model,
-            &initial_wear,
-            fault_gpu,
-            trial_seed,
-            job_gpus,
-            base_sla_ms,
-            window_s,
-            crash_limit,
-            l2_period,
-            3,     // profile 3 ("green_24u_36b" widest static SM split)
-            false, // First-Fit + OSPF (unverified)
-        )?;
-
-        let ho_res = run_fixed_l0_arm(
-            cfg,
-            &risk_model,
-            &initial_wear,
-            fault_gpu,
-            trial_seed,
-            job_gpus,
-            base_sla_ms,
-            window_s,
-            crash_limit,
-            l2_period,
-            0,    // profile 0 ("unpartitioned")
-            true, // L2 SafetyTwin + LP/WCMP + place_min_waste
-        )?;
-
-        let (cw_res, seed_budget) = run_coreweir_4tier_seed(
-            cfg,
-            &risk_model,
-            &site_assumptions,
-            &initial_wear,
-            fault_gpu,
-            trial_seed,
-            job_gpus,
-            base_sla_ms,
-            window_s,
-            crash_limit,
-            l2_period,
-            l3_period,
-        )?;
-        final_site_budget = seed_budget;
-
-        paired_gain_vs_base_pct
-            .push(100.0 * (cw_res.eta_cw - b_res.eta_cw) / b_res.eta_cw.max(1e-9));
-        paired_gain_vs_split_pct
-            .push(100.0 * (cw_res.eta_cw - sp_res.eta_cw) / sp_res.eta_cw.max(1e-9));
-
-        base_runs.push(b_res);
-        static_split_runs.push(sp_res);
-        health_only_runs.push(ho_res);
-        cw_runs.push(cw_res);
-    }
-
-    let baseline = aggregate_seed_runs("static_first_fit_unpartitioned", &base_runs);
-    let ablation_static_split =
-        aggregate_seed_runs("ablation_static_split_24u", &static_split_runs);
-    let ablation_health_only =
-        aggregate_seed_runs("ablation_health_only_unpartitioned", &health_only_runs);
-    let coreweir = aggregate_seed_runs("coreweir_4tier", &cw_runs);
-
-    let (eta_cw_gain_pct, eta_cw_gain_pct_ci95) = mean_and_t_ci95(&paired_gain_vs_base_pct);
-    let (eta_cw_vs_static_split_pct, _) = mean_and_t_ci95(&paired_gain_vs_split_pct);
-    let sla_gain_pct_pts = 100.0 * (coreweir.mean_sla_compliance - baseline.mean_sla_compliance);
-    let effective_time_loss_reduction =
-        (baseline.effective_time_loss - coreweir.effective_time_loss).max(0.0);
-
-    // Annualized facility energy, cooling water, and EUR impact on the reference 128-GPU fleet.
-    let burst_routes = route_plans(true)?;
-    let ref_fleet = crate::soh::build_fleet(&risk_model, cfg.seed.wrapping_add(1), 0.12)?;
-    let ctrl_run = run_controller(
-        &ref_fleet,
-        true,
-        false,
-        64,
-        crash_limit,
-        DEFAULT_CKPT_MIN,
-        COMM_SHARE,
-    )?;
-    let impact = site_impact(&ctrl_run, &burst_routes, &site_assumptions)?;
-
-    Ok(HierarchyReport {
-        is_simulated: true,
-        config: cfg.clone(),
-        baseline,
-        ablation_static_split,
-        ablation_health_only,
-        coreweir,
-        eta_cw_gain_pct,
-        eta_cw_gain_pct_ci95,
-        eta_cw_vs_static_split_pct,
-        sla_gain_pct_pts,
-        effective_time_loss_reduction,
-        site_impact: impact,
-        final_site_budget,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_coreweir_4tier_seed(
-    cfg: &HierarchyConfig,
-    risk_model: &RiskModel,
-    site_assumptions: &SiteAssumptions,
-    initial_wear: &[f64],
-    fault_gpu: usize,
-    trial_seed: u64,
-    job_gpus: usize,
-    base_sla_ms: f64,
-    window_s: f64,
-    crash_limit: f64,
-    l2_period: usize,
-    l3_period: usize,
-) -> Result<(SingleSeedMetrics, SiteBudget)> {
-    let total_gpus = cfg.n_nodes * cfg.gpus_per_node;
-    let site_policy = SitePolicy::new(*site_assumptions);
-    let mut coordinator =
-        ClusterCoordinator::new(risk_model.clone(), base_sla_ms, 150.0, crash_limit)?;
-
-    let mut nodes = Vec::with_capacity(cfg.n_nodes);
-    for n in 0..cfg.n_nodes {
-        let base_id = n * cfg.gpus_per_node;
-        let mut sims = Vec::with_capacity(cfg.gpus_per_node);
-        for s in 0..cfg.gpus_per_node {
-            let gid = base_id + s;
-            let mut sim = SimulatedGpuBackend::rtx5080_like(gid as u32, &[8, 16, 24]);
-            sim.set_degradation(initial_wear[gid]);
-            sims.push(sim);
-        }
-        nodes.push(NodeSupervisor::new_simulated(
-            n,
-            base_id,
-            sims,
-            base_sla_ms,
-            RooflineConfig::default(),
-        )?);
-    }
-
-    let mut cluster_summary = ClusterTelemetrySummary {
-        active_gpus: total_gpus,
-        ..ClusterTelemetrySummary::default()
+    use coreweir::backend::{
+        CudaGreenContextBackend, CudaStreamPriorityBackend, GpuPartitionBackend,
     };
-    let mut site_budget = site_policy.compute_budget(&cluster_summary, false);
-
-    let init_obs: Vec<(usize, GpuSnapshot, f64, f64)> = (0..total_gpus)
-        .map(|gid| {
-            let node_id = gid / cfg.gpus_per_node;
-            let snap = GpuSnapshot::synthetic(58, 87, 20, 0);
-            (node_id, snap, initial_wear[gid], 0.0)
-        })
-        .collect();
-    let mut latest_fleet = coordinator.build_live_fleet_smoothed(&init_obs)?;
-
-    let mut twin_rejections = 0usize;
-    let mut unsafe_plans_executed = 0usize;
-
-    let mut current_directive = match coordinator.compute_directive(
-        &latest_fleet,
-        &site_budget,
-        site_assumptions.gpus,
-        false,
-        job_gpus,
-    ) {
-        Ok(dir) => {
-            if !dir.verified_by_twin {
-                unsafe_plans_executed += 1;
-            }
-            for node in &mut nodes {
-                node.apply_directive(&dir)?;
-            }
-            Some(dir)
-        }
-        Err(_) => {
-            twin_rejections += 1;
-            None
-        }
+    use coreweir::nvml::normalize_pci_bus_id;
+    use coreweir::os_telemetry::{probe_loopback_fabric, OsTelemetryProvider};
+    use coreweir::roofline::RooflineConfig;
+    use coreweir::silicon::{
+        device_count, CudaBuffer, CudaEvent, CudaStream, GreenContextNwaySplit, SiliconController,
+        StreamRef,
     };
+    use coreweir::telemetry::{discover_telemetry, GenericPowerSampler, TelemetryProvider};
 
-    let mut wear_vec = initial_wear.to_vec();
-    let mut useful_ops = 0u64;
-    let mut bg_ops = 0.0_f64;
-    let mut bg_shortfall = 0.0_f64;
-    let mut energy_j = 0.0_f64;
-    let mut sla_sum = 0.0_f64;
-    let mut sla_count = 0usize;
-    let mut loss_sum = 0.0_f64;
-    let mut failovers = 0usize;
-    let mut offline_steps = 0usize;
-    let mut switches = 0usize;
-    let mut power_trims = 0usize;
+    use crate::impact::site_impact;
+    use crate::placement::place_first_fit;
+    use crate::routing::{network_waste, ospf_route, route_plans_for_graph};
+    use crate::twin::run_controller;
 
-    let mut prev_offline = false;
-    let mut prev_burst = false;
+    use super::*;
 
-    for step in 0..cfg.steps {
-        let burst = step >= cfg.burst_step_range.0 && step < cfg.burst_step_range.1;
-        let offline = step >= cfg.offline_step_range.0 && step < cfg.offline_step_range.1;
-        let fault_injected = step == cfg.thermal_fault_step;
-
-        if fault_injected && fault_gpu < total_gpus {
-            let f_node = fault_gpu / cfg.gpus_per_node;
-            let f_slot = fault_gpu % cfg.gpus_per_node;
-            wear_vec[fault_gpu] = wear_vec[fault_gpu].max(0.76);
-            nodes[f_node].inject_fault(f_slot, 32.0, wear_vec[fault_gpu])?;
+    fn match_nvml_device(
+        telemetry: &dyn TelemetryProvider,
+        cuda_pci_bus_id: &str,
+        fallback_idx: i32,
+    ) -> Result<u32> {
+        let count = telemetry.device_count();
+        if count == 0 {
+            return Err(CoreWeirError::TelemetryUnavailable(
+                "Telemetry provider reported 0 devices".to_string(),
+            ));
         }
-
-        if step % l3_period == 0 || offline != prev_offline {
-            site_budget = site_policy.compute_budget(&cluster_summary, offline);
-        }
-
-        if step % l2_period == 0
-            || offline != prev_offline
-            || burst != prev_burst
-            || fault_injected
-        {
-            match coordinator.compute_directive(
-                &latest_fleet,
-                &site_budget,
-                site_assumptions.gpus,
-                burst,
-                job_gpus,
-            ) {
-                Ok(dir) => {
-                    if !dir.verified_by_twin {
-                        unsafe_plans_executed += 1;
+        if let Some(want) = normalize_pci_bus_id(cuda_pci_bus_id) {
+            for idx in 0..count {
+                if let Ok(caps) = telemetry.device_capabilities(idx) {
+                    if caps
+                        .pci_bus_id
+                        .as_deref()
+                        .and_then(normalize_pci_bus_id)
+                        .as_deref()
+                        == Some(want.as_str())
+                    {
+                        return Ok(idx);
                     }
-                    for node in &mut nodes {
-                        node.apply_directive(&dir)?;
-                    }
-                    current_directive = Some(dir);
-                }
-                Err(_) => {
-                    twin_rejections += 1;
                 }
             }
-        }
-        prev_offline = offline;
-        prev_burst = burst;
-
-        if current_directive
-            .as_ref()
-            .is_some_and(|d| d.offline_fallback)
-            || (current_directive.is_none() && offline)
-        {
-            offline_steps += 1;
-        }
-
-        let wl = step_workload_kind(step, cfg.steps, burst);
-        let step_seed = trial_seed.wrapping_add((step as u64).wrapping_mul(10_007));
-
-        let mut step_obs = Vec::with_capacity(total_gpus);
-        let mut step_soh_sum = 0.0_f64;
-        let mut step_degraded = 0usize;
-        let mut step_sla_acc = 0.0_f64;
-
-        for node in &mut nodes {
-            let rep = node.step_simulated(wl, window_s, risk_model, step_seed)?;
-            let ewma_ths = node.ewma_throttle_fractions();
-
-            useful_ops += rep.summary.useful_ops;
-            bg_ops += rep.summary.bg_ops;
-            bg_shortfall += rep.summary.bg_shortfall;
-            energy_j += rep.summary.energy_j;
-            failovers += rep.summary.failover_events;
-            step_degraded += rep.summary.degraded_gpus;
-
-            for (((&gid, snap), (&soh, &comp)), &ewma_th) in rep
-                .summary
-                .gpu_ids
-                .iter()
-                .zip(rep.summary.snapshots.iter())
-                .zip(
-                    rep.summary
-                        .soh_scores
-                        .iter()
-                        .zip(rep.summary.sla_compliance.iter()),
-                )
-                .zip(ewma_ths.iter())
-            {
-                step_obs.push((rep.summary.node_id, snap.clone(), wear_vec[gid], ewma_th));
-                step_soh_sum += soh;
-                step_sla_acc += comp;
-                sla_sum += comp;
-                sla_count += 1;
-            }
-
-            for dec in &rep.l0_decisions {
-                if dec.previous_label != dec.next_label {
-                    switches += 1;
-                }
-                if dec.recommended_power_cap_w.is_some_and(|w| w < 149.0) {
-                    power_trims += 1;
-                }
+            if count > 1 {
+                return Err(CoreWeirError::TelemetryUnavailable(format!(
+                    "No telemetry device matched CUDA PCI bus ID {cuda_pci_bus_id}"
+                )));
             }
         }
+        let idx = fallback_idx.max(0) as u32;
+        if idx < count {
+            Ok(idx)
+        } else {
+            Ok(0)
+        }
+    }
 
-        latest_fleet = coordinator.build_live_fleet_smoothed(&step_obs)?;
+    struct KernelBuffers {
+        u_in: CudaBuffer,
+        u_out: CudaBuffer,
+        u_n: i32,
+        u_blocks: i32,
+        bg_fma: CudaBuffer,
+        bg_fma_n: i32,
+        bg_fma_blocks: i32,
+    }
 
-        let step_loss = if let Some(dir) = &current_directive {
-            let live_place = evaluate_placement(
-                &latest_fleet,
-                &dir.placement.gpu_idx,
-                &dir.placement.plan_id,
-                &dir.placement.label,
-                DEFAULT_HOURS,
-                DEFAULT_CKPT_MIN,
-                DEFAULT_RESTART_MIN,
+    impl KernelBuffers {
+        fn allocate(ctrl: &SiliconController, total_sms: i32) -> Result<Self> {
+            ctrl.bind_device()?;
+            let init_stream = CudaStream::new()?;
+            let u_blocks = 16_i32;
+            let u_n = u_blocks * 256 * 4;
+            let mut u_in = CudaBuffer::alloc_f32(u_n as usize)?;
+            let u_out = CudaBuffer::alloc_f32(u_blocks as usize)?;
+            u_in.fill_f32(init_stream.stream_ref(), u_n, 4242)?;
+
+            let bg_fma_n = 2 * 1024 * 1024;
+            let bg_fma_blocks = (total_sms * 2).clamp(16, 256);
+            let mut bg_fma = CudaBuffer::alloc_f32(bg_fma_n as usize)?;
+            bg_fma.fill_f32(init_stream.stream_ref(), bg_fma_n, 9001)?;
+
+            ctrl.stream_synchronize(init_stream.stream_ref())?;
+            Ok(Self {
+                u_in,
+                u_out,
+                u_n,
+                u_blocks,
+                bg_fma,
+                bg_fma_n,
+                bg_fma_blocks,
+            })
+        }
+    }
+
+    fn linear_p95_ms(latencies_ms: &[f64]) -> Result<f64> {
+        if latencies_ms.is_empty() {
+            return Ok(0.0);
+        }
+        let mut sorted = Vec::with_capacity(latencies_ms.len());
+        for &v in latencies_ms {
+            if !v.is_finite() || v < 0.0 {
+                return Err(CoreWeirError::Backend(format!(
+                    "Latency sample must be finite and >= 0, got {v}"
+                )));
+            }
+            sorted.push(v);
+        }
+        sorted.sort_by(f64::total_cmp);
+        if sorted.len() == 1 {
+            return Ok(sorted[0]);
+        }
+        let pos = 0.95 * ((sorted.len() - 1) as f64);
+        let lo = pos.floor() as usize;
+        let hi = pos.ceil() as usize;
+        Ok(sorted[lo] + (pos - (lo as f64)) * (sorted[hi] - sorted[lo]))
+    }
+
+    fn measure_solo_p95_ms(ctrl: &SiliconController, bufs: &mut KernelBuffers) -> Result<f64> {
+        ctrl.bind_device()?;
+        let stream = CudaStream::new()?;
+        let ev_s = CudaEvent::new(true)?;
+        let ev_e = CudaEvent::new(true)?;
+
+        for _ in 0..8 {
+            ctrl.launch_urgent_reduce(
+                stream.stream_ref(),
+                &bufs.u_in,
+                &mut bufs.u_out,
+                bufs.u_n,
+                128,
+                bufs.u_blocks,
             )?;
-            let g = build_fabric(burst);
-            let demand = if burst {
-                DEMAND_BURST_GBPS
-            } else {
-                DEMAND_NORMAL_GBPS
-            };
-            let live_route = if dir.offline_fallback {
-                wcmp_route(&g, demand)?
-            } else {
-                let src = g.node_id(SRC_NODE)?;
-                let dst = g.node_id(DST_NODE)?;
-                solve_min_congestion_routing(&g, src, dst, demand, "lp", "LP")?
-            };
-            let net_stretch = network_waste(live_route.peak_load, COMM_SHARE);
-            (1.0 - (1.0 - live_place.rollback_share).max(0.0)
-                / (live_place.straggler_slowdown * (1.0 + net_stretch)))
-                .clamp(0.0, 1.0)
+        }
+        ctrl.stream_synchronize(stream.stream_ref())?;
+
+        let mut lats = Vec::with_capacity(24);
+        for _ in 0..24 {
+            ev_s.record(stream.stream_ref())?;
+            ctrl.launch_urgent_reduce(
+                stream.stream_ref(),
+                &bufs.u_in,
+                &mut bufs.u_out,
+                bufs.u_n,
+                128,
+                bufs.u_blocks,
+            )?;
+            ev_e.record(stream.stream_ref())?;
+            ev_e.synchronize()?;
+            lats.push(f64::from(ev_s.elapsed_ms(&ev_e)?));
+        }
+        linear_p95_ms(&lats)
+    }
+
+    fn build_nway_partition_plan(
+        total_sms: i32,
+        min_part: i32,
+        align: i32,
+        requested_workers: usize,
+    ) -> Option<Vec<i32>> {
+        if requested_workers < 2 || min_part <= 0 || total_sms < min_part * 2 {
+            return None;
+        }
+        let step = align.max(min_part).max(1);
+        let max_parts = (total_sms / step).min(8) as usize;
+        let k = requested_workers.min(max_parts);
+        if k < 2 {
+            return None;
+        }
+        let per = ((total_sms / (k as i32)) / step).max(1) * step;
+        let per = if per * ((k - 1) as i32) + min_part <= total_sms {
+            per
         } else {
-            0.25
+            step
         };
-        loss_sum += step_loss;
-
-        cluster_summary = ClusterTelemetrySummary {
-            total_useful_ops: useful_ops,
-            total_energy_j: energy_j,
-            cluster_eta_cw: (useful_ops as f64) / energy_j.max(1e-6),
-            mean_sla_compliance: step_sla_acc / (total_gpus as f64),
-            active_gpus: total_gpus,
-            degraded_gpus: step_degraded,
-            mean_soh: step_soh_sum / (total_gpus as f64),
-            twin_rejections,
-            unsafe_plans_executed,
-        };
+        let mut parts = vec![per; k - 1];
+        let carved: i32 = parts.iter().sum();
+        let rem = total_sms - carved;
+        if rem < min_part {
+            return None;
+        }
+        parts.push(rem.min(total_sms - carved));
+        Some(parts)
     }
 
-    Ok((
-        SingleSeedMetrics {
-            useful_ops,
-            bg_ops,
-            bg_shortfall,
-            energy_j,
-            eta_cw: (useful_ops as f64) / energy_j.max(1e-6),
-            mean_sla: sla_sum / (sla_count.max(1) as f64),
-            eff_loss: loss_sum / (cfg.steps as f64),
-            twin_rejections,
-            unsafe_plans_executed,
-            failovers,
-            offline_steps,
-            switches,
-            power_trims,
-        },
-        site_budget,
-    ))
-}
+    #[allow(clippy::too_many_arguments)]
+    fn run_gpu_window(
+        ctrl: &SiliconController,
+        telemetry: &Arc<dyn TelemetryProvider>,
+        nvml_idx: u32,
+        urgent_stream: StreamRef<'_>,
+        bg_stream: StreamRef<'_>,
+        extra_worker_streams: &[StreamRef<'_>],
+        bufs: &mut KernelBuffers,
+        window_s: f64,
+    ) -> Result<(Vec<f64>, u64, f64, f64, f64)> {
+        ctrl.bind_device()?;
 
-#[allow(clippy::too_many_arguments)]
-fn run_fixed_l0_arm(
-    cfg: &HierarchyConfig,
-    risk_model: &RiskModel,
-    initial_wear: &[f64],
-    fault_gpu: usize,
-    trial_seed: u64,
-    job_gpus: usize,
-    base_sla_ms: f64,
-    window_s: f64,
-    crash_limit: f64,
-    l2_period: usize,
-    fixed_profile_idx: usize,
-    use_health_and_twin_l2: bool,
-) -> Result<SingleSeedMetrics> {
-    let total_gpus = cfg.n_nodes * cfg.gpus_per_node;
-    let mut sims = Vec::with_capacity(total_gpus);
-    for (gid, &w) in initial_wear.iter().enumerate() {
-        let mut sim = SimulatedGpuBackend::rtx5080_like(gid as u32, &[8, 16, 24]);
-        sim.set_degradation(w);
-        let target_idx = fixed_profile_idx.min(sim.profiles().len().saturating_sub(1));
-        sim.select_profile(target_idx)?;
-        sims.push(sim);
+        // Warmup 2 urgent + 1 bg launch before opening sampler window.
+        for _ in 0..2 {
+            ctrl.launch_urgent_reduce(
+                urgent_stream,
+                &bufs.u_in,
+                &mut bufs.u_out,
+                bufs.u_n,
+                128,
+                bufs.u_blocks,
+            )?;
+        }
+        ctrl.launch_fma_compute(
+            bg_stream,
+            &mut bufs.bg_fma,
+            bufs.bg_fma_n,
+            320,
+            bufs.bg_fma_blocks,
+        )?;
+        ctrl.stream_synchronize(urgent_stream)?;
+        ctrl.stream_synchronize(bg_stream)?;
+
+        let sampler = GenericPowerSampler::start(
+            Arc::clone(telemetry),
+            nvml_idx,
+            ((window_s * 1000.0).ceil() as u64).max(100),
+            25,
+        )?;
+
+        let ev_s = CudaEvent::new(true)?;
+        let ev_e = CudaEvent::new(true)?;
+        let target_dur = Duration::from_secs_f64(window_s);
+        let t_start = Instant::now();
+
+        let mut latencies_ms = Vec::with_capacity(256);
+        let mut bg_launches = 0u64;
+        let mut step_idx = 0usize;
+
+        while t_start.elapsed() < target_dur {
+            // Queue background compute wave on background stream(s) to contend with urgent work.
+            ctrl.launch_fma_compute(
+                bg_stream,
+                &mut bufs.bg_fma,
+                bufs.bg_fma_n,
+                320,
+                bufs.bg_fma_blocks,
+            )?;
+            bg_launches += 1;
+
+            if !extra_worker_streams.is_empty() {
+                let ws = extra_worker_streams[step_idx % extra_worker_streams.len()];
+                ctrl.launch_fma_compute(
+                    ws,
+                    &mut bufs.bg_fma,
+                    bufs.bg_fma_n,
+                    160,
+                    (bufs.bg_fma_blocks / 2).max(8),
+                )?;
+                bg_launches += 1;
+            }
+
+            ev_s.record(urgent_stream)?;
+            ctrl.launch_urgent_reduce(
+                urgent_stream,
+                &bufs.u_in,
+                &mut bufs.u_out,
+                bufs.u_n,
+                128,
+                bufs.u_blocks,
+            )?;
+            ev_e.record(urgent_stream)?;
+            ev_e.synchronize()?;
+            latencies_ms.push(f64::from(ev_s.elapsed_ms(&ev_e)?));
+            step_idx += 1;
+        }
+
+        // R3-07: Drain ALL active streams before stopping power sampler so tail energy is captured.
+        ctrl.stream_synchronize(urgent_stream)?;
+        ctrl.stream_synchronize(bg_stream)?;
+        for &ws in extra_worker_streams {
+            ctrl.stream_synchronize(ws)?;
+        }
+
+        let energy_win = sampler.stop()?;
+        let urgent_ops = latencies_ms.len() as u64;
+        let bg_progress = bg_launches as f64;
+        Ok((
+            latencies_ms,
+            urgent_ops,
+            bg_progress,
+            energy_win.energy_j,
+            energy_win.duration_s,
+        ))
     }
 
-    let mut coordinator = if use_health_and_twin_l2 {
-        Some(ClusterCoordinator::new(
+    fn backend_for_device(
+        ctrl: &SiliconController,
+        telemetry: &Arc<dyn TelemetryProvider>,
+    ) -> Result<Box<dyn GpuPartitionBackend>> {
+        let meta = ctrl.query_meta()?;
+        if meta.supports_green_ctx && meta.sm_info.total_sms >= meta.sm_info.min_partition_size * 2 {
+            let align = meta
+                .sm_info
+                .min_partition_size
+                .max(meta.sm_info.coscheduled_alignment)
+                .max(1);
+            let targets: Vec<i32> = [1, 2, 3]
+                .into_iter()
+                .map(|m| m * align)
+                .filter(|&t| meta.sm_info.total_sms - t >= meta.sm_info.min_partition_size)
+                .collect();
+            if !targets.is_empty() {
+                if let Ok(gc) =
+                    CudaGreenContextBackend::new_with_telemetry(ctrl, &targets, Some(telemetry.as_ref()))
+                {
+                    return Ok(Box::new(gc));
+                }
+            }
+        }
+        let sp = CudaStreamPriorityBackend::new_with_telemetry(
+            ctrl.device_index(),
+            Some(telemetry.as_ref()),
+        )?;
+        Ok(Box::new(sp))
+    }
+
+    struct LiveGpuDevice {
+        nvml_idx: u32,
+        caps: DeviceCapabilities,
+        ctrl: SiliconController,
+        bufs: KernelBuffers,
+        solo_p95_ms: f64,
+        base_sla_ms: f64,
+        nominal_power_w: f64,
+        power_bounds_w: Option<(f64, f64)>,
+        initial_power_w: Option<f64>,
+    }
+
+    struct ArmGpuOutput {
+        latencies_ms: Vec<f64>,
+        urgent_ops: u64,
+        bg_progress: f64,
+        energy_j: f64,
+        duration_s: f64,
+    }
+
+    fn run_arm_across_devices(
+        devices: &mut [LiveGpuDevice],
+        stream_pairs: &[(u64, u64)],
+        extra_streams_dev0: &[u64],
+        telemetry: &Arc<dyn TelemetryProvider>,
+        window_s: f64,
+    ) -> Result<Vec<ArmGpuOutput>> {
+        if devices.len() != stream_pairs.len() {
+            return Err(CoreWeirError::Hierarchy(format!(
+                "device count ({}) != stream pair count ({})",
+                devices.len(),
+                stream_pairs.len()
+            )));
+        }
+        if devices.len() == 1 {
+            let dev = &mut devices[0];
+            let (u_raw, bg_raw) = stream_pairs[0];
+            // SAFETY: Streams live inside the active backend for the duration of this window.
+            let u_s = unsafe { StreamRef::from_raw_unchecked(u_raw) };
+            // SAFETY: Streams live inside the active backend for the duration of this window.
+            let bg_s = unsafe { StreamRef::from_raw_unchecked(bg_raw) };
+            let extra_refs: Vec<StreamRef<'_>> = extra_streams_dev0
+                .iter()
+                // SAFETY: Streams live inside `GreenContextNwaySplit` for the duration of this window.
+                .map(|&h| unsafe { StreamRef::from_raw_unchecked(h) })
+                .collect();
+            let (latencies_ms, urgent_ops, bg_progress, energy_j, duration_s) = run_gpu_window(
+                &dev.ctrl,
+                telemetry,
+                dev.nvml_idx,
+                u_s,
+                bg_s,
+                &extra_refs,
+                &mut dev.bufs,
+                window_s,
+            )?;
+            return Ok(vec![ArmGpuOutput {
+                latencies_ms,
+                urgent_ops,
+                bg_progress,
+                energy_j,
+                duration_s,
+            }]);
+        }
+
+        let results: Vec<Result<ArmGpuOutput>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(devices.len());
+            for (dev, &(u_raw, bg_raw)) in devices.iter_mut().zip(stream_pairs.iter()) {
+                let tel = Arc::clone(telemetry);
+                handles.push(scope.spawn(move || {
+                    // SAFETY: Streams live inside the active per-device backend for this window.
+                    let u_s = unsafe { StreamRef::from_raw_unchecked(u_raw) };
+                    // SAFETY: Streams live inside the active per-device backend for this window.
+                    let bg_s = unsafe { StreamRef::from_raw_unchecked(bg_raw) };
+                    let (latencies_ms, urgent_ops, bg_progress, energy_j, duration_s) =
+                        run_gpu_window(
+                            &dev.ctrl,
+                            &tel,
+                            dev.nvml_idx,
+                            u_s,
+                            bg_s,
+                            &[],
+                            &mut dev.bufs,
+                            window_s,
+                        )?;
+                    Ok(ArmGpuOutput {
+                        latencies_ms,
+                        urgent_ops,
+                        bg_progress,
+                        energy_j,
+                        duration_s,
+                    })
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(CoreWeirError::Hierarchy(
+                            "Multi-GPU worker thread panicked during window execution".to_string(),
+                        ))
+                    })
+                })
+                .collect()
+        });
+
+        results.into_iter().collect()
+    }
+
+    pub fn execute_live_hierarchy(cfg: &LiveHierarchyConfig) -> Result<LiveHierarchyReport> {
+        let telemetry = discover_telemetry()?;
+        let os_prov = OsTelemetryProvider::new()?;
+        let cuda_n = device_count()?;
+        if cuda_n <= 0 {
+            return Err(CoreWeirError::TelemetryUnavailable(
+                "No CUDA GPU devices detected".to_string(),
+            ));
+        }
+
+        let multi_gpu = cuda_n >= 2 && cfg.workers >= 2;
+        let device_ordinals: Vec<i32> = if multi_gpu {
+            let nw = cfg.workers.min(cuda_n as usize) as i32;
+            (0..nw).collect()
+        } else {
+            if cfg.device_index >= cuda_n {
+                return Err(CoreWeirError::TelemetryUnavailable(format!(
+                    "Requested device_index {} out of range ({} CUDA devices)",
+                    cfg.device_index, cuda_n
+                )));
+            }
+            vec![cfg.device_index]
+        };
+
+        let mut devices = Vec::with_capacity(device_ordinals.len());
+        for &cuda_idx in &device_ordinals {
+            let ctrl = SiliconController::new(cuda_idx)?;
+            let meta = ctrl.query_meta()?;
+            let nvml_idx = match_nvml_device(telemetry.as_ref(), &meta.pci_bus_id, cuda_idx)?;
+            let caps = telemetry.device_capabilities(nvml_idx)?;
+            let snap = telemetry.snapshot(nvml_idx)?;
+            let power_bounds_w = telemetry.power_limit_bounds_w(nvml_idx).ok().flatten();
+            let nominal_power_w = snap
+                .power_limit_w
+                .or(snap.power_default_limit_w)
+                .or(power_bounds_w.map(|(_, hi)| hi))
+                .ok_or_else(|| {
+                    CoreWeirError::TelemetryUnavailable(format!(
+                        "GPU {} ({}) reported no power limit or power bounds",
+                        nvml_idx, caps.name
+                    ))
+                })?;
+            let mut bufs = KernelBuffers::allocate(&ctrl, meta.sm_info.total_sms)?;
+            let solo_p95_ms = measure_solo_p95_ms(&ctrl, &mut bufs)?;
+            let base_sla_ms = (solo_p95_ms * 2.5).max(0.15);
+            devices.push(LiveGpuDevice {
+                nvml_idx,
+                caps,
+                ctrl,
+                bufs,
+                solo_p95_ms,
+                base_sla_ms,
+                nominal_power_w,
+                power_bounds_w,
+                initial_power_w: snap.power_w,
+            });
+        }
+
+        let mut nway_split: Option<GreenContextNwaySplit> = None;
+        let (n_workers, hardware_mode) = if multi_gpu {
+            let nw = devices.len();
+            (nw, format!("multi_gpu_{nw}_devices"))
+        } else {
+            let meta0 = devices[0].ctrl.query_meta()?;
+            if cfg.workers >= 2 && meta0.supports_green_ctx {
+                if let Some(parts) = build_nway_partition_plan(
+                    meta0.sm_info.total_sms,
+                    meta0.sm_info.min_partition_size,
+                    meta0.sm_info.coscheduled_alignment,
+                    cfg.workers,
+                ) {
+                    let split = devices[0].ctrl.create_nway_split(
+                        &parts,
+                        false,
+                        meta0.supports_balanced_wq,
+                        None,
+                        true,
+                    )?;
+                    let verified_sets = devices[0].ctrl.probe_nway_sm_ids(&split, 16, 50_000)?;
+                    let nw = verified_sets.len();
+                    nway_split = Some(split);
+                    (nw, format!("single_gpu_{nw}way_green_context"))
+                } else {
+                    (1, "single_gpu_1way".to_string())
+                }
+            } else {
+                (1, "single_gpu_1way".to_string())
+            }
+        };
+
+        let job_gpus = devices.len();
+        let base_sla_ms =
+            devices.iter().map(|d| d.base_sla_ms).sum::<f64>() / (devices.len() as f64);
+        let nominal_gpu_power_w =
+            devices.iter().map(|d| d.nominal_power_w).sum::<f64>() / (devices.len() as f64);
+        let agg_bounds = devices.iter().filter_map(|d| d.power_bounds_w).reduce(
+            |(lo_a, hi_a), (lo_b, hi_b)| (lo_a.max(lo_b), hi_a.min(hi_b)),
+        );
+        let mean_init_power_w = {
+            let vals: Vec<f64> = devices.iter().filter_map(|d| d.initial_power_w).collect();
+            if vals.is_empty() {
+                None
+            } else {
+                Some(vals.iter().sum::<f64>() / (vals.len() as f64))
+            }
+        };
+
+        let mut backends_base = Vec::with_capacity(devices.len());
+        let mut backends_static = Vec::with_capacity(devices.len());
+        let mut backends_health = Vec::with_capacity(devices.len());
+        let mut backends_cw = Vec::with_capacity(devices.len());
+        for dev in &devices {
+            backends_base.push(backend_for_device(&dev.ctrl, &telemetry)?);
+            let mut b_st = backend_for_device(&dev.ctrl, &telemetry)?;
+            let last_idx = b_st.profiles().len().saturating_sub(1);
+            b_st.select_profile(last_idx)?;
+            backends_static.push(b_st);
+            backends_health.push(backend_for_device(&dev.ctrl, &telemetry)?);
+            backends_cw.push(backend_for_device(&dev.ctrl, &telemetry)?);
+        }
+
+        let mut l0_cfg = RooflineConfig::default();
+        if let Some((min_w, max_w)) = agg_bounds {
+            if max_w >= min_w {
+                l0_cfg.min_power_w = min_w;
+                l0_cfg.max_power_w = Some(nominal_gpu_power_w.clamp(min_w, max_w));
+            }
+        }
+
+        let mut supervisor = NodeSupervisor::new(0, 0, backends_cw, base_sla_ms, l0_cfg)?;
+        let risk_model = RiskModel::calibrated_prior();
+        let site_assumptions = SiteAssumptions::from_measured_node(mean_init_power_w, 1.2, 1024);
+        let site_policy = SitePolicy::new(site_assumptions);
+        let mut coordinator = ClusterCoordinator::new(
             risk_model.clone(),
             base_sla_ms,
-            150.0,
-            crash_limit,
-        )?)
-    } else {
-        None
-    };
-    let static_budget = SitePolicy::new(SiteAssumptions::default())
-        .compute_budget(&ClusterTelemetrySummary::default(), false);
+            nominal_gpu_power_w,
+            agg_bounds,
+            0.35,
+        )?;
+        let mut health_coord = ClusterCoordinator::new(
+            risk_model.clone(),
+            base_sla_ms,
+            nominal_gpu_power_w,
+            agg_bounds,
+            0.35,
+        )?;
 
-    let mut wear_vec = initial_wear.to_vec();
-    let mut ewma_th_vec = vec![0.0_f64; total_gpus];
-    let mut active_gpu_idx: Vec<usize> = (0..job_gpus).collect();
+        let mut base_rounds = Vec::with_capacity(cfg.rounds);
+        let mut static_rounds = Vec::with_capacity(cfg.rounds);
+        let mut health_rounds = Vec::with_capacity(cfg.rounds);
+        let mut cw_rounds = Vec::with_capacity(cfg.rounds);
+        let mut paired_gain_base_pct = Vec::with_capacity(cfg.rounds);
+        let mut paired_gain_split_pct = Vec::with_capacity(cfg.rounds);
 
-    let mut useful_ops = 0u64;
-    let mut bg_ops = 0.0_f64;
-    let mut bg_shortfall = 0.0_f64;
-    let mut energy_j = 0.0_f64;
-    let mut sla_sum = 0.0_f64;
-    let mut sla_count = 0usize;
-    let mut loss_sum = 0.0_f64;
-    let mut twin_rejections = 0usize;
-    let mut unsafe_plans_executed = 0usize;
-    let mut offline_steps = 0usize;
+        let mut last_os_host = os_prov.snapshot()?;
+        let mut last_loopback = probe_loopback_fabric(128 * 1024, 15)?;
+        let mut final_site_budget =
+            site_policy.compute_budget(&ClusterTelemetrySummary::default(), false);
+        let mut last_site_impact: Option<SiteImpact> = None;
 
-    let offered_bg_per_gpu = window_s * NOMINAL_BG_OPS_PER_S;
-    let mut prev_offline = false;
-    let mut prev_burst = false;
+        for round in 0..cfg.rounds {
+            let os_host = os_prov.snapshot()?;
+            let loopback = probe_loopback_fabric(128 * 1024, 15)?;
+            let burst = round % 2 == 1;
 
-    for step in 0..cfg.steps {
-        let burst = step >= cfg.burst_step_range.0 && step < cfg.burst_step_range.1;
-        let offline = step >= cfg.offline_step_range.0 && step < cfg.offline_step_range.1;
-        let fault_injected = step == cfg.thermal_fault_step;
+            let mut graph = Graph::from_measured_host_fabric(&os_host.nics, &loopback, 1.0)?;
+            let (src, dst) = graph.default_endpoints()?;
+            if burst {
+                let _ = graph.degrade_lowest_latency_lane(src, 0.5);
+            }
+            let total_cap = graph.total_egress_capacity_gbps(src).max(0.5);
+            let max_edge_cap = graph.max_egress_edge_capacity_gbps(src).max(0.2);
+            let demand_gbps = if burst {
+                (max_edge_cap * 1.10).min(total_cap * 0.72).max(0.2)
+            } else {
+                (total_cap * 0.40).max(0.2)
+            };
 
-        if fault_injected && fault_gpu < total_gpus {
-            wear_vec[fault_gpu] = wear_vec[fault_gpu].max(0.76);
-            sims[fault_gpu].set_degradation(wear_vec[fault_gpu]);
-            sims[fault_gpu].inject_thermal_stress(32.0);
-        }
+            let extra_raw_dev0: Vec<u64> = match &nway_split {
+                Some(sp) => (1..sp.partition_count())
+                    .filter_map(|i| sp.stream(i))
+                    .collect(),
+                None => Vec::new(),
+            };
 
-        let wl = step_workload_kind(step, cfg.steps, burst);
-        let step_seed = trial_seed.wrapping_add((step as u64).wrapping_mul(10_007));
-
-        let mut fleet_records = Vec::with_capacity(total_gpus);
-        for (gid, sim) in sims.iter_mut().enumerate() {
-            let gpu_seed = step_seed ^ ((gid as u64).wrapping_mul(0x517C_C1B7_2722_0A95));
-            let out = sim.simulate_window_with_load(
-                wl,
-                window_s,
-                DEFAULT_SIM_URGENT_RATE_OPS_S,
-                1.0,
-                None,
-                gpu_seed,
-            );
-            let hits = out
-                .latencies_ms
+            // 1. Baseline arm (profile 0 unpartitioned + OSPF + First-Fit unverified)
+            for b in &mut backends_base {
+                b.select_profile(0)?;
+            }
+            let b_streams: Vec<(u64, u64)> = backends_base
                 .iter()
-                .filter(|&&l| l <= base_sla_ms)
-                .count();
-            let comp = if out.latencies_ms.is_empty() {
-                1.0
-            } else {
-                (hits as f64) / (out.latencies_ms.len() as f64)
-            };
-            let useful = ((out.urgent_ops as f64) * comp).round() as u64;
-
-            useful_ops += useful;
-            bg_ops += out.bg_ops;
-            bg_shortfall += (offered_bg_per_gpu - out.bg_ops).max(0.0);
-            energy_j += out.energy_j;
-            sla_sum += comp;
-            sla_count += 1;
-
-            let inst_th = if out.snapshot.is_thermal_throttled() {
-                1.0
-            } else {
-                0.0
-            };
-            ewma_th_vec[gid] = 0.65 * ewma_th_vec[gid] + 0.35 * inst_th;
-            let node_id = gid / cfg.gpus_per_node;
-            fleet_records.push(live_snapshot_to_gpu_record_smoothed(
-                gid,
-                node_id,
-                &out.snapshot,
-                risk_model,
-                wear_vec[gid],
-                ewma_th_vec[gid],
-            )?);
-        }
-
-        let g = build_fabric(burst);
-        let src = g.node_id(SRC_NODE)?;
-        let dst = g.node_id(DST_NODE)?;
-        let demand = if burst {
-            DEMAND_BURST_GBPS
-        } else {
-            DEMAND_NORMAL_GBPS
-        };
-
-        if let Some(coord) = &mut coordinator {
-            let mut bud = static_budget;
-            bud.offline_mode = offline;
-            if step == 0
-                || step % l2_period == 0
-                || offline != prev_offline
-                || burst != prev_burst
-                || fault_injected
-            {
-                match coord.compute_directive(&fleet_records, &bud, 1024, burst, job_gpus) {
-                    Ok(dir) => {
-                        if !dir.verified_by_twin {
-                            unsafe_plans_executed += 1;
-                        }
-                        active_gpu_idx = dir.placement.gpu_idx;
-                    }
-                    Err(_) => {
-                        twin_rejections += 1;
-                    }
-                }
-            }
-            if offline {
-                offline_steps += 1;
-            }
-            let route = if offline {
-                wcmp_route(&g, demand)?
-            } else {
-                solve_min_congestion_routing(&g, src, dst, demand, "lp", "LP")?
-            };
-            let place = evaluate_placement(
-                &fleet_records,
-                &active_gpu_idx,
-                "health",
-                "Health-only L2",
-                DEFAULT_HOURS,
-                DEFAULT_CKPT_MIN,
-                DEFAULT_RESTART_MIN,
+                .map(|b| {
+                    let p = b.active_profile();
+                    (p.urgent_stream, p.background_stream)
+                })
+                .collect();
+            let b_outs = run_arm_across_devices(
+                &mut devices,
+                &b_streams,
+                &extra_raw_dev0,
+                &telemetry,
+                cfg.window_s,
             )?;
-            let net_stretch = network_waste(route.peak_load, COMM_SHARE);
-            let step_loss = (1.0
-                - (1.0 - place.rollback_share).max(0.0)
-                    / (place.straggler_slowdown * (1.0 + net_stretch)))
-                .clamp(0.0, 1.0);
-            loss_sum += step_loss;
-        } else {
-            let ospf = ospf_route(&g, src, dst, demand)?;
-            let ff_idx = place_first_fit(&fleet_records, job_gpus)?;
-            let ff_place = evaluate_placement(
-                &fleet_records,
-                &ff_idx,
+
+            let mut b_useful = 0u64;
+            let mut b_bg = 0.0_f64;
+            let mut b_ej = 0.0_f64;
+            let mut b_sla_sum = 0.0_f64;
+            let mut b_fleet = Vec::with_capacity(devices.len());
+            for (gid, (dev, out)) in devices.iter().zip(b_outs.iter()).enumerate() {
+                let snap = telemetry.snapshot(dev.nvml_idx)?;
+                let p95 = linear_p95_ms(&out.latencies_ms)?;
+                let hits = out
+                    .latencies_ms
+                    .iter()
+                    .filter(|&&l| l <= base_sla_ms)
+                    .count();
+                let sla = if out.latencies_ms.is_empty() {
+                    1.0
+                } else {
+                    (hits as f64) / (out.latencies_ms.len() as f64)
+                };
+                b_useful += ((out.urgent_ops as f64) * sla).round() as u64;
+                b_bg += out.bg_progress;
+                b_ej += out.energy_j;
+                b_sla_sum += sla;
+                b_fleet.push(GpuRecord::from_measured_telemetry_with_model(
+                    gid,
+                    &dev.caps,
+                    &snap,
+                    &os_host,
+                    p95,
+                    base_sla_ms,
+                    &risk_model,
+                )?);
+            }
+            let b_sla = b_sla_sum / (devices.len() as f64);
+            let b_ospf = ospf_route(&graph, src, dst, demand_gbps)?;
+            let b_ff = evaluate_placement(
+                &b_fleet,
+                &place_first_fit(&b_fleet, job_gpus)?,
                 "first_fit",
                 "Health-blind first-fit",
                 DEFAULT_HOURS,
                 DEFAULT_CKPT_MIN,
                 DEFAULT_RESTART_MIN,
             )?;
-            let check = verify_plan(
+            let b_check = verify_plan(
                 "static",
-                "Static baseline: OSPF + first-fit",
-                ospf,
-                ff_place,
+                "Static baseline",
+                b_ospf,
+                b_ff,
                 false,
-                offline,
-                crash_limit,
+                false,
+                0.35,
                 COMM_SHARE,
             )?;
-            if !check.passed() {
-                unsafe_plans_executed += 1;
+            let ref_bg = b_bg.max(1.0);
+
+            base_rounds.push(LiveRoundMetrics {
+                useful_ops: b_useful,
+                bg_ops: b_bg,
+                bg_shortfall: 0.0,
+                energy_j: b_ej,
+                eta_cw: (b_useful as f64) / b_ej.max(1e-6),
+                mean_sla: b_sla,
+                eff_loss: b_check.effective_time_loss,
+                twin_rejections: 0,
+                unsafe_plans_executed: usize::from(!b_check.passed()),
+                failovers: 0,
+                offline_steps: 0,
+                switches: 0,
+                power_trims: 0,
+            });
+
+            // 2. Static Split arm (widest SM split + OSPF + First-Fit unverified)
+            let s_streams: Vec<(u64, u64)> = backends_static
+                .iter()
+                .map(|b| {
+                    let p = b.active_profile();
+                    (p.urgent_stream, p.background_stream)
+                })
+                .collect();
+            let s_outs = run_arm_across_devices(
+                &mut devices,
+                &s_streams,
+                &extra_raw_dev0,
+                &telemetry,
+                cfg.window_s,
+            )?;
+
+            let mut s_useful = 0u64;
+            let mut s_bg = 0.0_f64;
+            let mut s_ej = 0.0_f64;
+            let mut s_sla_sum = 0.0_f64;
+            let mut s_fleet = Vec::with_capacity(devices.len());
+            for (gid, (dev, out)) in devices.iter().zip(s_outs.iter()).enumerate() {
+                let snap = telemetry.snapshot(dev.nvml_idx)?;
+                let p95 = linear_p95_ms(&out.latencies_ms)?;
+                let hits = out
+                    .latencies_ms
+                    .iter()
+                    .filter(|&&l| l <= base_sla_ms)
+                    .count();
+                let sla = if out.latencies_ms.is_empty() {
+                    1.0
+                } else {
+                    (hits as f64) / (out.latencies_ms.len() as f64)
+                };
+                s_useful += ((out.urgent_ops as f64) * sla).round() as u64;
+                s_bg += out.bg_progress;
+                s_ej += out.energy_j;
+                s_sla_sum += sla;
+                s_fleet.push(GpuRecord::from_measured_telemetry_with_model(
+                    gid,
+                    &dev.caps,
+                    &snap,
+                    &os_host,
+                    p95,
+                    base_sla_ms,
+                    &risk_model,
+                )?);
             }
-            loss_sum += check.effective_time_loss;
+            let s_sla = s_sla_sum / (devices.len() as f64);
+            let s_ospf = ospf_route(&graph, src, dst, demand_gbps)?;
+            let s_ff = evaluate_placement(
+                &s_fleet,
+                &place_first_fit(&s_fleet, job_gpus)?,
+                "first_fit",
+                "Health-blind first-fit",
+                DEFAULT_HOURS,
+                DEFAULT_CKPT_MIN,
+                DEFAULT_RESTART_MIN,
+            )?;
+            let s_check = verify_plan(
+                "static_split",
+                "Static split baseline",
+                s_ospf,
+                s_ff,
+                false,
+                false,
+                0.35,
+                COMM_SHARE,
+            )?;
+
+            static_rounds.push(LiveRoundMetrics {
+                useful_ops: s_useful,
+                bg_ops: s_bg,
+                bg_shortfall: (ref_bg - s_bg).max(0.0),
+                energy_j: s_ej,
+                eta_cw: (s_useful as f64) / s_ej.max(1e-6),
+                mean_sla: s_sla,
+                eff_loss: s_check.effective_time_loss,
+                twin_rejections: 0,
+                unsafe_plans_executed: usize::from(!s_check.passed()),
+                failovers: 0,
+                offline_steps: 0,
+                switches: 0,
+                power_trims: 0,
+            });
+
+            // 3. Health-Only arm (unpartitioned L0 + L2 LP + SoH + SafetyTwin)
+            for b in &mut backends_health {
+                b.select_profile(0)?;
+            }
+            let h_streams: Vec<(u64, u64)> = backends_health
+                .iter()
+                .map(|b| {
+                    let p = b.active_profile();
+                    (p.urgent_stream, p.background_stream)
+                })
+                .collect();
+            let h_outs = run_arm_across_devices(
+                &mut devices,
+                &h_streams,
+                &extra_raw_dev0,
+                &telemetry,
+                cfg.window_s,
+            )?;
+
+            let mut h_useful = 0u64;
+            let mut h_bg = 0.0_f64;
+            let mut h_ej = 0.0_f64;
+            let mut h_sla_sum = 0.0_f64;
+            let mut h_snaps = Vec::with_capacity(devices.len());
+            let mut h_p95s = Vec::with_capacity(devices.len());
+            for (dev, out) in devices.iter().zip(h_outs.iter()) {
+                let snap = telemetry.snapshot(dev.nvml_idx)?;
+                let p95 = linear_p95_ms(&out.latencies_ms)?;
+                let hits = out
+                    .latencies_ms
+                    .iter()
+                    .filter(|&&l| l <= base_sla_ms)
+                    .count();
+                let sla = if out.latencies_ms.is_empty() {
+                    1.0
+                } else {
+                    (hits as f64) / (out.latencies_ms.len() as f64)
+                };
+                h_useful += ((out.urgent_ops as f64) * sla).round() as u64;
+                h_bg += out.bg_progress;
+                h_ej += out.energy_j;
+                h_sla_sum += sla;
+                h_snaps.push(snap);
+                h_p95s.push(p95);
+            }
+            let h_sla = h_sla_sum / (devices.len() as f64);
+            let h_obs: Vec<MeasuredGpuObservation<'_>> = devices
+                .iter()
+                .zip(h_snaps.iter().zip(h_p95s.iter()))
+                .map(|(dev, (snap, &p95))| MeasuredGpuObservation {
+                    capabilities: &dev.caps,
+                    snapshot: snap,
+                    p95_ms: p95,
+                    target_sla_ms: base_sla_ms,
+                })
+                .collect();
+            let h_fleet = health_coord.build_live_fleet(&h_obs, &os_host)?;
+            let h_budget = site_policy.compute_budget(&ClusterTelemetrySummary::default(), false);
+            let mut h_rej = 0usize;
+            let mut h_unsafe = 0usize;
+            let h_loss = match health_coord.compute_directive(
+                &graph,
+                src,
+                dst,
+                demand_gbps,
+                &h_fleet,
+                &h_budget,
+                job_gpus,
+            ) {
+                Ok(dir) => {
+                    if !dir.verified_by_twin {
+                        h_unsafe += 1;
+                    }
+                    let net_s = network_waste(dir.route.peak_load, COMM_SHARE);
+                    (1.0 - (1.0 - dir.placement.rollback_share).max(0.0)
+                        / (dir.placement.straggler_slowdown * (1.0 + net_s)))
+                        .clamp(0.0, 1.0)
+                }
+                Err(_) => {
+                    h_rej += 1;
+                    0.0
+                }
+            };
+
+            health_rounds.push(LiveRoundMetrics {
+                useful_ops: h_useful,
+                bg_ops: h_bg,
+                bg_shortfall: (ref_bg - h_bg).max(0.0),
+                energy_j: h_ej,
+                eta_cw: (h_useful as f64) / h_ej.max(1e-6),
+                mean_sla: h_sla,
+                eff_loss: h_loss,
+                twin_rejections: h_rej,
+                unsafe_plans_executed: h_unsafe,
+                failovers: 0,
+                offline_steps: 0,
+                switches: 0,
+                power_trims: 0,
+            });
+
+            // 4. Full CoreWeir 4-Tier arm (L3 -> L2 -> L1 -> L0 closed loop across 2 sub-windows)
+            let sub_windows = 2usize;
+            let sub_s = (cfg.window_s / (sub_windows as f64)).max(0.15);
+            let mut cw_useful = 0u64;
+            let mut cw_bg = 0.0_f64;
+            let mut cw_ej = 0.0_f64;
+            let mut cw_sla_sum = 0.0_f64;
+            let mut cw_loss_sum = 0.0_f64;
+            let mut cw_rej = 0usize;
+            let mut cw_unsafe = 0usize;
+            let mut cw_failovers = 0usize;
+            let mut cw_switches = 0usize;
+            let mut cw_trims = 0usize;
+
+            for _sub in 0..sub_windows {
+                let cw_streams: Vec<(u64, u64)> = supervisor
+                    .slots
+                    .iter()
+                    .map(|s| {
+                        let p = s.backend.active_profile();
+                        (p.urgent_stream, p.background_stream)
+                    })
+                    .collect();
+                let outs = run_arm_across_devices(
+                    &mut devices,
+                    &cw_streams,
+                    &extra_raw_dev0,
+                    &telemetry,
+                    sub_s,
+                )?;
+                let windows: Vec<LiveGpuWindow> = outs
+                    .into_iter()
+                    .map(|o| LiveGpuWindow {
+                        latencies_ms: o.latencies_ms,
+                        urgent_ops_completed: o.urgent_ops,
+                        bg_progress: o.bg_progress,
+                        energy_j: Some(o.energy_j),
+                        duration_s: o.duration_s,
+                    })
+                    .collect();
+                let step_rep = supervisor.step_live(&*telemetry, &os_host, &windows, &risk_model)?;
+
+                cw_useful += step_rep.summary.useful_ops;
+                cw_bg += step_rep.summary.bg_ops;
+                cw_ej += step_rep.summary.energy_j;
+                let mean_sub_sla = step_rep.summary.sla_compliance.iter().sum::<f64>()
+                    / (step_rep.summary.sla_compliance.len().max(1) as f64);
+                cw_sla_sum += mean_sub_sla;
+                cw_failovers += step_rep.summary.failover_events;
+
+                for dec in &step_rep.l0_decisions {
+                    if dec.previous_label != dec.next_label {
+                        cw_switches += 1;
+                    }
+                }
+                for (dev, applied_cap) in devices.iter().zip(supervisor.applied_power_caps()) {
+                    if applied_cap.is_some_and(|w| w < dev.nominal_power_w - 0.1) {
+                        cw_trims += 1;
+                    }
+                }
+
+                let mean_soh = step_rep.summary.soh_scores.iter().sum::<f64>()
+                    / (step_rep.summary.soh_scores.len().max(1) as f64);
+                let c_summary = ClusterTelemetrySummary {
+                    total_useful_ops: step_rep.summary.useful_ops,
+                    total_energy_j: step_rep.summary.energy_j,
+                    cluster_eta_cw: step_rep.summary.node_eta_cw,
+                    mean_sla_compliance: mean_sub_sla,
+                    active_gpus: devices.len(),
+                    degraded_gpus: step_rep.summary.degraded_gpus,
+                    mean_soh,
+                    twin_rejections: cw_rej,
+                    unsafe_plans_executed: cw_unsafe,
+                };
+                final_site_budget = site_policy.compute_budget(&c_summary, false);
+
+                let cw_obs: Vec<MeasuredGpuObservation<'_>> = devices
+                    .iter()
+                    .enumerate()
+                    .map(|(i, dev)| MeasuredGpuObservation {
+                        capabilities: &dev.caps,
+                        snapshot: &step_rep.summary.snapshots[i],
+                        p95_ms: step_rep
+                            .l0_decisions
+                            .get(i)
+                            .map_or(0.0, |d| d.observed_p95_ms),
+                        target_sla_ms: supervisor.slots[i].l0.sla_ms(),
+                    })
+                    .collect();
+                let live_fleet = coordinator.build_live_fleet(&cw_obs, &os_host)?;
+                match coordinator.compute_directive(
+                    &graph,
+                    src,
+                    dst,
+                    demand_gbps,
+                    &live_fleet,
+                    &final_site_budget,
+                    job_gpus,
+                ) {
+                    Ok(dir) => {
+                        if !dir.verified_by_twin {
+                            cw_unsafe += 1;
+                        }
+                        supervisor.apply_directive(&dir)?;
+                        let net_s = network_waste(dir.route.peak_load, COMM_SHARE);
+                        let l = (1.0 - (1.0 - dir.placement.rollback_share).max(0.0)
+                            / (dir.placement.straggler_slowdown * (1.0 + net_s)))
+                            .clamp(0.0, 1.0);
+                        cw_loss_sum += l;
+                    }
+                    Err(_) => {
+                        cw_rej += 1;
+                    }
+                }
+            }
+
+            let cw_eta = (cw_useful as f64) / cw_ej.max(1e-6);
+            let b_eta = (b_useful as f64) / b_ej.max(1e-6);
+            let s_eta = (s_useful as f64) / s_ej.max(1e-6);
+            paired_gain_base_pct.push(100.0 * (cw_eta - b_eta) / b_eta.max(1e-9));
+            paired_gain_split_pct.push(100.0 * (cw_eta - s_eta) / s_eta.max(1e-9));
+
+            cw_rounds.push(LiveRoundMetrics {
+                useful_ops: cw_useful,
+                bg_ops: cw_bg,
+                bg_shortfall: (ref_bg - cw_bg).max(0.0),
+                energy_j: cw_ej,
+                eta_cw: cw_eta,
+                mean_sla: cw_sla_sum / (sub_windows as f64),
+                eff_loss: cw_loss_sum / (sub_windows as f64),
+                twin_rejections: cw_rej,
+                unsafe_plans_executed: cw_unsafe,
+                failovers: cw_failovers,
+                offline_steps: 0,
+                switches: cw_switches,
+                power_trims: cw_trims,
+            });
+
+            if round + 1 == cfg.rounds {
+                let mut g_b = Graph::from_measured_host_fabric(&os_host.nics, &loopback, 1.0)?;
+                let (gs, gd) = g_b.default_endpoints()?;
+                let _ = g_b.degrade_lowest_latency_lane(gs, 0.5);
+                let b_dem = (g_b.max_egress_edge_capacity_gbps(gs) * 1.10)
+                    .min(g_b.total_egress_capacity_gbps(gs) * 0.72)
+                    .max(0.2);
+                let burst_routes = route_plans_for_graph(&g_b, gs, gd, b_dem)?;
+                let mut snaps_last = Vec::with_capacity(devices.len());
+                for dev in &devices {
+                    snaps_last.push(telemetry.snapshot(dev.nvml_idx)?);
+                }
+                let obs_last: Vec<MeasuredGpuObservation<'_>> = devices
+                    .iter()
+                    .zip(snaps_last.iter())
+                    .map(|(dev, snap)| MeasuredGpuObservation {
+                        capabilities: &dev.caps,
+                        snapshot: snap,
+                        p95_ms: dev.solo_p95_ms,
+                        target_sla_ms: dev.base_sla_ms,
+                    })
+                    .collect();
+                let fleet_last = coordinator.build_live_fleet(&obs_last, &os_host)?;
+                let ctrl_run = run_controller(
+                    &g_b,
+                    gs,
+                    gd,
+                    b_dem,
+                    &fleet_last,
+                    true,
+                    false,
+                    job_gpus,
+                    0.35,
+                    DEFAULT_CKPT_MIN,
+                    COMM_SHARE,
+                )?;
+                last_site_impact = Some(site_impact(&ctrl_run, &burst_routes, &site_assumptions)?);
+            }
+
+            last_os_host = os_host;
+            last_loopback = loopback;
         }
 
-        prev_offline = offline;
-        prev_burst = burst;
-    }
+        if let Some(mut sp) = nway_split {
+            let _ = sp.close();
+        }
 
-    Ok(SingleSeedMetrics {
-        useful_ops,
-        bg_ops,
-        bg_shortfall,
-        energy_j,
-        eta_cw: (useful_ops as f64) / energy_j.max(1e-6),
-        mean_sla: sla_sum / (sla_count.max(1) as f64),
-        eff_loss: loss_sum / (cfg.steps as f64),
-        twin_rejections,
-        unsafe_plans_executed,
-        failovers: 0,
-        offline_steps,
-        switches: 0,
-        power_trims: 0,
-    })
+        let baseline = aggregate_live_rounds("static_first_fit_unpartitioned", &base_rounds);
+        let ablation_static_split =
+            aggregate_live_rounds("ablation_static_split", &static_rounds);
+        let ablation_health_only =
+            aggregate_live_rounds("ablation_health_only", &health_rounds);
+        let coreweir = aggregate_live_rounds("coreweir_4tier", &cw_rounds);
+
+        let (eta_cw_gain_pct, eta_cw_gain_pct_ci95) = mean_and_t_ci95(&paired_gain_base_pct);
+        let (eta_cw_vs_static_split_pct, _) = mean_and_t_ci95(&paired_gain_split_pct);
+        let sla_gain_pct_pts = 100.0 * (coreweir.mean_sla_compliance - baseline.mean_sla_compliance);
+        let effective_time_loss_reduction =
+            (baseline.effective_time_loss - coreweir.effective_time_loss).max(0.0);
+
+        let site_impact_res = last_site_impact.ok_or_else(|| {
+            CoreWeirError::Hierarchy("missing final site_impact calculation".to_string())
+        })?;
+
+        Ok(LiveHierarchyReport {
+            config: LiveHierarchyConfigSummary {
+                n_workers,
+                rounds: cfg.rounds,
+                window_s: cfg.window_s,
+                device_name: devices[0].caps.name.clone(),
+                hardware_mode,
+            },
+            os_host: last_os_host,
+            loopback_fabric: last_loopback,
+            final_site_budget,
+            baseline,
+            ablation_static_split,
+            ablation_health_only,
+            coreweir,
+            eta_cw_gain_pct,
+            eta_cw_gain_pct_ci95,
+            sla_gain_pct_pts,
+            effective_time_loss_reduction,
+            eta_cw_vs_static_split_pct,
+            site_impact: site_impact_res,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use coreweir::telemetry::SimulatedTelemetryProvider;
+    use coreweir::backend::{GpuVendor, PartitionCapability};
 
-    #[test]
-    fn hierarchy_4arm_ablation_conserves_load_and_verifies_safety_twin() {
-        let cfg = HierarchyConfig {
-            n_nodes: 4,
-            gpus_per_node: 4,
-            steps: 20,
-            n_seeds: 10,
-            ..HierarchyConfig::default()
-        };
-        let rep = run_hierarchy_benchmark(&cfg).expect("run_hierarchy_benchmark");
+    fn test_caps() -> DeviceCapabilities {
+        DeviceCapabilities {
+            device_index: 0,
+            name: "RTX 5080 Test".to_string(),
+            vendor: GpuVendor::Nvidia,
+            compute_capability: Some("12.0".to_string()),
+            total_compute_units: 60,
+            min_partition_size: 8,
+            partition_alignment: 8,
+            l2_cache_bytes: 48 * 1024 * 1024,
+            total_memory_bytes: 16 * 1024 * 1024 * 1024,
+            pci_bus_id: Some("00000000:01:00.0".to_string()),
+            partition_capability: PartitionCapability::HardwareGreenContext,
+            supports_balanced_wq: true,
+            supports_power_cap: true,
+            supports_hw_energy: true,
+            power_bounds_w: Some((5.0, 130.0)),
+            power_default_limit_w: Some(80.0),
+        }
+    }
 
-        assert!(rep.is_simulated);
-        assert_eq!(
-            rep.coreweir.unsafe_plans_executed, 0,
-            "CoreWeir must never execute an unverified plan"
-        );
-        assert_eq!(
-            rep.ablation_health_only.unsafe_plans_executed, 0,
-            "Health-only L2 SafetyTwin ablation must never execute an unverified plan"
-        );
-        assert!(
-            rep.baseline.unsafe_plans_executed > 0,
-            "Unverified OSPF + First-Fit baseline executes unsafe plans during burst/fault"
-        );
-
-        // Simulator sanity checks across 10 stochastic seeds:
-        assert!(
-            rep.coreweir.eta_cw > rep.baseline.eta_cw
-                && rep.eta_cw_gain_pct_ci95[0] > 0.0,
-            "expected positive 95% CI on eta_cw gain vs baseline: {:?}%",
-            rep.eta_cw_gain_pct_ci95
-        );
-        assert!(
-            rep.coreweir.eta_cw > rep.ablation_health_only.eta_cw,
-            "L0 partitioning must raise eta_cw over L2-only health ablation ({} vs {})",
-            rep.coreweir.eta_cw,
-            rep.ablation_health_only.eta_cw
-        );
-        assert!(
-            rep.coreweir.effective_time_loss < rep.ablation_static_split.effective_time_loss,
-            "L2 LP + SoH placement must lower effective_time_loss vs static-split OSPF+First-Fit ({} vs {})",
-            rep.coreweir.effective_time_loss,
-            rep.ablation_static_split.effective_time_loss
-        );
-        assert!(
-            rep.coreweir.total_bg_ops > rep.ablation_static_split.total_bg_ops,
-            "Adaptive SM reclamation + MemBW rollback must complete more background work than permanent 24u split ({} vs {})",
-            rep.coreweir.total_bg_ops,
-            rep.ablation_static_split.total_bg_ops
-        );
-        assert!(rep.coreweir.thermal_failover_events > 0);
-        assert!(rep.coreweir.offline_fallback_steps > 0);
+    fn test_os() -> OsHostSnapshot {
+        OsHostSnapshot {
+            timestamp_s: 1.0,
+            cpu_util_pct: 10.0,
+            logical_cpus: 16,
+            ram_total_bytes: 32 * 1024 * 1024 * 1024,
+            ram_avail_bytes: 20 * 1024 * 1024 * 1024,
+            ram_used_pct: 37.5,
+            proc_rss_bytes: 32 * 1024 * 1024,
+            proc_cpu_pct: 0.5,
+            nics: Vec::new(),
+        }
     }
 
     #[test]
-    fn node_supervisor_rejects_dynamic_backend_in_step_simulated_and_dedups_power_writes() {
-        let risk = fit_default_risk_model().unwrap();
-        let telem = SimulatedTelemetryProvider::rtx5080_cluster(2);
-        telem.inject_thermal_spike(0, 88, true).unwrap();
+    fn site_policy_and_cluster_coordinator_work_with_measured_bounds() {
+        let mut cfg = LiveHierarchyConfig::default();
+        assert!(cfg.validate().is_ok());
+        cfg.workers = 0;
+        assert!(cfg.validate().is_err());
 
-        let b0: Box<dyn GpuPartitionBackend> =
-            Box::new(SimulatedGpuBackend::rtx5080_like(0, &[8, 16, 24]));
-        let b1: Box<dyn GpuPartitionBackend> =
-            Box::new(SimulatedGpuBackend::rtx5080_like(1, &[8, 16, 24]));
-        let mut sup =
-            NodeSupervisor::new(0, 0, vec![b0, b1], 1.50, RooflineConfig::default()).unwrap();
+        let site = SitePolicy::new(SiteAssumptions::from_measured_node(Some(55.0), 1.2, 1024));
+        let budget = site.compute_budget(&ClusterTelemetrySummary::default(), false);
+        assert!(budget.site_power_budget_w <= budget.nominal_site_power_w);
 
-        // Hard safety check: `step_simulated` must reject `Dynamic` backends!
-        assert!(sup
-            .step_simulated(SimWorkloadKind::ComputeBound, 0.25, &risk, 42)
-            .is_err());
+        let mut g = Graph::new();
+        let a = g.add_node("Host-Pod");
+        let b = g.add_node("Fabric-Sink");
+        g.add_edge_by_name("Host-Pod", "Lane-0", 100.0, 0.5).unwrap();
+        g.add_edge_by_name("Lane-0", "Fabric-Sink", 100.0, 0.5).unwrap();
+        g.add_edge_by_name("Host-Pod", "Lane-1", 100.0, 1.0).unwrap();
+        g.add_edge_by_name("Lane-1", "Fabric-Sink", 100.0, 1.0).unwrap();
 
-        // Single transient throttle tick must NOT drop heuristic SoH below SOH_MIN (85.0),
-        // while L1 local reflex still sheds background load immediately!
-        let windows = vec![
-            LiveGpuWindow {
-                latencies_ms: vec![1.1, 1.2, 1.3, 1.4],
-                urgent_ops_completed: 40,
-                bg_progress: 25.0,
-                energy_j: Some(30.0),
-                duration_s: 0.25,
-            },
-            LiveGpuWindow {
-                latencies_ms: vec![0.6, 0.7, 0.75, 0.8],
-                urgent_ops_completed: 40,
-                bg_progress: 25.0,
-                energy_j: Some(30.0),
-                duration_s: 0.25,
-            },
-        ];
+        let caps = test_caps();
+        let os = test_os();
+        let snap = GpuSnapshot {
+            temp_c: Some(55),
+            temp_slowdown_c: Some(87),
+            power_w: Some(45.0),
+            power_limit_w: Some(55.0),
+            gpu_util_pct: Some(70),
+            ..GpuSnapshot::default()
+        };
 
-        let rep = sup.step_live(&telem, &windows, &risk).unwrap();
-        assert!(rep.is_simulated);
-        assert!(
-            rep.summary.soh_scores[0] >= SOH_MIN,
-            "single transient throttle tick must not drain healthy GPU at L2 (soh={})",
-            rep.summary.soh_scores[0]
-        );
-        assert_eq!(rep.summary.degraded_gpus, 1);
-        assert!(rep.summary.failover_events >= 1);
-        assert_eq!(rep.summary.bg_allocations[0], 0.0);
-        assert!(rep.summary.bg_allocations[1] > 1.0);
-        assert!(
-            (rep.summary.dispatch_weights[0] + rep.summary.dispatch_weights[1] - 1.0).abs() < 1e-12
-        );
+        let mut coord = ClusterCoordinator::new(
+            RiskModel::calibrated_prior(),
+            0.5,
+            55.0,
+            Some((5.0, 130.0)),
+            0.35,
+        )
+        .unwrap();
+        let fleet = coord
+            .build_live_fleet(
+                &[MeasuredGpuObservation {
+                    capabilities: &caps,
+                    snapshot: &snap,
+                    p95_ms: 0.2,
+                    target_sla_ms: 0.5,
+                }],
+                &os,
+            )
+            .unwrap();
+        let dir = coord
+            .compute_directive(&g, a, b, 50.0, &fleet, &budget, 1)
+            .unwrap();
+        assert!(dir.verified_by_twin);
+        assert!(dir.per_gpu_power_cap_w.unwrap() >= 5.0);
+        assert!(dir.per_gpu_power_cap_w.unwrap() <= 130.0);
     }
 }

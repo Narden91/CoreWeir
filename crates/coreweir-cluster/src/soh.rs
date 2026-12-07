@@ -1,58 +1,54 @@
-//! GPU State-of-Health (`SoH`) fault simulator, L2 logistic risk model, and calibration metrics.
+//! GPU State-of-Health (`SoH`) modeling from measured NVML/OS telemetry, L2 logistic
+//! risk regression, and calibration metrics.
 //!
-//! Fixes audit findings R3-ML-01 and R3-ML-02:
-//! - Clamps `thermal_cycles_k >= 0.0` and `ecc_rate_log >= 0.0` to enforce physically valid
-//!   non-negative telemetry domains, and validates finite non-negative features at inference.
-//! - Uses deterministic `ChaCha8Rng` with pure-`rand` Box-Muller (Normal), Marsaglia-Tsang
-//!   Gamma-ratio (Beta), and Knuth/Atkinson (Poisson) samplers.
+//! - Uses real measured hardware & OS telemetry via [`GpuRecord::from_measured_telemetry`]
+//!   (core thermal/power sensors required; optional datacenter counters like ECC, PCIe replays,
+//!   violation durations, and max SM clock default neutrally on GeForce GPUs).
 //! - Fits `StandardScaler` (`ddof = 0`, zero-variance guard) + L2-regularized `LogisticRegression`
 //!   (`C = 1.0`, unpenalized intercept) via exact Newton-IRLS to `< 1e-12` gradient norm.
-//! - Evaluates both the 75/25 `GroupShuffleSplit` and 5-fold `GroupKFold` (reporting mean ± SD
-//!   AUROC, Brier score, log-loss, and 10-bin ECE) with explicit GPU group-disjointness checks.
+//! - Evaluates deterministic group-disjoint 75/25 holdout splits and 5-fold `GroupKFold`
+//!   cross-validation on real labeled records ([`RiskModel::fit_from_records`] /
+//!   [`RiskModel::fit_from_jsonl`]), or supplies an explicit prior ([`RiskModel::calibrated_prior`])
+//!   with `auroc_holdout = None` and `ece_holdout = None` when no labeled history is loaded.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::ops::Deref;
+use std::path::Path;
 
-use rand::rngs::ChaCha8Rng;
-use rand::{RngExt, SeedableRng};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
+use coreweir::backend::DeviceCapabilities;
 use coreweir::error::{CoreWeirError, Result};
-
-/// Default deterministic seed for fleet simulation and train/test splitting.
-pub const SEED: u64 = 20261204;
+use coreweir::nvml::GpuSnapshot;
+use coreweir::os_telemetry::OsHostSnapshot;
 
 /// Minimum State-of-Health score (`100 * (1 - p7)`) required by the safety twin.
 pub const SOH_MIN: f64 = 85.0;
 
-/// Number of nodes in the reference 128-GPU fleet.
-pub const N_NODES: usize = 16;
-
-/// Number of GPUs per node in the reference 128-GPU fleet.
-pub const GPUS_PER_NODE: usize = 8;
-
-/// Canonical feature ordering for the 5-dimensional SoH telemetry vector.
+/// Canonical feature ordering for the 5-dimensional measured SoH telemetry vector.
 pub const FEATURE_NAMES: [&str; 5] = [
-    "thermal_cycles_k",
-    "temp_headroom_c",
-    "ecc_rate_log",
-    "throttle_events_7d",
-    "age_months",
+    "thermal_margin_norm",
+    "util_load",
+    "ecc_or_replay_log",
+    "throttle_events",
+    "clock_health_ratio",
 ];
 
-/// Five-feature GPU health telemetry vector.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+/// Five-feature measured GPU health telemetry vector.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct GpuFeatures {
-    /// Cumulative thermal cycles (thousands, `>= 0.0`).
-    pub thermal_cycles_k: f64,
-    /// Thermal headroom below NVML slowdown temperature in °C (`>= 0.0`).
-    pub temp_headroom_c: f64,
-    /// `ln(1 + corrected ECC errors / day)` (`>= 0.0`).
-    pub ecc_rate_log: f64,
-    /// Thermal/power throttle event count over the past 7 days (`>= 0.0`).
-    pub throttle_events_7d: f64,
-    /// Active deployment age in months (`>= 0.0`).
-    pub age_months: f64,
+    /// Normalized thermal margin below slowdown threshold (`headroom_c / 30.0`, `>= 0.0`).
+    pub thermal_margin_norm: f64,
+    /// Composite utilization & SLA load pressure (`>= 0.0`).
+    pub util_load: f64,
+    /// `ln(1 + pcie_replays + ecc_corrected + 10 * ecc_uncorrected)` (`>= 0.0`).
+    pub ecc_or_replay_log: f64,
+    /// Active throttle flag + violation duration severity (`>= 0.0`).
+    pub throttle_events: f64,
+    /// Ratio of observed SM clock to max SM clock under load (`1.0` when idle/absent, `>= 0.0`).
+    pub clock_health_ratio: f64,
 }
 
 impl GpuFeatures {
@@ -61,11 +57,11 @@ impl GpuFeatures {
     #[must_use]
     pub fn as_array(&self) -> [f64; 5] {
         [
-            self.thermal_cycles_k,
-            self.temp_headroom_c,
-            self.ecc_rate_log,
-            self.throttle_events_7d,
-            self.age_months,
+            self.thermal_margin_norm,
+            self.util_load,
+            self.ecc_or_replay_log,
+            self.throttle_events,
+            self.clock_health_ratio,
         ]
     }
 
@@ -82,27 +78,186 @@ impl GpuFeatures {
     }
 }
 
-/// A single simulated or observed GPU record in a [`Fleet`].
+/// Labeled historical GPU observation for fitting [`RiskModel::fit_from_records`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LabeledGpuRecord {
+    /// Unique physical GPU identifier for group-disjoint train/test splitting.
+    pub gpu_id: usize,
+    /// Measured 5-element telemetry vector.
+    pub features: GpuFeatures,
+    /// Observed binary fault outcome (`1` = fault within 7 days, `0` = healthy).
+    pub fault_within_7d: u8,
+}
+
+/// Measured or caller-provided GPU record in a [`Fleet`].
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GpuRecord {
     /// Zero-based GPU index in the fleet.
     pub gpu_id: usize,
-    /// Node index (`0..N_NODES`).
+    /// Physical hardware ordinal within the local telemetry provider.
+    pub device_index: u32,
+    /// Normalized PCI bus ID (`""` if unknown).
+    pub pci_bus_id: String,
+    /// Node index.
     pub node: usize,
-    /// Slot index within the node (`0..GPUS_PER_NODE`).
+    /// Slot index within the node.
     pub slot: usize,
-    /// Human-readable identifier (e.g. `"A-n00-g0"`).
+    /// Human-readable GPU identifier.
     pub name: String,
+    /// Provenance label (`"nvml_os_measured"` or `"caller_provided"`).
+    pub soh_source: &'static str,
     /// Non-negative telemetry features.
     pub features: GpuFeatures,
-    /// Latent ground-truth 7-day fault probability from hidden wear.
-    pub true_fault_p7: f64,
     /// Model-predicted 7-day fault probability.
     pub p7: f64,
     /// State-of-Health percentage `100.0 * (1.0 - p7)`.
     pub soh: f64,
     /// Thermal straggler slowdown factor `>= 1.0`.
     pub slowdown: f64,
+}
+
+impl GpuRecord {
+    /// Constructs a [`GpuRecord`] from live NVML/sysfs [`GpuSnapshot`], [`DeviceCapabilities`],
+    /// and host [`OsHostSnapshot`] using [`RiskModel::calibrated_prior`].
+    ///
+    /// Requires `snap.temp_c` and at least one of `snap.temp_slowdown_c` or `snap.power_w`.
+    /// Optional datacenter counters (`ecc_*`, `pcie_replay_count`, `power_violation_ns`,
+    /// `thermal_violation_ns`, `max_sm_clock_mhz`) default neutrally when `None`.
+    pub fn from_measured_telemetry(
+        gpu_id: usize,
+        caps: &DeviceCapabilities,
+        snap: &GpuSnapshot,
+        os: &OsHostSnapshot,
+        p95_ms: f64,
+        target_sla_ms: f64,
+    ) -> Result<Self> {
+        let prior = RiskModel::calibrated_prior();
+        Self::from_measured_telemetry_with_model(
+            gpu_id,
+            caps,
+            snap,
+            os,
+            p95_ms,
+            target_sla_ms,
+            &prior,
+        )
+    }
+
+    /// Constructs a [`GpuRecord`] from live telemetry using an explicit [`RiskModel`].
+    pub fn from_measured_telemetry_with_model(
+        gpu_id: usize,
+        caps: &DeviceCapabilities,
+        snap: &GpuSnapshot,
+        os: &OsHostSnapshot,
+        p95_ms: f64,
+        target_sla_ms: f64,
+        model: &RiskModel,
+    ) -> Result<Self> {
+        let temp_c = snap.temp_c.ok_or_else(|| {
+            CoreWeirError::TelemetryUnavailable(format!(
+                "GPU {} ({}) missing required core temperature sensor (temp_c)",
+                caps.device_index, caps.name
+            ))
+        })?;
+        if snap.temp_slowdown_c.is_none() && snap.power_w.is_none() {
+            return Err(CoreWeirError::TelemetryUnavailable(format!(
+                "GPU {} ({}) missing both temp_slowdown_c and power_w core sensors",
+                caps.device_index, caps.name
+            )));
+        }
+        if !p95_ms.is_finite() || p95_ms < 0.0 {
+            return Err(CoreWeirError::Model(format!(
+                "p95_ms must be finite and >= 0, got {p95_ms}"
+            )));
+        }
+        if !target_sla_ms.is_finite() || target_sla_ms <= 0.0 {
+            return Err(CoreWeirError::Model(format!(
+                "target_sla_ms must be finite and > 0, got {target_sla_ms}"
+            )));
+        }
+        if !os.cpu_util_pct.is_finite() || os.cpu_util_pct < 0.0 {
+            return Err(CoreWeirError::Model(format!(
+                "os.cpu_util_pct must be finite and >= 0, got {}",
+                os.cpu_util_pct
+            )));
+        }
+
+        let headroom_opt = snap.thermal_headroom_c();
+        let thermal_margin_norm = match headroom_opt {
+            Some(h) => (h.max(0.0) / 30.0).clamp(0.0, 2.0),
+            None => match snap.temp_shutdown_c {
+                Some(shut) => {
+                    let est_slow = shut.saturating_sub(10);
+                    let margin = (f64::from(est_slow) - f64::from(temp_c)).max(0.0);
+                    (margin / 30.0).clamp(0.0, 2.0)
+                }
+                None => 0.5,
+            },
+        };
+
+        let gpu_util = f64::from(snap.gpu_util_pct.unwrap_or(0)) / 100.0;
+        let power_ratio = match (snap.power_w, snap.power_limit_w) {
+            (Some(p), Some(lim)) if p.is_finite() && lim.is_finite() && lim > 0.0 => {
+                (p / lim).clamp(0.0, 1.5)
+            }
+            _ => 0.0,
+        };
+        let sla_excess = ((p95_ms / target_sla_ms) - 1.0).clamp(0.0, 2.0);
+        let host_cpu = (os.cpu_util_pct / 100.0).clamp(0.0, 1.0);
+        let util_load =
+            (0.45 * gpu_util + 0.35 * power_ratio + 0.15 * sla_excess + 0.05 * host_cpu).max(0.0);
+
+        let ecc_total = snap
+            .ecc_corrected_total
+            .unwrap_or(0)
+            .saturating_add(snap.ecc_uncorrected_total.unwrap_or(0).saturating_mul(10));
+        let replays = snap.pcie_replay_count.unwrap_or(0);
+        let ecc_or_replay_log = (replays.saturating_add(ecc_total) as f64).ln_1p();
+
+        let active_th = f64::from(u8::from(snap.is_thermal_throttled())) * 2.0
+            + f64::from(u8::from(snap.is_power_throttled())) * 0.3;
+        let p_viol_ms = (snap.power_violation_ns.unwrap_or(0) as f64) / 1_000_000.0;
+        let t_viol_ms = (snap.thermal_violation_ns.unwrap_or(0) as f64) / 1_000_000.0;
+        let viol_term =
+            (0.15 * p_viol_ms.ln_1p()).clamp(0.0, 1.5) + (0.50 * t_viol_ms.ln_1p()).clamp(0.0, 4.0);
+        let throttle_events = (active_th + viol_term).max(0.0);
+
+        let clock_health_ratio = match (snap.sm_clock_mhz, snap.max_sm_clock_mhz) {
+            (Some(cur), Some(max)) if max > 0 && snap.gpu_util_pct.unwrap_or(0) >= 30 => {
+                (f64::from(cur) / f64::from(max)).clamp(0.0, 1.2)
+            }
+            _ => 1.0,
+        };
+
+        let features = GpuFeatures {
+            thermal_margin_norm,
+            util_load,
+            ecc_or_replay_log,
+            throttle_events,
+            clock_health_ratio,
+        };
+        let p7 = model.predict_proba(&features)?;
+        let soh = 100.0 * (1.0 - p7);
+        let slowdown = match headroom_opt {
+            Some(h) => throttle_slowdown(h),
+            None if snap.is_thermal_throttled() => 1.25,
+            None => 1.0,
+        };
+
+        Ok(Self {
+            gpu_id,
+            device_index: caps.device_index,
+            pci_bus_id: caps.pci_bus_id.clone().unwrap_or_default(),
+            node: 0,
+            slot: gpu_id % 8,
+            name: caps.name.clone(),
+            soh_source: "nvml_os_measured",
+            features,
+            p7,
+            soh,
+            slowdown,
+        })
+    }
 }
 
 /// Collection of GPU records representing a training/inference cluster.
@@ -139,147 +294,6 @@ fn sigmoid(z: f64) -> f64 {
         let e = z.exp();
         e / (1.0 + e)
     }
-}
-
-#[inline]
-fn sample_unit_open01(rng: &mut ChaCha8Rng) -> f64 {
-    loop {
-        let u: f64 = rng.random();
-        if u > 0.0 && u < 1.0 {
-            return u;
-        }
-    }
-}
-
-/// Box-Muller transform for standard normal N(mean, std^2).
-#[inline]
-fn sample_normal(rng: &mut ChaCha8Rng, mean: f64, std: f64) -> f64 {
-    let u1 = sample_unit_open01(rng);
-    let u2: f64 = rng.random();
-    let z = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
-    mean + std * z
-}
-
-/// Marsaglia-Tsang (2000) sampler for Gamma(shape, scale = 1.0).
-fn sample_gamma(rng: &mut ChaCha8Rng, shape: f64) -> f64 {
-    if shape < 1.0 {
-        let g = sample_gamma(rng, shape + 1.0);
-        return g * sample_unit_open01(rng).powf(1.0 / shape);
-    }
-    let d = shape - 1.0 / 3.0;
-    let c = 1.0 / (9.0 * d).sqrt();
-    loop {
-        let z = sample_normal(rng, 0.0, 1.0);
-        let v_root = 1.0 + c * z;
-        if v_root <= 0.0 {
-            continue;
-        }
-        let v = v_root * v_root * v_root;
-        let u = sample_unit_open01(rng);
-        let z2 = z * z;
-        if u < 1.0 - 0.0331 * z2 * z2 || u.ln() < 0.5 * z2 + d * (1.0 - v + v.ln()) {
-            return d * v;
-        }
-    }
-}
-
-/// Beta(alpha, beta) via ratio of two independent Gamma variates.
-#[inline]
-fn sample_beta(rng: &mut ChaCha8Rng, alpha: f64, beta: f64) -> f64 {
-    let x = sample_gamma(rng, alpha);
-    let y = sample_gamma(rng, beta);
-    x / (x + y)
-}
-
-/// Knuth (lambda < 30) / Atkinson PA (lambda >= 30) Poisson sampler.
-fn sample_poisson(rng: &mut ChaCha8Rng, lambda: f64) -> u64 {
-    if lambda <= 0.0 {
-        return 0;
-    }
-    if lambda < 30.0 {
-        let l = (-lambda).exp();
-        let mut k = 0_u64;
-        let mut p = 1.0_f64;
-        loop {
-            k += 1;
-            p *= sample_unit_open01(rng);
-            if p <= l {
-                return k - 1;
-            }
-        }
-    } else {
-        // Atkinson (1979) PA algorithm for large lambda.
-        let c = 0.767 - 3.36 / lambda;
-        let beta = std::f64::consts::PI / (3.0 * lambda).sqrt();
-        let alpha = beta * lambda;
-        let k = c.ln() - lambda - beta.ln();
-        let log_lambda = lambda.ln();
-        loop {
-            let u = sample_unit_open01(rng);
-            let x = (alpha - ((1.0 - u) / u).ln()) / beta;
-            if x < -0.5 {
-                continue;
-            }
-            let n = (x + 0.5).floor();
-            let v = sample_unit_open01(rng);
-            let y = alpha - beta * x;
-            let lhs = y + (v / (1.0 + y.exp()).powi(2)).ln();
-            let rhs = k + n * log_lambda - lgamma_int(n as u64 + 1);
-            if lhs <= rhs {
-                return n as u64;
-            }
-        }
-    }
-}
-
-#[inline]
-fn lgamma_int(n: u64) -> f64 {
-    // Stirling + exact prefix for Atkinson acceptance check.
-    if n <= 1 {
-        return 0.0;
-    }
-    if n <= 20 {
-        let mut s = 0.0;
-        for i in 2..n {
-            s += (i as f64).ln();
-        }
-        return s;
-    }
-    let z = n as f64;
-    (z - 0.5) * z.ln() - z + 0.5 * (2.0 * std::f64::consts::PI).ln() + 1.0 / (12.0 * z)
-}
-
-fn draw_wear(rng: &mut ChaCha8Rng, n: usize, degraded_share: f64) -> Vec<f64> {
-    let mut wear = Vec::with_capacity(n);
-    for _ in 0..n {
-        let u: f64 = rng.random();
-        if u < degraded_share {
-            wear.push(sample_beta(rng, 6.0, 3.0));
-        } else {
-            wear.push(sample_beta(rng, 2.0, 7.0));
-        }
-    }
-    wear
-}
-
-fn simulate_gpu_row(rng: &mut ChaCha8Rng, wear: f64) -> (GpuFeatures, f64) {
-    // R3-ML-02: enforce physically non-negative telemetry domain on thermal cycles and ECC log rate.
-    let thermal_cycles_k = (2.0 + 18.0 * wear + sample_normal(rng, 0.0, 1.5)).max(0.0);
-    let temp_headroom_c = (24.0 - 22.0 * wear + sample_normal(rng, 0.0, 2.0)).max(0.0);
-    let ecc_rate_log = (0.5 + 4.0 * wear + sample_normal(rng, 0.0, 0.6)).max(0.0);
-    let throttle_events_7d = sample_poisson(rng, 1.0 + 14.0 * wear) as f64;
-    let age_months = (6.0 + 36.0 * wear + sample_normal(rng, 0.0, 6.0)).max(1.0);
-    let true_fault_p7 = sigmoid(-5.5 + 7.0 * wear);
-    (
-        GpuFeatures {
-            thermal_cycles_k,
-            temp_headroom_c,
-            ecc_rate_log,
-            throttle_events_7d,
-            age_months,
-        },
-        true_fault_p7,
-    )
 }
 
 /// Population standard scaler (`ddof = 0`) with zero-variance clamping (`std == 0.0 -> 1.0`).
@@ -408,7 +422,7 @@ impl LogisticRegression {
         }
 
         let reg = 1.0 / c;
-        let mut theta = [0.0_f64; 6]; // [w0, w1, w2, w3, w4, intercept]
+        let mut theta = [0.0_f64; 6];
         let mut grad = [0.0_f64; 6];
         let mut hess = [[0.0_f64; 6]; 6];
         let mut grad_norm = f64::INFINITY;
@@ -423,7 +437,6 @@ impl LogisticRegression {
                     + th[3] * row[3]
                     + th[4] * row[4]
                     + th[5];
-                // Stable log(1 + exp(z)) - y * z
                 let log1p_exp = if z > 0.0 {
                     z + (-z).exp().ln_1p()
                 } else {
@@ -514,9 +527,6 @@ impl LogisticRegression {
                 g.iter().map(|v| v * v).sum::<f64>().sqrt()
             };
 
-            // Accept full Newton step immediately if it strictly reduces gradient norm
-            // (avoids f64 ULP cancellation in Armijo loss difference near convergence),
-            // otherwise backtrack via Armijo rule.
             let mut alpha = 1.0_f64;
             loop {
                 let mut cand = [0.0_f64; 6];
@@ -654,7 +664,6 @@ pub fn auroc(y_true: &[u8], y_prob: &[f64]) -> Result<f64> {
         while j < pairs.len() && (pairs[j].0 - pairs[i].0).abs() <= 1e-15 {
             j += 1;
         }
-        // 1-based average rank over tied block [i..j).
         let avg_rank = 0.5 * ((i + 1 + j) as f64);
         let pos_in_tie = pairs[i..j].iter().filter(|&&(_, y)| y == 1).count();
         rank_sum_pos += (pos_in_tie as f64) * avg_rank;
@@ -761,14 +770,14 @@ pub fn expected_calibration_error(y_true: &[u8], y_prob: &[f64], n_bins: usize) 
     Ok(ece)
 }
 
-/// Summary statistics across 5-fold group-disjoint cross-validation.
+/// Summary statistics across group-disjoint cross-validation folds.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GroupCvSummary {
-    /// Number of folds (`5`).
+    /// Number of folds.
     pub n_folds: usize,
     /// Mean out-of-fold AUROC.
     pub auroc_mean: f64,
-    /// Sample/population SD of out-of-fold AUROC.
+    /// Population SD of out-of-fold AUROC.
     pub auroc_std: f64,
     /// Mean out-of-fold Brier score.
     pub brier_mean: f64,
@@ -791,34 +800,240 @@ fn mean_std(vals: &[f64]) -> (f64, f64) {
     (mean, var.sqrt())
 }
 
-/// Fitted 7-day GPU fault risk model plus single-split and 5-fold group-CV diagnostics.
+/// GPU 7-day fault risk model (`calibrated_prior` or fitted on labeled telemetry records).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RiskModel {
-    /// Standardization transform fitted on the training GPUs.
+    /// Standardization transform applied before logistic inference.
     pub scaler: StandardScaler,
-    /// Fitted L2 logistic regression model (`C = 1.0`).
+    /// L2 logistic regression parameters.
     pub classifier: LogisticRegression,
-    /// Held-out 25% GPU test AUROC.
-    pub auroc: f64,
-    /// Held-out 25% GPU test Brier score.
-    pub brier: f64,
-    /// Held-out 25% GPU test binary log-loss.
-    pub log_loss: f64,
-    /// Held-out 25% GPU test 10-bin Expected Calibration Error.
-    pub ece: f64,
-    /// Positive fault label rate in the held-out test set.
-    pub base_rate: f64,
-    /// Number of unique GPUs in the training split.
+    /// Model provenance (`"calibrated_prior"` or `"fitted_labeled_records"`).
+    pub source: &'static str,
+    /// Held-out GPU test AUROC (`None` for [`RiskModel::calibrated_prior`]).
+    pub auroc_holdout: Option<f64>,
+    /// Held-out GPU test Brier score (`None` for [`RiskModel::calibrated_prior`]).
+    pub brier_holdout: Option<f64>,
+    /// Held-out GPU test log-loss (`None` for [`RiskModel::calibrated_prior`]).
+    pub log_loss_holdout: Option<f64>,
+    /// Held-out GPU test 10-bin ECE (`None` for [`RiskModel::calibrated_prior`]).
+    pub ece_holdout: Option<f64>,
+    /// Positive fault label rate in the held-out test set (`None` for [`RiskModel::calibrated_prior`]).
+    pub base_rate: Option<f64>,
+    /// Number of unique GPUs in the training split (`0` for prior).
     pub n_train_gpus: usize,
-    /// Number of unique GPUs in the test split.
+    /// Number of unique GPUs in the test split (`0` for prior).
     pub n_test_gpus: usize,
-    /// 5-fold `GroupKFold` evaluation across all GPUs.
-    pub cv: GroupCvSummary,
+    /// Group-disjoint CV evaluation (`None` for prior or when folds lack both classes).
+    pub cv: Option<GroupCvSummary>,
     /// Standardized feature coefficients keyed by [`FEATURE_NAMES`].
     pub coefficients: BTreeMap<String, f64>,
 }
 
 impl RiskModel {
+    /// Explicit documented logistic risk prior used when no labeled fault history is provided.
+    ///
+    /// Returns `auroc_holdout = None` and `ece_holdout = None` so callers never mistake prior
+    /// coefficients for empirical holdout validation.
+    #[must_use]
+    pub fn calibrated_prior() -> Self {
+        let scaler = StandardScaler {
+            mean: [0.60, 0.40, 0.0, 0.30, 1.0],
+            std: [0.25, 0.30, 1.0, 1.0, 0.25],
+        };
+        let weights = [-1.20, 0.30, 1.60, 0.90, -0.80];
+        let classifier = LogisticRegression {
+            c: 1.0,
+            weights,
+            intercept: -4.50,
+            grad_norm: 0.0,
+            iterations: 0,
+        };
+        let mut coefficients = BTreeMap::new();
+        for (&name, &w) in FEATURE_NAMES.iter().zip(weights.iter()) {
+            coefficients.insert(name.to_string(), w);
+        }
+        Self {
+            scaler,
+            classifier,
+            source: "calibrated_prior",
+            auroc_holdout: None,
+            brier_holdout: None,
+            log_loss_holdout: None,
+            ece_holdout: None,
+            base_rate: None,
+            n_train_gpus: 0,
+            n_test_gpus: 0,
+            cv: None,
+            coefficients,
+        }
+    }
+
+    /// Fits an L2 logistic risk model on real labeled GPU records using deterministic
+    /// GPU-group-disjoint 75/25 holdout evaluation and optional 5-fold `GroupKFold` CV.
+    pub fn fit_from_records(records: &[LabeledGpuRecord]) -> Result<Self> {
+        if records.is_empty() {
+            return Err(CoreWeirError::Model(
+                "cannot fit RiskModel on empty LabeledGpuRecord slice".to_string(),
+            ));
+        }
+
+        let mut unique_gpus: Vec<usize> = records
+            .iter()
+            .map(|r| r.gpu_id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        unique_gpus.sort_unstable();
+        if unique_gpus.len() < 4 {
+            return Err(CoreWeirError::Model(format!(
+                "fit_from_records requires at least 4 distinct GPU IDs for group-disjoint split, got {}",
+                unique_gpus.len()
+            )));
+        }
+
+        for (i, rec) in records.iter().enumerate() {
+            rec.features.validate()?;
+            if rec.fault_within_7d > 1 {
+                return Err(CoreWeirError::Model(format!(
+                    "record {i} fault_within_7d must be 0 or 1, got {}",
+                    rec.fault_within_7d
+                )));
+            }
+        }
+
+        // Deterministic stratified group-disjoint 75/25 split: partition GPUs that ever had
+        // a positive label and always-healthy GPUs separately so both splits contain both classes.
+        let mut pos_gpus = Vec::new();
+        let mut neg_gpus = Vec::new();
+        for &gid in &unique_gpus {
+            let has_pos = records
+                .iter()
+                .any(|r| r.gpu_id == gid && r.fault_within_7d == 1);
+            if has_pos {
+                pos_gpus.push(gid);
+            } else {
+                neg_gpus.push(gid);
+            }
+        }
+
+        let mut test_gpus = BTreeSet::new();
+        let mut train_gpus = BTreeSet::new();
+        for group in [&pos_gpus, &neg_gpus] {
+            if group.len() >= 2 {
+                let n_test = ((group.len() as f64) * 0.25).round().max(1.0) as usize;
+                let n_test = n_test.min(group.len() - 1);
+                for (pos, &gid) in group.iter().enumerate() {
+                    if pos < n_test {
+                        test_gpus.insert(gid);
+                    } else {
+                        train_gpus.insert(gid);
+                    }
+                }
+            } else {
+                for &gid in group {
+                    train_gpus.insert(gid);
+                }
+            }
+        }
+
+        let (scaler, classifier, auc, brier, ll, ece, base_rate) =
+            fit_and_eval_group_split(records, &train_gpus, &test_gpus)?;
+
+        let k_folds = 5.min(pos_gpus.len()).min(neg_gpus.len());
+        let mut fold_aucs = Vec::with_capacity(k_folds);
+        let mut fold_briers = Vec::with_capacity(k_folds);
+        let mut fold_lls = Vec::with_capacity(k_folds);
+        let mut fold_eces = Vec::with_capacity(k_folds);
+        let mut cv_valid = k_folds >= 2;
+        for fold in 0..k_folds {
+            let mut f_test = BTreeSet::new();
+            let mut f_train = BTreeSet::new();
+            for group in [&pos_gpus, &neg_gpus] {
+                for (pos, &gid) in group.iter().enumerate() {
+                    if pos % k_folds == fold {
+                        f_test.insert(gid);
+                    } else {
+                        f_train.insert(gid);
+                    }
+                }
+            }
+            match fit_and_eval_group_split(records, &f_train, &f_test) {
+                Ok((_, _, fa, fb, fl, fe, _)) => {
+                    fold_aucs.push(fa);
+                    fold_briers.push(fb);
+                    fold_lls.push(fl);
+                    fold_eces.push(fe);
+                }
+                Err(_) => {
+                    cv_valid = false;
+                    break;
+                }
+            }
+        }
+
+        let cv = if cv_valid {
+            let (auroc_mean, auroc_std) = mean_std(&fold_aucs);
+            let (brier_mean, brier_std) = mean_std(&fold_briers);
+            let (log_loss_mean, log_loss_std) = mean_std(&fold_lls);
+            let (ece_mean, ece_std) = mean_std(&fold_eces);
+            Some(GroupCvSummary {
+                n_folds: k_folds,
+                auroc_mean,
+                auroc_std,
+                brier_mean,
+                brier_std,
+                log_loss_mean,
+                log_loss_std,
+                ece_mean,
+                ece_std,
+            })
+        } else {
+            None
+        };
+
+        let mut coefficients = BTreeMap::new();
+        for (&name, &w) in FEATURE_NAMES.iter().zip(classifier.weights.iter()) {
+            coefficients.insert(name.to_string(), w);
+        }
+
+        Ok(Self {
+            scaler,
+            classifier,
+            source: "fitted_labeled_records",
+            auroc_holdout: Some(auc),
+            brier_holdout: Some(brier),
+            log_loss_holdout: Some(ll),
+            ece_holdout: Some(ece),
+            base_rate: Some(base_rate),
+            n_train_gpus: train_gpus.len(),
+            n_test_gpus: test_gpus.len(),
+            cv,
+            coefficients,
+        })
+    }
+
+    /// Loads labeled JSON-lines (`LabeledGpuRecord` per line) and fits a [`RiskModel`].
+    pub fn fit_from_jsonl(path: impl AsRef<Path>) -> Result<Self> {
+        let file = File::open(path.as_ref())?;
+        let reader = BufReader::new(file);
+        let mut records = Vec::new();
+        for (line_no, line_res) in reader.lines().enumerate() {
+            let line = line_res?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let rec: LabeledGpuRecord = serde_json::from_str(trimmed).map_err(|e| {
+                CoreWeirError::Model(format!(
+                    "invalid LabeledGpuRecord JSON on line {}: {e}",
+                    line_no + 1
+                ))
+            })?;
+            records.push(rec);
+        }
+        Self::fit_from_records(&records)
+    }
+
     /// Predicts 7-day fault probability after validating finite non-negative features.
     pub fn predict_proba(&self, features: &GpuFeatures) -> Result<f64> {
         features.validate()?;
@@ -827,66 +1042,29 @@ impl RiskModel {
     }
 }
 
-struct SimHistory {
-    features: Vec<[f64; 5]>,
-    gpu_ids: Vec<usize>,
-    labels: Vec<u8>,
-}
-
-fn simulate_fleet_history(seed: u64, n_gpus: usize, weeks: usize) -> SimHistory {
-    let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    let wear0 = draw_wear(&mut rng, n_gpus, 0.15);
-    let total_rows = n_gpus * weeks;
-    let mut features = Vec::with_capacity(total_rows);
-    let mut gpu_ids = Vec::with_capacity(total_rows);
-    let mut labels = Vec::with_capacity(total_rows);
-
-    for week in 0..weeks {
-        let drift = 0.01 * (week as f64);
-        for (gpu_id, &w0) in wear0.iter().enumerate() {
-            let wear = (w0 + drift).clamp(0.0, 1.0);
-            let (feat, p7_true) = simulate_gpu_row(&mut rng, wear);
-            let u: f64 = rng.random();
-            features.push(feat.as_array());
-            gpu_ids.push(gpu_id);
-            labels.push(u8::from(u < p7_true));
-        }
-    }
-
-    SimHistory {
-        features,
-        gpu_ids,
-        labels,
-    }
-}
-
-fn fit_and_eval_split(
-    hist: &SimHistory,
+fn fit_and_eval_group_split(
+    records: &[LabeledGpuRecord],
     train_gpus: &BTreeSet<usize>,
     test_gpus: &BTreeSet<usize>,
 ) -> Result<(StandardScaler, LogisticRegression, f64, f64, f64, f64, f64)> {
-    assert!(
-        train_gpus.is_disjoint(test_gpus),
-        "GPU leaked across train/test split"
-    );
+    if !train_gpus.is_disjoint(test_gpus) {
+        return Err(CoreWeirError::Model(
+            "GPU leaked across train/test group split".to_string(),
+        ));
+    }
 
     let mut x_train = Vec::new();
     let mut y_train = Vec::new();
     let mut x_test = Vec::new();
     let mut y_test = Vec::new();
 
-    for ((&feat, &gid), &label) in hist
-        .features
-        .iter()
-        .zip(hist.gpu_ids.iter())
-        .zip(hist.labels.iter())
-    {
-        if train_gpus.contains(&gid) {
-            x_train.push(feat);
-            y_train.push(label);
-        } else if test_gpus.contains(&gid) {
-            x_test.push(feat);
-            y_test.push(label);
+    for rec in records {
+        if train_gpus.contains(&rec.gpu_id) {
+            x_train.push(rec.features.as_array());
+            y_train.push(rec.fault_within_7d);
+        } else if test_gpus.contains(&rec.gpu_id) {
+            x_test.push(rec.features.as_array());
+            y_test.push(rec.fault_within_7d);
         }
     }
 
@@ -896,8 +1074,7 @@ fn fit_and_eval_split(
 
     let mut probs = Vec::with_capacity(x_test.len());
     for row in &x_test {
-        let scaled = scaler.transform(row);
-        probs.push(clf.predict_proba(&scaled));
+        probs.push(clf.predict_proba(&scaler.transform(row)));
     }
 
     let auc = auroc(&y_test, &probs)?;
@@ -910,177 +1087,130 @@ fn fit_and_eval_split(
     Ok((scaler, clf, auc, brier, ll, ece, base_rate))
 }
 
-/// Deterministic Fisher-Yates shuffle using `ChaCha8Rng`.
-fn shuffle_slice<T>(slice: &mut [T], rng: &mut ChaCha8Rng) {
-    let n = slice.len();
-    for i in (1..n).rev() {
-        let j = rng.random_range(0..=i);
-        slice.swap(i, j);
-    }
-}
-
-/// Trains a 7-day GPU fault risk classifier on seeded fleet history with
-/// 75/25 `GroupShuffleSplit` and 5-fold `GroupKFold` evaluation.
-pub fn fit_risk_model(seed: u64, n_gpus: usize, weeks: usize) -> Result<RiskModel> {
-    if n_gpus < 5 || weeks == 0 {
-        return Err(CoreWeirError::Model(format!(
-            "need n_gpus >= 5 and weeks >= 1, got n_gpus={n_gpus}, weeks={weeks}"
-        )));
-    }
-    let hist = simulate_fleet_history(seed, n_gpus, weeks);
-
-    // 75/25 GroupShuffleSplit over unique GPUs.
-    let mut gpus: Vec<usize> = (0..n_gpus).collect();
-    let mut split_rng = ChaCha8Rng::seed_from_u64(seed);
-    shuffle_slice(&mut gpus, &mut split_rng);
-
-    let n_test = ((n_gpus as f64) * 0.25).round() as usize;
-    let n_test = n_test.clamp(1, n_gpus - 1);
-    let test_gpus: BTreeSet<usize> = gpus[..n_test].iter().copied().collect();
-    let train_gpus: BTreeSet<usize> = gpus[n_test..].iter().copied().collect();
-
-    let (scaler, classifier, auc, brier, ll, ece, base_rate) =
-        fit_and_eval_split(&hist, &train_gpus, &test_gpus)?;
-
-    // 5-fold GroupKFold over unique GPUs (round-robin on shuffled GPU order for balanced strata).
-    const K_FOLDS: usize = 5;
-    let mut fold_aucs = Vec::with_capacity(K_FOLDS);
-    let mut fold_briers = Vec::with_capacity(K_FOLDS);
-    let mut fold_lls = Vec::with_capacity(K_FOLDS);
-    let mut fold_eces = Vec::with_capacity(K_FOLDS);
-
-    for fold in 0..K_FOLDS {
-        let mut fold_test = BTreeSet::new();
-        let mut fold_train = BTreeSet::new();
-        for (pos, &gid) in gpus.iter().enumerate() {
-            if pos % K_FOLDS == fold {
-                fold_test.insert(gid);
-            } else {
-                fold_train.insert(gid);
-            }
-        }
-        let (_, _, f_auc, f_brier, f_ll, f_ece, _) =
-            fit_and_eval_split(&hist, &fold_train, &fold_test)?;
-        fold_aucs.push(f_auc);
-        fold_briers.push(f_brier);
-        fold_lls.push(f_ll);
-        fold_eces.push(f_ece);
-    }
-
-    let (auroc_mean, auroc_std) = mean_std(&fold_aucs);
-    let (brier_mean, brier_std) = mean_std(&fold_briers);
-    let (log_loss_mean, log_loss_std) = mean_std(&fold_lls);
-    let (ece_mean, ece_std) = mean_std(&fold_eces);
-
-    let mut coefficients = BTreeMap::new();
-    for (&name, &w) in FEATURE_NAMES.iter().zip(classifier.weights.iter()) {
-        coefficients.insert(name.to_string(), w);
-    }
-
-    Ok(RiskModel {
-        scaler,
-        classifier,
-        auroc: auc,
-        brier,
-        log_loss: ll,
-        ece,
-        base_rate,
-        n_train_gpus: train_gpus.len(),
-        n_test_gpus: test_gpus.len(),
-        cv: GroupCvSummary {
-            n_folds: K_FOLDS,
-            auroc_mean,
-            auroc_std,
-            brier_mean,
-            brier_std,
-            log_loss_mean,
-            log_loss_std,
-            ece_mean,
-            ece_std,
-        },
-        coefficients,
-    })
-}
-
-/// Trains the reference `RiskModel` with `SEED = 20261204`, `500` GPUs, `12` weeks.
-pub fn fit_default_risk_model() -> Result<RiskModel> {
-    fit_risk_model(SEED, 500, 12)
-}
-
-/// Generates the 128-GPU reference fleet (`16` nodes x `8` GPUs) scored by `risk`.
-pub fn build_fleet(risk: &RiskModel, seed: u64, degraded_share: f64) -> Result<Fleet> {
-    if !degraded_share.is_finite() || !(0.0..=1.0).contains(&degraded_share) {
-        return Err(CoreWeirError::Model(format!(
-            "degraded_share must be in [0, 1], got {degraded_share}"
-        )));
-    }
-    let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    let n = N_NODES * GPUS_PER_NODE;
-    let wear = draw_wear(&mut rng, n, degraded_share);
-
-    let mut gpus = Vec::with_capacity(n);
-    for (gpu_id, &w) in wear.iter().enumerate() {
-        let node = gpu_id / GPUS_PER_NODE;
-        let slot = gpu_id % GPUS_PER_NODE;
-        let pod = if node < 8 { 'A' } else { 'B' };
-        let name = format!("{pod}-n{node:02}-g{slot}");
-        let (features, true_fault_p7) = simulate_gpu_row(&mut rng, w);
-        let p7 = risk.predict_proba(&features)?;
-        let soh = 100.0 * (1.0 - p7);
-        let slowdown = throttle_slowdown(features.temp_headroom_c);
-        gpus.push(GpuRecord {
-            gpu_id,
-            node,
-            slot,
-            name,
-            features,
-            true_fault_p7,
-            p7,
-            soh,
-            slowdown,
-        });
-    }
-    Ok(Fleet { gpus })
-}
-
-/// Generates the reference 128-GPU fleet with `seed = SEED + 1` and `degraded_share = 0.12`.
-pub fn build_default_fleet(risk: &RiskModel) -> Result<Fleet> {
-    build_fleet(risk, SEED + 1, 0.12)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use coreweir::backend::{GpuVendor, PartitionCapability};
+
+    fn test_caps() -> DeviceCapabilities {
+        DeviceCapabilities {
+            device_index: 0,
+            name: "NVIDIA GeForce RTX 5080 Laptop GPU".to_string(),
+            vendor: GpuVendor::Nvidia,
+            compute_capability: Some("12.0".to_string()),
+            total_compute_units: 60,
+            min_partition_size: 8,
+            partition_alignment: 8,
+            l2_cache_bytes: 48 * 1024 * 1024,
+            total_memory_bytes: 16 * 1024 * 1024 * 1024,
+            pci_bus_id: Some("00000000:01:00.0".to_string()),
+            partition_capability: PartitionCapability::HardwareGreenContext,
+            supports_balanced_wq: true,
+            supports_power_cap: true,
+            supports_hw_energy: true,
+            power_bounds_w: Some((5.0, 130.0)),
+            power_default_limit_w: Some(80.0),
+        }
+    }
+
+    fn test_os() -> OsHostSnapshot {
+        OsHostSnapshot {
+            timestamp_s: 1.0,
+            cpu_util_pct: 12.0,
+            logical_cpus: 16,
+            ram_total_bytes: 32 * 1024 * 1024 * 1024,
+            ram_avail_bytes: 16 * 1024 * 1024 * 1024,
+            ram_used_pct: 50.0,
+            proc_rss_bytes: 64 * 1024 * 1024,
+            proc_cpu_pct: 1.0,
+            nics: Vec::new(),
+        }
+    }
 
     #[test]
-    fn default_risk_model_and_fleet_metrics() {
-        let risk = fit_default_risk_model().expect("fit_default_risk_model");
-        assert_eq!(risk.n_train_gpus, 375);
-        assert_eq!(risk.n_test_gpus, 125);
-        assert!(risk.classifier.grad_norm < 1e-12);
-        assert!(risk.auroc >= 0.80, "auroc={}", risk.auroc);
-        assert!(risk.brier <= 0.10, "brier={}", risk.brier);
-        assert!(risk.ece <= 0.05, "ece={}", risk.ece);
-        assert!(risk.cv.auroc_mean >= 0.80, "cv_auroc={}", risk.cv.auroc_mean);
-        assert!(risk.coefficients["thermal_cycles_k"] > 0.0);
-        assert!(risk.coefficients["temp_headroom_c"] < 0.0);
+    fn calibrated_prior_and_measured_telemetry_geforce_optional_sensors() {
+        let prior = RiskModel::calibrated_prior();
+        assert_eq!(prior.source, "calibrated_prior");
+        assert!(prior.auroc_holdout.is_none());
+        assert!(prior.ece_holdout.is_none());
 
-        let fleet = build_default_fleet(&risk).expect("build_default_fleet");
-        assert_eq!(fleet.len(), 128);
-        for gpu in fleet.iter() {
-            assert!(gpu.features.thermal_cycles_k >= 0.0);
-            assert!(gpu.features.ecc_rate_log >= 0.0);
-            assert!(gpu.features.temp_headroom_c >= 0.0);
-            assert!(gpu.features.age_months >= 1.0);
+        let caps = test_caps();
+        let os = test_os();
+
+        // GeForce GPU without ECC, PCIe replay, violation counters, or max_sm_clock_mhz.
+        let cool_geforce = GpuSnapshot {
+            temp_c: Some(58),
+            temp_slowdown_c: Some(87),
+            power_w: Some(45.0),
+            power_limit_w: Some(55.0),
+            gpu_util_pct: Some(85),
+            sm_clock_mhz: Some(2100),
+            ..GpuSnapshot::default()
+        };
+        let rec = GpuRecord::from_measured_telemetry(0, &caps, &cool_geforce, &os, 0.15, 0.25)
+            .expect("optional GeForce sensors should default neutrally");
+        assert_eq!(rec.soh_source, "nvml_os_measured");
+        assert_eq!(rec.pci_bus_id, "00000000:01:00.0");
+        assert_eq!(rec.features.ecc_or_replay_log, 0.0);
+        assert_eq!(rec.features.clock_health_ratio, 1.0);
+        assert!(rec.soh > SOH_MIN, "expected healthy SoH > 85, got {}", rec.soh);
+        assert_eq!(rec.slowdown, 1.0);
+
+        // Missing core temp_c must return Err.
+        let mut missing_temp = cool_geforce.clone();
+        missing_temp.temp_c = None;
+        assert!(matches!(
+            GpuRecord::from_measured_telemetry(0, &caps, &missing_temp, &os, 0.15, 0.25),
+            Err(CoreWeirError::TelemetryUnavailable(_))
+        ));
+
+        // Missing both temp_slowdown_c and power_w must return Err.
+        let mut missing_both = cool_geforce;
+        missing_both.temp_slowdown_c = None;
+        missing_both.power_w = None;
+        assert!(matches!(
+            GpuRecord::from_measured_telemetry(0, &caps, &missing_both, &os, 0.15, 0.25),
+            Err(CoreWeirError::TelemetryUnavailable(_))
+        ));
+    }
+
+    #[test]
+    fn fit_from_records_produces_group_disjoint_holdout_metrics() {
+        let mut records = Vec::new();
+        for gpu_id in 0..20 {
+            let high_risk = gpu_id % 2 == 1;
+            for step in 0..4 {
+                let s = f64::from(step) * 0.02;
+                let features = if high_risk {
+                    GpuFeatures {
+                        thermal_margin_norm: (0.12 - s).max(0.01),
+                        util_load: 0.90 + s,
+                        ecc_or_replay_log: 2.2 + s,
+                        throttle_events: 2.5 + s,
+                        clock_health_ratio: 0.65,
+                    }
+                } else {
+                    GpuFeatures {
+                        thermal_margin_norm: 0.85 + s,
+                        util_load: 0.35 + s,
+                        ecc_or_replay_log: 0.0,
+                        throttle_events: 0.0,
+                        clock_health_ratio: 1.0,
+                    }
+                };
+                records.push(LabeledGpuRecord {
+                    gpu_id,
+                    features,
+                    fault_within_7d: u8::from(high_risk),
+                });
+            }
         }
 
-        let bad = GpuFeatures {
-            thermal_cycles_k: -0.1,
-            temp_headroom_c: 10.0,
-            ecc_rate_log: 0.5,
-            throttle_events_7d: 1.0,
-            age_months: 12.0,
-        };
-        assert!(risk.predict_proba(&bad).is_err());
+        let model = RiskModel::fit_from_records(&records).expect("fit_from_records");
+        assert_eq!(model.source, "fitted_labeled_records");
+        assert!(model.classifier.grad_norm < 1e-12);
+        assert!(model.auroc_holdout.unwrap() > 0.90);
+        assert!(model.ece_holdout.unwrap() < 0.25);
+        assert!(model.cv.is_some());
     }
 }

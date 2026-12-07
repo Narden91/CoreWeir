@@ -1552,11 +1552,10 @@ fn run_steady_state_trial(
         }
     }
 
-    let ew = sampler.stop()?;
-
-    // Drain leftover in-flight work outside PowerSampler.
+    // Drain leftover in-flight work before stopping PowerSampler so trailing kernel energy is captured.
     ctrl.stream_synchronize(urgent_stream)?;
     ctrl.stream_synchronize(bg_stream)?;
+    let ew = sampler.stop()?;
 
     let mut uncompleted = Vec::new();
     if cfg.open_loop {
@@ -1594,7 +1593,7 @@ fn estimate_sub_window_energy_j(
     prev_power_w: Option<f64>,
     cur_power_w: Option<f64>,
     sub_dur_s: f64,
-) -> f64 {
+) -> Result<f64> {
     let dt = sub_dur_s.max(1e-6);
     if let (Some(e0), Some(e1)) = (prev_energy_mj, cur_energy_mj) {
         let delta_mj = e1.wrapping_sub(e0);
@@ -1602,16 +1601,21 @@ fn estimate_sub_window_energy_j(
             let hw_j = (delta_mj as f64) / 1000.0;
             // Guard against implausible backward wrap or stale jump using 1200 W ceiling.
             if hw_j <= 1200.0 * dt {
-                return hw_j;
+                return Ok(hw_j);
             }
         }
     }
     let avg_w = match (prev_power_w, cur_power_w) {
         (Some(p0), Some(p1)) => 0.5 * (p0 + p1),
         (None, Some(p)) | (Some(p), None) => p,
-        (None, None) => 50.0,
+        (None, None) => {
+            return Err(CoreWeirError::Nvml(
+                "Cannot estimate sub-window energy: hardware energy counter delta and board power samples are unavailable"
+                    .to_string(),
+            ));
+        }
     };
-    (avg_w.max(1.0) * dt).max(1e-6)
+    Ok((avg_w.max(1.0) * dt).max(1e-6))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1787,7 +1791,7 @@ fn run_adaptive_phase_shift_trial(
                     prev_power_w,
                     snap.power_w,
                     sub_dur,
-                );
+                )?;
                 prev_energy_mj = snap.energy_mj;
                 prev_power_w = snap.power_w;
 
@@ -1850,15 +1854,13 @@ fn run_adaptive_phase_shift_trial(
         }
     }
 
+    // Freeze SM-slice accumulator at loop end, drain every stream pair, then stop PowerSampler.
     let tail_dur = Instant::now().saturating_duration_since(sub_start).as_secs_f64();
     let tail_pair = pool.pair(active_idx);
     sm_urgent_time_sum += f64::from(tail_pair.urgent_sms) * tail_dur;
     sm_bg_time_sum += f64::from(tail_pair.background_sms) * tail_dur;
     sm_time_total += tail_dur;
 
-    let ew = sampler.stop()?;
-
-    // Drain every stream pair touched during the adaptive window outside PowerSampler.
     for (idx, &used) in used_profiles.iter().enumerate() {
         if used {
             let (u_ref, b_ref) = pool.stream_refs(idx)?;
@@ -1866,6 +1868,8 @@ fn run_adaptive_phase_shift_trial(
             ctrl.stream_synchronize(b_ref)?;
         }
     }
+
+    let ew = sampler.stop()?;
 
     let (eff_u_sms, eff_bg_sms) = if sm_time_total > 0.0 {
         (
@@ -2259,7 +2263,7 @@ fn run_adaptive_canary_phase_shift_trial(
                         prev_power_w,
                         cached_snap.power_w,
                         sub_dur,
-                    );
+                    )?;
                     prev_energy_mj = cached_snap.energy_mj;
                     prev_power_w = cached_snap.power_w;
 
@@ -2378,13 +2382,24 @@ fn run_adaptive_canary_phase_shift_trial(
             }
         }
 
-        let ew = sampler.stop()?;
-
         let tail_dur = Instant::now().saturating_duration_since(sm_slice_start).as_secs_f64();
         let tail_pair = canary_pool.profile(active_idx);
         sm_urgent_time_sum += f64::from(tail_pair.urgent_sms) * tail_dur;
         sm_bg_time_sum += f64::from(tail_pair.background_sms) * tail_dur;
         sm_time_total += tail_dur;
+
+        // Drain every stream touched during the adaptive window before stopping PowerSampler.
+        for (idx, &used) in used_profiles.iter().enumerate() {
+            if used {
+                ctrl.stream_synchronize(canary_pool.urgent_stream(idx)?)?;
+                ctrl.stream_synchronize(canary_pool.bg_stream(idx)?)?;
+                if let Some(c_ref) = canary_pool.canary_stream(idx)? {
+                    ctrl.stream_synchronize(c_ref)?;
+                }
+            }
+        }
+
+        let ew = sampler.stop()?;
 
         Ok((
             completed_raw,
@@ -2413,17 +2428,6 @@ fn run_adaptive_canary_phase_shift_trial(
         ew,
     ) = loop_out;
     let tail_pair = canary_pool.profile(active_idx);
-
-    // Drain every stream touched during the adaptive window outside PowerSampler.
-    for (idx, &used) in used_profiles.iter().enumerate() {
-        if used {
-            ctrl.stream_synchronize(canary_pool.urgent_stream(idx)?)?;
-            ctrl.stream_synchronize(canary_pool.bg_stream(idx)?)?;
-            if let Some(c_ref) = canary_pool.canary_stream(idx)? {
-                ctrl.stream_synchronize(c_ref)?;
-            }
-        }
-    }
 
     let (eff_u_sms, eff_bg_sms) = if sm_time_total > 0.0 {
         (
@@ -2912,7 +2916,8 @@ pub fn run_benchmark(cfg: &BenchConfig) -> Result<BenchmarkReport> {
     }
 
     let ctrl = SiliconController::new(cfg.device_index)?;
-    let mon = NvmlMonitor::new_shared(cfg.device_index as u32)?;
+    let meta = ctrl.query_meta()?;
+    let mon = NvmlMonitor::open_matching_pci(&meta.pci_bus_id, cfg.device_index)?;
     let mut pool = GreenContextPool::new(&ctrl, &cfg.targets)?;
 
     let needs_gemm = cfg.regimes.contains(&BenchRegime::Fp16Gemm);
@@ -3679,7 +3684,7 @@ mod tests {
         assert!((p_vs.bg_retention_delta.median - 12.5).abs() < 1e-9); // (1750 - 1500) / 2000 * 100
         assert!((p_vs.sla_compliance_delta.median - 0.0).abs() < 1e-9);
 
-        // Sub-window energy estimation handles NVML wraparound & zero-tick fallback cleanly.
+        // Sub-window energy estimation handles NVML wraparound, trapezoid fallback, and error when absent.
         assert!(
             (estimate_sub_window_energy_j(
                 Some(u64::MAX - 499),
@@ -3687,16 +3692,23 @@ mod tests {
                 Some(50.0),
                 Some(50.0),
                 0.1
-            ) - 1.0)
+            )
+            .unwrap()
+                - 1.0)
                 .abs()
                 < 1e-6
         );
         assert!(
             (estimate_sub_window_energy_j(Some(10_000), Some(10_000), Some(60.0), Some(80.0), 0.1)
+                .unwrap()
                 - 7.0)
                 .abs()
                 < 1e-9
         );
+        assert!(matches!(
+            estimate_sub_window_energy_j(None, None, None, None, 0.1),
+            Err(CoreWeirError::Nvml(_))
+        ));
 
         let probe = NwaySplitProbeReport {
             requested_sms: vec![8, 8, 44],

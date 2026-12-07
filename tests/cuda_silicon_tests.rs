@@ -1,4 +1,4 @@
-#![cfg(all(feature = "cuda", feature = "nvml"))]
+#![cfg(all(any(feature = "cuda", feature = "driver"), feature = "nvml"))]
 //! Black-box GPU acceptance and regression tests for CoreWeir on RTX 5080 (`sm_120`):
 //! NVML telemetry + dual energy window + wraparound guard, `CUgreenCtx` SM partitioning
 //! via `%smid` (2-way, 3-way, and 4-way), CUDA kernel & non-square cuBLAS FP16 GEMM accuracy
@@ -20,26 +20,53 @@ use coreweir::controller::{
     AdaptiveConfig, AdaptiveSiliconController, CanaryPool, GreenContextPool,
 };
 use coreweir::error::CoreWeirError;
-use coreweir::nvml::{compute_energy_window, GpuSnapshot, NvmlMonitor, PowerSampler};
+use coreweir::nvml::{
+    compute_energy_window, decode_throttle_reasons, GpuSnapshot, NvmlMonitor, PowerSampler,
+};
 use coreweir::roofline::{
     CbfAction, CbfAdmissionGate, RooflineConfig, RooflineEtaController, RooflineObservation,
 };
 use coreweir::silicon::{
-    evaluate_split_safety, evaluate_split_safety_default, CublasGemm, CudaBuffer, CudaEvent,
-    CudaPod, CudaStream, SiliconController, StreamRef,
+    device_count as cuda_device_count, evaluate_split_safety, evaluate_split_safety_default,
+    CublasGemm, CudaBuffer, CudaEvent, CudaPod, CudaStream, SiliconController, StreamRef,
 };
 use coreweir::telemetry::{NvmlTelemetryProvider, TelemetryProvider};
 
-extern "C" {
-    fn cw_launch_stream_triad(
-        stream: u64,
-        d_a: u64,
-        d_b: u64,
-        d_c: u64,
-        alpha: f32,
-        n_vec4: i32,
-        num_blocks: i32,
-    ) -> i32;
+fn ensure_live_gpu() -> bool {
+    let cuda_ok = match cuda_device_count() {
+        Ok(c) if c >= 1 => true,
+        Ok(_) | Err(_) if !cfg!(feature = "live-gpu-tests") => return false,
+        Ok(_) => panic!("live-gpu-tests enabled, expected at least one CUDA GPU"),
+        Err(e) => panic!("live-gpu-tests enabled, CUDA device_count failed: {e}"),
+    };
+    let nvml_ok = match NvmlMonitor::device_count() {
+        Ok(c) if c >= 1 => true,
+        Ok(_) | Err(_) if !cfg!(feature = "live-gpu-tests") => return false,
+        Ok(_) => panic!("live-gpu-tests enabled, expected at least one NVML GPU"),
+        Err(e) => panic!("live-gpu-tests enabled, NVML device_count failed: {e}"),
+    };
+    cuda_ok && nvml_ok
+}
+
+fn test_snap(
+    temp_c: u32,
+    temp_slowdown_c: u32,
+    mem_util_pct: u32,
+    throttle_mask: u64,
+) -> GpuSnapshot {
+    GpuSnapshot {
+        power_w: Some(50.0),
+        power_limit_w: Some(55.0),
+        temp_c: Some(temp_c),
+        temp_slowdown_c: Some(temp_slowdown_c),
+        sm_clock_mhz: Some(1000),
+        mem_clock_mhz: Some(10000),
+        gpu_util_pct: Some(95),
+        mem_util_pct: Some(mem_util_pct),
+        throttle_mask: Some(throttle_mask),
+        throttle_labels: decode_throttle_reasons(throttle_mask),
+        ..GpuSnapshot::default()
+    }
 }
 
 fn assert_send_sync<T: Send + Sync>() {}
@@ -110,6 +137,9 @@ fn f16_bits_to_f32(h: u16) -> f32 {
 
 #[test]
 fn device_sm_info_and_cached_metadata_on_rtx5080() {
+    if !ensure_live_gpu() {
+        return;
+    }
     let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let ctrl = SiliconController::new(0).expect("init RTX 5080 device 0");
     let info = ctrl.sm_info();
@@ -126,6 +156,9 @@ fn device_sm_info_and_cached_metadata_on_rtx5080() {
 
 #[test]
 fn nvml_send_sync_snapshot_dual_energy_window_condvar_and_wrap_guard() {
+    if !ensure_live_gpu() {
+        return;
+    }
     let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     assert_send_sync::<NvmlMonitor>();
 
@@ -195,12 +228,12 @@ fn nvml_send_sync_snapshot_dual_energy_window_condvar_and_wrap_guard() {
     }
 
     // Wraparound guard helper tests on compute_energy_window
-    let mut s0 = GpuSnapshot::synthetic(58, 97, 20, 0);
+    let mut s0 = test_snap(58, 97, 20, 0);
     s0.timestamp_s = 0.0;
     s0.power_w = Some(50.0);
     s0.energy_mj = Some(u64::MAX - 49_999);
 
-    let mut s1 = GpuSnapshot::synthetic(59, 97, 20, 0);
+    let mut s1 = test_snap(59, 97, 20, 0);
     s1.timestamp_s = 2.0;
     s1.power_w = Some(50.0);
     s1.energy_mj = Some(50_000); // wraps across u64::MAX -> delta = 100_000 mJ = 100.0 J
@@ -212,7 +245,7 @@ fn nvml_send_sync_snapshot_dual_energy_window_condvar_and_wrap_guard() {
     assert!((wrapped_ok.trap_energy_j - 100.0).abs() < 1e-9);
 
     // Implausible negative-delta wraparound (e1 = e0 - 1 => delta = u64::MAX >> cap) must reject hw_energy
-    let mut s_bad = GpuSnapshot::synthetic(59, 97, 20, 0);
+    let mut s_bad = test_snap(59, 97, 20, 0);
     s_bad.timestamp_s = 2.0;
     s_bad.power_w = Some(50.0);
     s_bad.energy_mj = Some(999_999);
@@ -227,6 +260,9 @@ fn nvml_send_sync_snapshot_dual_energy_window_condvar_and_wrap_guard() {
 
 #[test]
 fn split_safety_gate_validates_geometry_headroom_and_throttling() {
+    if !ensure_live_gpu() {
+        return;
+    }
     let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let ctrl = SiliconController::new(0).unwrap();
     let info = ctrl.sm_info();
@@ -236,20 +272,20 @@ fn split_safety_gate_validates_geometry_headroom_and_throttling() {
     assert!(!evaluate_split_safety_default(info, info.total_sms - 4, None).passed);
     assert!(!evaluate_split_safety_default(info, info.min_partition_size + 1, None).passed);
 
-    let cool = GpuSnapshot::synthetic(55, 97, 25, 0);
+    let cool = test_snap(55, 97, 25, 0);
     let ok_verdict = evaluate_split_safety_default(info, 16, Some(&cool));
     assert!(ok_verdict.passed);
     assert_eq!(ok_verdict.urgent_sms, 16);
     assert_eq!(ok_verdict.background_sms, 44);
 
     // Low thermal headroom (< 8 C) rejected even without throttle bit
-    let low_headroom = GpuSnapshot::synthetic(91, 97, 25, 0);
+    let low_headroom = test_snap(91, 97, 25, 0);
     let low_v = evaluate_split_safety_default(info, 16, Some(&low_headroom));
     assert!(!low_v.passed);
     assert!(low_v.reasons.iter().any(|r| r.contains("Thermal headroom")));
 
     // Active thermal throttle flag rejected
-    let throttled = GpuSnapshot::synthetic(70, 97, 25, 0x20);
+    let throttled = test_snap(70, 97, 25, 0x20);
     let th_v = evaluate_split_safety_default(info, 16, Some(&throttled));
     assert!(!th_v.passed);
     assert!(th_v.reasons.iter().any(|r| r.contains("thermal-throttled")));
@@ -261,6 +297,9 @@ fn split_safety_gate_validates_geometry_headroom_and_throttling() {
 
 #[test]
 fn green_context_splits_probe_smids_disjointness_and_no_migration() {
+    if !ensure_live_gpu() {
+        return;
+    }
     let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let ctrl = SiliconController::new(0).unwrap();
     let info = ctrl.sm_info();
@@ -304,6 +343,9 @@ fn green_context_splits_probe_smids_disjointness_and_no_migration() {
 
 #[test]
 fn cuda_kernels_and_nonsquare_cublas_gemm_match_cpu_reference() {
+    if !ensure_live_gpu() {
+        return;
+    }
     let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     assert_cuda_pod::<f32>();
     assert_cuda_pod::<u16>();
@@ -346,7 +388,7 @@ fn cuda_kernels_and_nonsquare_cublas_gemm_match_cpu_reference() {
         );
     }
 
-    // Invalid dimension and unaligned pointer checks (R3-CUDA-04)
+    // Invalid dimension and buffer-bounds rejection via SiliconController::launch_stream_triad
     assert!(matches!(
         ctrl.launch_stream_triad(sref, &d_a, &d_b, &mut d_c, alpha, 0, 32),
         Err(CoreWeirError::Cuda { code: -4, .. })
@@ -355,18 +397,10 @@ fn cuda_kernels_and_nonsquare_cublas_gemm_match_cpu_reference() {
         ctrl.launch_stream_triad(sref, &d_a, &d_b, &mut d_c, alpha, n_vec4, 0),
         Err(CoreWeirError::Cuda { code: -1, .. })
     ));
-    let unaligned_rc = unsafe {
-        cw_launch_stream_triad(
-            stream.raw(),
-            d_a.ptr() + 4,
-            d_b.ptr(),
-            d_c.ptr(),
-            alpha,
-            n_vec4 - 1,
-            32,
-        )
-    };
-    assert_eq!(unaligned_rc, -2, "expected CW_ERR_UNALIGNED_PTR (-2)");
+    assert!(matches!(
+        ctrl.launch_stream_triad(sref, &d_a, &d_b, &mut d_c, alpha, n_vec4 + 1, 32),
+        Err(CoreWeirError::Cuda { code: -4, .. })
+    ));
 
     // 2. kernel_urgent_reduce accuracy vs CPU reference (R3-CUDA-05)
     let n_red: usize = 8192;
@@ -538,6 +572,9 @@ fn cuda_kernels_and_nonsquare_cublas_gemm_match_cpu_reference() {
 
 #[test]
 fn green_context_pool_and_adaptive_controller_transitions() {
+    if !ensure_live_gpu() {
+        return;
+    }
     let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let ctrl = SiliconController::new(0).unwrap();
 
@@ -548,7 +585,7 @@ fn green_context_pool_and_adaptive_controller_transitions() {
     assert!(!pool.warnings().is_empty(), "expected snapping/dedup warnings");
     assert!(pool.init_ms() < 500.0);
 
-    let cool = GpuSnapshot::synthetic(58, 97, 20, 0);
+    let cool = test_snap(58, 97, 20, 0);
 
     // 1. Hysteresis step-up 0 -> 1 -> 2, hold, step-down, severe breach cooldown bypass, thermal fallback
     let cfg = AdaptiveConfig {
@@ -596,7 +633,7 @@ fn green_context_pool_and_adaptive_controller_transitions() {
     assert_eq!(d_sev.next_label, "green_16u_44b");
 
     // Thermal throttle immediately forces fallback to unpartitioned (index 0)
-    let hot = GpuSnapshot::synthetic(92, 97, 20, 0x20);
+    let hot = test_snap(92, 97, 20, 0x20);
     let d_th = ac.observe_and_decide(&[2.0, 2.1, 2.2], &hot).unwrap();
     assert_eq!(d_th.action, "thermal_fallback");
     assert_eq!(d_th.next_label, "unpartitioned");
@@ -623,7 +660,7 @@ fn green_context_pool_and_adaptive_controller_transitions() {
         ..AdaptiveConfig::default()
     };
     let mut mem_ctrl = AdaptiveSiliconController::new(&pool, 1.0, mem_cfg).unwrap();
-    let mem_snap = GpuSnapshot::synthetic(58, 97, 85, 0);
+    let mem_snap = test_snap(58, 97, 85, 0);
 
     let m1 = mem_ctrl.observe_and_decide(&[1.2, 1.25, 1.3], &mem_snap).unwrap();
     assert_eq!(m1.action, "step_up");
@@ -649,6 +686,9 @@ fn green_context_pool_and_adaptive_controller_transitions() {
 
 #[test]
 fn benchmark_rejects_invalid_warmup_s_without_panicking() {
+    if !ensure_live_gpu() {
+        return;
+    }
     let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for bad_warmup in [f64::NAN, f64::INFINITY, -1.0] {
         let cfg = BenchConfig {
@@ -668,6 +708,9 @@ fn benchmark_rejects_invalid_warmup_s_without_panicking() {
 
 #[test]
 fn nway_green_context_3way_and_4way_smid_disjointness() {
+    if !ensure_live_gpu() {
+        return;
+    }
     let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let ctrl = SiliconController::new(0).expect("init RTX 5080 device 0");
     let total_sms = ctrl.sm_info().total_sms;
@@ -721,6 +764,9 @@ fn nway_green_context_3way_and_4way_smid_disjointness() {
 
 #[test]
 fn cuda_stream_priority_backend_switches_and_executes() {
+    if !ensure_live_gpu() {
+        return;
+    }
     let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let ctrl = SiliconController::new(0).expect("init RTX 5080 device 0");
     let mut backend =
@@ -729,7 +775,6 @@ fn cuda_stream_priority_backend_switches_and_executes() {
     let caps = backend.capabilities();
     assert_eq!(caps.partition_capability, PartitionCapability::StreamPriority);
     assert_eq!(caps.vendor, GpuVendor::Nvidia);
-    assert!(!caps.is_simulated);
     assert!(!backend.is_hardware_isolated());
     assert_eq!(backend.profiles().len(), 4);
     assert_eq!(backend.profiles()[0].label, "unpartitioned");
@@ -777,13 +822,15 @@ fn cuda_stream_priority_backend_switches_and_executes() {
 
 #[test]
 fn live_roofline_controller_drives_cuda_green_context_backend() {
+    if !ensure_live_gpu() {
+        return;
+    }
     let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let ctrl = SiliconController::new(0).expect("init RTX 5080 device 0");
     let mut backend =
         CudaGreenContextBackend::new(&ctrl, &[8, 16, 24]).expect("init CudaGreenContextBackend");
     let telemetry = NvmlTelemetryProvider::discover().expect("discover NVML telemetry");
 
-    assert!(!telemetry.is_simulated());
     assert_eq!(telemetry.backend_name(), "nvml");
     assert!(telemetry.device_count() >= 1);
     assert!(backend.is_hardware_isolated());
@@ -904,6 +951,9 @@ fn live_roofline_controller_drives_cuda_green_context_backend() {
 
 #[test]
 fn canary_pool_3way_smid_disjointness_and_sub_microsecond_cbf_switch() {
+    if !ensure_live_gpu() {
+        return;
+    }
     let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let ctrl = SiliconController::new(0).expect("init RTX 5080 device 0");
     assert_eq!(ctrl.sm_info().total_sms, 60);

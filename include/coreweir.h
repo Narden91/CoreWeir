@@ -33,6 +33,18 @@
  *   3. Tier-2 Stream Priority Fallback:
  *      On GPUs or drivers without Green Context support, cw_stream_create_with_priority
  *      provides hardware work-distributor priority scheduling without spatial SM isolation.
+ *
+ * Build & Minimal C Lifecycle:
+ *   Build shared library (target/release/coreweir_cuda.dll or libcoreweir_cuda.so):
+ *     cargo build --release --features cuda
+ *   Link with -DCW_IMPORT_DLL (Windows shared build) and -lcoreweir_cuda.
+ *   Minimal call sequence:
+ *     int32_t count = 0;
+ *     cw_device_count(&count);
+ *     cw_query_capabilities(0, &green_ok, &bal_ok, &p_lo, &p_hi, pci, sizeof(pci));
+ *     cw_create_green_split(0, 16, 0, 1, &u_sms, &b_sms, &g_u, &s_u, &g_b, &s_b);
+ *     // ... launch CUDA work on s_u / s_b ...
+ *     cw_destroy_green_split(g_u, s_u, g_b, s_b);
  */
 
 #ifndef COREWEIR_CUDA_H

@@ -1,5 +1,6 @@
-//! `[SIMULATED]` CLI for CoreWeir cluster & fabric simulation (`plan`, `hierarchy`, `monitor`).
+//! CLI for CoreWeir live cluster & fabric control (`plan`, `hierarchy`, `monitor`).
 
+use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -9,12 +10,16 @@ use serde::{Deserialize, Serialize};
 
 use coreweir::error::Result;
 use coreweir::monitor::{serve_monitor_with_cluster, ClusterMonitorHandler, MonitorConfig};
-use coreweir_cluster::hierarchy::{run_hierarchy_benchmark, HierarchyConfig, HierarchyReport};
+use coreweir::os_telemetry::{probe_loopback_fabric, OsHostSnapshot, OsTelemetryProvider};
+use coreweir::telemetry::discover_telemetry;
+use coreweir_cluster::hierarchy::{
+    run_live_hierarchy_benchmark, LiveHierarchyConfig, LiveHierarchyReport,
+};
 use coreweir_cluster::impact::{site_impact, SiteAssumptions, SiteImpact};
 use coreweir_cluster::placement::DEFAULT_CKPT_MIN;
-use coreweir_cluster::routing::{build_fabric, route_plans, COMM_SHARE, PFC_CEILING};
-use coreweir_cluster::soh::{build_default_fleet, fit_default_risk_model, SEED};
-use coreweir_cluster::twin::{run_controller, PlanCheck};
+use coreweir_cluster::routing::{route_plans_for_graph, Graph, COMM_SHARE, PFC_CEILING};
+use coreweir_cluster::soh::{GpuRecord, RiskModel};
+use coreweir_cluster::twin::{run_controller, run_fabric_only_controller, ControllerRun, PlanCheck};
 
 const DEFAULT_CRASH_LIMIT: f64 = 0.35;
 
@@ -22,7 +27,9 @@ const DEFAULT_CRASH_LIMIT: f64 = 0.35;
 #[command(
     name = "coreweir-cluster",
     version,
-    about = "[SIMULATED] CoreWeir L1-L3 cluster, fabric routing, SoH, and Safety-Twin simulator"
+    about = "CoreWeir L1-L3 live hardware/OS cluster, fabric routing, SoH, and Safety-Twin CLI",
+    long_about = "Cross-layer L1-L3 fabric routing, State-of-Health (SoH), Safety-Twin verification,\nand live 4-tier closed-loop GPU/OS control (`plan`, `hierarchy`, `monitor`).",
+    after_help = "Examples:\n  coreweir-cluster plan --burst\n  coreweir-cluster plan --burst --offline --json\n  coreweir-cluster hierarchy --workers 2 --rounds 2 --window-s 0.8\n  coreweir-cluster monitor"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -31,53 +38,68 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// [SIMULATED] Run L2+L3 fabric routing, SoH placement, Safety-Twin verification, and site impact analysis.
+    /// Run L2+L3 fabric routing, SoH placement, Safety-Twin verification, and site impact over live OS/GPU telemetry.
+    #[command(
+        long_about = "Evaluate OSPF, WCMP, and CoreWeir lexicographic LP routing together with\nmeasured NVML GPU SoH placement (or OS-only fabric routing when no GPU is present),\nSafety-Twin checks, and annualized site impact.",
+        after_help = "Examples:\n  coreweir-cluster plan --burst\n  coreweir-cluster plan --burst --offline --json"
+    )]
     Plan {
-        /// Simulate burst traffic and degraded primary optical trunk.
+        /// Evaluate burst fabric demand and 50% degraded primary fabric lane.
         #[arg(long)]
         burst: bool,
-        /// Simulate loss of centralized controller link (triggers local WCMP offline fallback).
+        /// Test loss of centralized controller link (triggers local WCMP offline fallback).
         #[arg(long)]
         offline: bool,
-        /// Number of GPUs requested for the training job.
-        #[arg(long, default_value_t = 64, value_name = "K")]
-        job_gpus: usize,
+        /// Number of GPUs requested for the training job (defaults to local GPU count).
+        #[arg(long, value_name = "K")]
+        job_gpus: Option<usize>,
+        /// Optional JSON fabric topology file overriding live OS NIC/loopback discovery.
+        #[arg(long, value_name = "PATH")]
+        topology: Option<PathBuf>,
+        /// Optional JSON-lines file of labeled GPU records to fit RiskModel (uses calibrated_prior if omitted).
+        #[arg(long, value_name = "PATH")]
+        labeled_soh: Option<PathBuf>,
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
-    /// [SIMULATED] Run the 4-tier closed-loop hierarchical benchmark (Baseline vs Ablations vs CoreWeir).
+    /// Run the live 4-tier closed-loop hierarchical benchmark on physical GPU(s) and OS telemetry.
+    #[command(
+        long_about = "Execute the live 4-tier closed-loop benchmark comparing Baseline (OSPF+FF),\nStaticSplit, HealthOnly, and CoreWeir (L0-L3) across real GPU/Green-Context\nworkers, NVML power telemetry, and OS/loopback fabric measurements.",
+        after_help = "Examples:\n  coreweir-cluster hierarchy --workers 2 --rounds 2 --window-s 0.8\n  coreweir-cluster hierarchy --workers 2 --rounds 3 --json"
+    )]
     Hierarchy {
-        /// Number of multi-GPU nodes in the cluster.
-        #[arg(long, default_value_t = 4, value_name = "N")]
-        nodes: usize,
-        /// Number of GPUs managed per node.
-        #[arg(long, default_value_t = 4, value_name = "M")]
-        gpus_per_node: usize,
-        /// Number of discrete simulation steps.
-        #[arg(long, default_value_t = 24, value_name = "S")]
-        steps: usize,
-        /// Number of stochastic fleet seeds for paired mean and 95% CI reporting.
-        #[arg(long, default_value_t = 10, value_name = "R")]
-        seeds: usize,
-        /// Deterministic ChaCha8Rng base seed.
-        #[arg(long, default_value_t = SEED)]
-        seed: u64,
+        /// Number of GPU or Green-Context workers (1..=8).
+        #[arg(long, default_value_t = 2, value_name = "W")]
+        workers: usize,
+        /// Number of paired comparison rounds (1..=20).
+        #[arg(long, default_value_t = 2, value_name = "R")]
+        rounds: usize,
+        /// Kernel window duration per arm per round in seconds (0.1..=30.0).
+        #[arg(long, default_value_t = 0.8, value_name = "S")]
+        window_s: f64,
+        /// Base CUDA device ordinal on single-GPU hosts.
+        #[arg(long, default_value_t = 0, value_name = "DEV")]
+        device_index: i32,
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Start the local interactive HTTP/SSE monitoring dashboard with simulated cluster endpoints attached.
+    /// Start the local live HTTP/SSE monitoring dashboard with cluster & fabric endpoints attached.
+    #[command(
+        long_about = "Start the local pure-Rust HTTP/SSE monitoring dashboard with live L1-L3\ncluster endpoints (`/api/plan`, `/api/hierarchy`) attached.",
+        after_help = "Examples:\n  coreweir-cluster monitor\n  coreweir-cluster monitor --bind 127.0.0.1:7879 --interval-ms 500"
+    )]
     Monitor {
         /// Local socket address to bind (default: 127.0.0.1:7878).
         #[arg(long, default_value = "127.0.0.1:7878")]
         bind: String,
-        /// Telemetry push interval in milliseconds (default: 1000).
+        /// Telemetry push interval in milliseconds, clamped to 200..=10000 (default: 1000).
         #[arg(long, default_value_t = 1000)]
         interval_ms: u64,
-        /// Serve N deterministic simulated GPUs instead of querying physical sensors.
-        #[arg(long, value_name = "N")]
-        simulate: Option<u32>,
+        /// CUDA/telemetry device ordinal to monitor (default: 0).
+        #[arg(long, default_value_t = 0)]
+        device_index: i32,
         /// Optional path to a saved benchmark JSON file for the Silicon Bench view.
         #[arg(long, default_value = "outputs/rtx5080_silicon_bench.json")]
         bench_json: PathBuf,
@@ -101,18 +123,21 @@ struct CandidatePlanSummary {
 
 #[derive(Debug, Serialize)]
 struct PlanReport {
-    is_simulated: bool,
+    fabric_source: String,
+    fleet_source: String,
+    gpu_count: usize,
     burst: bool,
     offline: bool,
     job_gpus: usize,
     fleet_size: usize,
-    risk_model_auroc: f64,
-    risk_model_ece: f64,
+    risk_model_auroc: Option<f64>,
+    risk_model_ece: Option<f64>,
     pfc_ceiling: f64,
     selected_plan_id: String,
     selected_label: String,
     selected_passed_twin: bool,
     controller_ms: f64,
+    os_host: OsHostSnapshot,
     candidates: Vec<CandidatePlanSummary>,
     site_impact: SiteImpact,
 }
@@ -125,6 +150,8 @@ struct PlanRequest {
     offline: bool,
     #[serde(default = "default_job_gpus")]
     job_gpus: usize,
+    #[serde(default)]
+    topology_path: Option<String>,
 }
 
 fn default_job_gpus() -> usize {
@@ -179,14 +206,15 @@ struct FabricEdgeLoad {
 
 #[derive(Debug, Serialize)]
 struct MonitorPlanResponse {
-    is_simulated: bool,
+    fabric_source: String,
+    fleet_source: String,
     burst: bool,
     offline: bool,
     job_gpus: usize,
     fleet_size: usize,
     controller_ms: f64,
-    auroc_holdout: f64,
-    ece_holdout: f64,
+    auroc_holdout: Option<f64>,
+    ece_holdout: Option<f64>,
     pfc_ceiling: f64,
     selected: MonitorPlanCheckSummary,
     checks: Vec<MonitorPlanCheckSummary>,
@@ -196,32 +224,164 @@ struct MonitorPlanResponse {
 
 #[derive(Debug, Deserialize)]
 struct HierarchyRequest {
-    #[serde(default = "default_nodes")]
-    nodes: usize,
-    #[serde(default = "default_gpus_per_node")]
-    gpus_per_node: usize,
-    #[serde(default = "default_steps")]
-    steps: usize,
-    #[serde(default = "default_seeds")]
-    seeds: usize,
-    #[serde(default = "default_seed")]
-    seed: u64,
+    #[serde(default = "default_workers")]
+    workers: usize,
+    #[serde(default = "default_rounds")]
+    rounds: usize,
+    #[serde(default = "default_window_s")]
+    window_s: f64,
 }
 
-fn default_nodes() -> usize {
-    4
+fn default_workers() -> usize {
+    2
 }
-fn default_gpus_per_node() -> usize {
-    4
+fn default_rounds() -> usize {
+    2
 }
-fn default_steps() -> usize {
-    24
+fn default_window_s() -> f64 {
+    0.8
 }
-fn default_seeds() -> usize {
-    5
+
+struct EvaluatedPlan {
+    fabric_source: String,
+    fleet_source: String,
+    os_host: OsHostSnapshot,
+    fleet_size: usize,
+    job_gpus: usize,
+    risk: RiskModel,
+    graph: Graph,
+    run: ControllerRun,
+    impact: SiteImpact,
 }
-fn default_seed() -> u64 {
-    SEED
+
+fn evaluate_live_plan(
+    burst: bool,
+    offline: bool,
+    requested_job_gpus: Option<usize>,
+    topology_path: Option<&str>,
+    labeled_soh_path: Option<&PathBuf>,
+) -> Result<EvaluatedPlan> {
+    let os_prov = OsTelemetryProvider::new()?;
+    let os_host = os_prov.snapshot()?;
+    let loopback = probe_loopback_fabric(128 * 1024, 15)?;
+
+    let risk = match labeled_soh_path {
+        Some(p) => RiskModel::fit_from_jsonl(p)?,
+        None => RiskModel::calibrated_prior(),
+    };
+
+    let (mut graph, fabric_source) = match topology_path {
+        Some(p) => {
+            let text = fs::read_to_string(p)?;
+            (Graph::from_json(&text)?, format!("json_topology:{p}"))
+        }
+        None => (
+            Graph::from_measured_host_fabric(&os_host.nics, &loopback, 1.0)?,
+            "os_nic_loopback_measured".to_string(),
+        ),
+    };
+    let (src, dst) = graph.default_endpoints()?;
+
+    let mut burst_graph = graph.clone();
+    let _ = burst_graph.degrade_lowest_latency_lane(src, 0.5);
+    let burst_total = burst_graph.total_egress_capacity_gbps(src).max(0.5);
+    let burst_max_edge = burst_graph.max_egress_edge_capacity_gbps(src).max(0.2);
+    let burst_demand = (burst_max_edge * 1.10).min(burst_total * 0.72).max(0.2);
+
+    if burst {
+        graph = burst_graph.clone();
+    }
+    let demand_gbps = if burst {
+        burst_demand
+    } else {
+        (graph.total_egress_capacity_gbps(src) * 0.40).max(0.2)
+    };
+
+    let mut fleet = Vec::new();
+    let mut power_samples = Vec::new();
+    let fleet_source = match discover_telemetry() {
+        Ok(prov) if prov.device_count() > 0 => {
+            for idx in 0..prov.device_count() {
+                let caps = prov.device_capabilities(idx)?;
+                let snap = prov.snapshot(idx)?;
+                if let Some(pw) = snap.power_w {
+                    power_samples.push(pw);
+                }
+                fleet.push(GpuRecord::from_measured_telemetry_with_model(
+                    idx as usize,
+                    &caps,
+                    &snap,
+                    &os_host,
+                    0.0,
+                    1.0,
+                    &risk,
+                )?);
+            }
+            format!("{}_os_measured ({} GPU)", prov.backend_name(), fleet.len())
+        }
+        _ => "os_host_only_no_gpu".to_string(),
+    };
+
+    let fleet_size = fleet.len();
+    let job_gpus = if fleet_size > 0 {
+        requested_job_gpus.unwrap_or(fleet_size).clamp(1, fleet_size)
+    } else {
+        0
+    };
+
+    let run = if fleet_size > 0 {
+        run_controller(
+            &graph,
+            src,
+            dst,
+            demand_gbps,
+            &fleet,
+            burst,
+            offline,
+            job_gpus,
+            DEFAULT_CRASH_LIMIT,
+            DEFAULT_CKPT_MIN,
+            COMM_SHARE,
+        )?
+    } else {
+        run_fabric_only_controller(
+            &graph,
+            src,
+            dst,
+            demand_gbps,
+            burst,
+            offline,
+            DEFAULT_CRASH_LIMIT,
+            COMM_SHARE,
+        )?
+    };
+
+    let burst_routes = if burst {
+        run.routes.clone()
+    } else {
+        let (bs, bd) = burst_graph.default_endpoints()?;
+        route_plans_for_graph(&burst_graph, bs, bd, burst_demand)?
+    };
+
+    let mean_power_w = if power_samples.is_empty() {
+        None
+    } else {
+        Some(power_samples.iter().sum::<f64>() / (power_samples.len() as f64))
+    };
+    let assumptions = SiteAssumptions::from_measured_node(mean_power_w, 1.2, 1024);
+    let impact = site_impact(&run, &burst_routes, &assumptions)?;
+
+    Ok(EvaluatedPlan {
+        fabric_source,
+        fleet_source,
+        os_host,
+        fleet_size,
+        job_gpus,
+        risk,
+        graph,
+        run,
+        impact,
+    })
 }
 
 fn handle_plan_request(body: &[u8]) -> Result<MonitorPlanResponse> {
@@ -230,40 +390,46 @@ fn handle_plan_request(body: &[u8]) -> Result<MonitorPlanResponse> {
             burst: false,
             offline: false,
             job_gpus: 64,
+            topology_path: None,
         }
     } else {
         serde_json::from_slice(body)?
     };
-    let risk = fit_default_risk_model()?;
-    let fleet = build_default_fleet(&risk)?;
-    let job_gpus = req.job_gpus.clamp(1, fleet.gpus.len());
-    let run = run_controller(
-        &fleet.gpus,
+
+    let eval = evaluate_live_plan(
         req.burst,
         req.offline,
-        job_gpus,
-        DEFAULT_CRASH_LIMIT,
-        DEFAULT_CKPT_MIN,
-        COMM_SHARE,
+        Some(req.job_gpus),
+        req.topology_path.as_deref(),
+        None,
     )?;
-    let burst_routes = if req.burst {
-        run.routes.clone()
-    } else {
-        route_plans(true)?
-    };
-    let impact = site_impact(&run, &burst_routes, &SiteAssumptions::default())?;
-    let graph = build_fabric(req.burst);
-    let edge_loads: Vec<FabricEdgeLoad> = graph
+
+    let edge_loads: Vec<FabricEdgeLoad> = eval
+        .graph
         .edges()
         .iter()
         .map(|e| {
             let id = e.id();
-            let from = graph.node_name(e.from).unwrap_or("?");
-            let to = graph.node_name(e.to).unwrap_or("?");
-            let base_f = run.baseline.route.flows_gbps.get(&id).copied().unwrap_or(0.0);
-            let base_l = run.baseline.route.loads.get(&id).copied().unwrap_or(0.0) * 100.0;
-            let sel_f = run.selected.route.flows_gbps.get(&id).copied().unwrap_or(0.0);
-            let sel_l = run.selected.route.loads.get(&id).copied().unwrap_or(0.0) * 100.0;
+            let from = eval.graph.node_name(e.from).unwrap_or("?");
+            let to = eval.graph.node_name(e.to).unwrap_or("?");
+            let base_f = eval
+                .run
+                .baseline
+                .route
+                .flows_gbps
+                .get(&id)
+                .copied()
+                .unwrap_or(0.0);
+            let base_l = eval.run.baseline.route.loads.get(&id).copied().unwrap_or(0.0) * 100.0;
+            let sel_f = eval
+                .run
+                .selected
+                .route
+                .flows_gbps
+                .get(&id)
+                .copied()
+                .unwrap_or(0.0);
+            let sel_l = eval.run.selected.route.loads.get(&id).copied().unwrap_or(0.0) * 100.0;
             FabricEdgeLoad {
                 edge: format!("{from} -> {to}"),
                 capacity_gbps: e.capacity_gbps,
@@ -275,49 +441,52 @@ fn handle_plan_request(body: &[u8]) -> Result<MonitorPlanResponse> {
             }
         })
         .collect();
+
     Ok(MonitorPlanResponse {
-        is_simulated: true,
+        fabric_source: eval.fabric_source,
+        fleet_source: eval.fleet_source,
         burst: req.burst,
         offline: req.offline,
-        job_gpus,
-        fleet_size: fleet.gpus.len(),
-        controller_ms: run.total_ms,
-        auroc_holdout: risk.auroc,
-        ece_holdout: risk.ece,
+        job_gpus: eval.job_gpus,
+        fleet_size: eval.fleet_size,
+        controller_ms: eval.run.total_ms,
+        auroc_holdout: eval.risk.auroc_holdout,
+        ece_holdout: eval.risk.ece_holdout,
         pfc_ceiling: PFC_CEILING,
-        selected: MonitorPlanCheckSummary::from(&run.selected),
-        checks: run.checks.iter().map(MonitorPlanCheckSummary::from).collect(),
+        selected: MonitorPlanCheckSummary::from(&eval.run.selected),
+        checks: eval
+            .run
+            .checks
+            .iter()
+            .map(MonitorPlanCheckSummary::from)
+            .collect(),
         edge_loads,
-        site_impact: impact,
+        site_impact: eval.impact,
     })
 }
 
-fn handle_hierarchy_request(body: &[u8]) -> Result<HierarchyReport> {
+fn handle_hierarchy_request(body: &[u8]) -> Result<LiveHierarchyReport> {
     let req: HierarchyRequest = if body.is_empty() {
         HierarchyRequest {
-            nodes: default_nodes(),
-            gpus_per_node: default_gpus_per_node(),
-            steps: default_steps(),
-            seeds: default_seeds(),
-            seed: default_seed(),
+            workers: default_workers(),
+            rounds: default_rounds(),
+            window_s: default_window_s(),
         }
     } else {
         serde_json::from_slice(body)?
     };
-    let cfg = HierarchyConfig {
-        n_nodes: req.nodes.clamp(1, 8),
-        gpus_per_node: req.gpus_per_node.clamp(1, 8),
-        steps: req.steps.clamp(4, 80),
-        n_seeds: req.seeds.clamp(1, 20),
-        seed: req.seed,
-        ..HierarchyConfig::default()
+    let cfg = LiveHierarchyConfig {
+        workers: req.workers,
+        rounds: req.rounds,
+        window_s: req.window_s,
+        device_index: 0,
     };
-    run_hierarchy_benchmark(&cfg)
+    run_live_hierarchy_benchmark(&cfg)
 }
 
-struct SimulatedClusterMonitor;
+struct LiveClusterMonitor;
 
-impl ClusterMonitorHandler for SimulatedClusterMonitor {
+impl ClusterMonitorHandler for LiveClusterMonitor {
     fn handle_plan(&self, body: &[u8]) -> Result<Vec<u8>> {
         let resp = handle_plan_request(body)?;
         Ok(serde_json::to_vec(&resp)?)
@@ -329,67 +498,31 @@ impl ClusterMonitorHandler for SimulatedClusterMonitor {
     }
 }
 
-fn run_plan(burst: bool, offline: bool, job_gpus: usize, json: bool) -> ExitCode {
-    let risk = match fit_default_risk_model() {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("SoH model training failed: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let fleet = match build_default_fleet(&risk) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("Fleet synthesis failed: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    if job_gpus == 0 || job_gpus > fleet.len() {
-        eprintln!(
-            "Argument error: --job-gpus must be in 1..={} (got {job_gpus})",
-            fleet.len()
-        );
-        return ExitCode::from(2);
-    }
-
-    let run = match run_controller(
-        &fleet,
+fn run_plan(
+    burst: bool,
+    offline: bool,
+    job_gpus: Option<usize>,
+    topology: Option<PathBuf>,
+    labeled_soh: Option<PathBuf>,
+    json: bool,
+) -> ExitCode {
+    let topo_str = topology.as_ref().map(|p| p.to_string_lossy().into_owned());
+    let eval = match evaluate_live_plan(
         burst,
         offline,
         job_gpus,
-        DEFAULT_CRASH_LIMIT,
-        DEFAULT_CKPT_MIN,
-        COMM_SHARE,
+        topo_str.as_deref(),
+        labeled_soh.as_ref(),
     ) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("Safety-Twin controller failed: {e}");
+        Ok(e) => e,
+        Err(err) => {
+            eprintln!("Plan evaluation failed: {err}");
             return ExitCode::FAILURE;
         }
     };
 
-    let burst_routes = if burst {
-        run.routes.clone()
-    } else {
-        match route_plans(true) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("Burst route evaluation failed: {e}");
-                return ExitCode::FAILURE;
-            }
-        }
-    };
-
-    let assumptions = SiteAssumptions::default();
-    let impact = match site_impact(&run, &burst_routes, &assumptions) {
-        Ok(i) => i,
-        Err(e) => {
-            eprintln!("Site impact calculation failed: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let candidates: Vec<CandidatePlanSummary> = run
+    let candidates: Vec<CandidatePlanSummary> = eval
+        .run
         .checks
         .iter()
         .map(|c| CandidatePlanSummary {
@@ -408,20 +541,23 @@ fn run_plan(burst: bool, offline: bool, job_gpus: usize, json: bool) -> ExitCode
         .collect();
 
     let report = PlanReport {
-        is_simulated: true,
+        fabric_source: eval.fabric_source,
+        fleet_source: eval.fleet_source,
+        gpu_count: eval.fleet_size,
         burst,
         offline,
-        job_gpus,
-        fleet_size: fleet.len(),
-        risk_model_auroc: risk.auroc,
-        risk_model_ece: risk.ece,
+        job_gpus: eval.job_gpus,
+        fleet_size: eval.fleet_size,
+        risk_model_auroc: eval.risk.auroc_holdout,
+        risk_model_ece: eval.risk.ece_holdout,
         pfc_ceiling: PFC_CEILING,
-        selected_plan_id: run.selected.plan_id.clone(),
-        selected_label: run.selected.label.clone(),
-        selected_passed_twin: run.selected.passed(),
-        controller_ms: run.total_ms,
+        selected_plan_id: eval.run.selected.plan_id.clone(),
+        selected_label: eval.run.selected.label.clone(),
+        selected_passed_twin: eval.run.selected.passed(),
+        controller_ms: eval.run.total_ms,
+        os_host: eval.os_host,
         candidates,
-        site_impact: impact,
+        site_impact: eval.impact,
     };
 
     if json {
@@ -435,15 +571,29 @@ fn run_plan(burst: bool, offline: bool, job_gpus: usize, json: bool) -> ExitCode
         return ExitCode::SUCCESS;
     }
 
-    println!("[SIMULATED] Deterministic fabric & fleet model — not live cluster hardware.");
     println!(
-        "CoreWeir L2+L3 Plan (burst={}, offline={}, job_gpus={}/{}, controller={:.2} ms)",
-        report.burst, report.offline, report.job_gpus, report.fleet_size, report.controller_ms
+        "CoreWeir Live L2+L3 Plan (fabric={}, fleet={}, burst={}, offline={}, job_gpus={}/{}, controller={:.2} ms)",
+        report.fabric_source,
+        report.fleet_source,
+        report.burst,
+        report.offline,
+        report.job_gpus,
+        report.fleet_size,
+        report.controller_ms
     );
     println!(
-        "SoH Risk Model: holdout AUROC={:.3}, 10-bin ECE={:.4}",
-        report.risk_model_auroc, report.risk_model_ece
+        "Host OS: CPU {:.1}% ({} CPUs) | RAM {:.1}% | active NICs: {}",
+        report.os_host.cpu_util_pct,
+        report.os_host.logical_cpus,
+        report.os_host.ram_used_pct,
+        report.os_host.nics.len()
     );
+    match (report.risk_model_auroc, report.risk_model_ece) {
+        (Some(auc), Some(ece)) => {
+            println!("SoH Risk Model: holdout AUROC={auc:.3}, 10-bin ECE={ece:.4}")
+        }
+        _ => println!("SoH Risk Model: calibrated_prior (no holdout labels supplied)"),
+    }
 
     let header = format!(
         "{:<11} {:<6} {:>9} {:>9} {:>8} {:>8} {:>9} {:>9}",
@@ -479,18 +629,12 @@ fn run_plan(burst: bool, offline: bool, job_gpus: usize, json: bool) -> ExitCode
         report.selected_plan_id, report.selected_label
     );
     println!(
-        "Annualized Waste (Baseline -> CoreWeir): {:.2}% -> {:.2}% (net stalls {:.2}%->{:.2}%, rollbacks {:.2}%->{:.2}%, stragglers {:.2}%->{:.2}%)",
-        report.site_impact.baseline_waste * 100.0,
-        report.site_impact.new_waste * 100.0,
-        report.site_impact.parts_baseline.network_stalls * 100.0,
-        report.site_impact.parts_new.network_stalls * 100.0,
-        report.site_impact.parts_baseline.crash_rollbacks * 100.0,
-        report.site_impact.parts_new.crash_rollbacks * 100.0,
-        report.site_impact.parts_baseline.thermal_stragglers * 100.0,
-        report.site_impact.parts_new.thermal_stragglers * 100.0,
-    );
-    println!(
-        "Yearly Site Savings (1024-GPU ref, SIMULATED): {:.0} GPU-h | {:.1} MWh | {:.0} L water (+{:.0} L Nordic shift) | {:.0} EUR",
+        "Reference {}-GPU Site Projection (measured_kw_per_gpu={}): {:.0} GPU-h | {:.1} MWh | {:.0} L water (+{:.0} L Nordic shift) | {:.0} EUR",
+        report.site_impact.reference_gpus,
+        report
+            .site_impact
+            .measured_kw_per_gpu
+            .map_or_else(|| "analytical_default".to_string(), |k| format!("{k:.3} kW")),
         report.site_impact.saved_gpu_h,
         report.site_impact.saved_mwh,
         report.site_impact.saved_water_l,
@@ -501,60 +645,28 @@ fn run_plan(burst: bool, offline: bool, job_gpus: usize, json: bool) -> ExitCode
     ExitCode::SUCCESS
 }
 
-fn build_hierarchy_config(
-    nodes: usize,
-    gpus_per_node: usize,
-    steps: usize,
-    seeds: usize,
-    seed: u64,
-) -> HierarchyConfig {
-    let mut cfg = HierarchyConfig {
-        n_nodes: nodes,
-        gpus_per_node,
-        steps,
-        n_seeds: seeds,
-        seed,
-        ..HierarchyConfig::default()
-    };
-
-    if steps != HierarchyConfig::default().steps {
-        let burst_start = (steps / 6).min(steps.saturating_sub(1));
-        let burst_end = ((steps * 2) / 3)
-            .max(burst_start.saturating_add(1))
-            .min(steps);
-        let thermal_fault_step = (steps / 4).min(steps.saturating_sub(1));
-        let offline_start = (steps / 2).min(steps.saturating_sub(1));
-        let offline_end = ((steps * 2) / 3)
-            .max(offline_start.saturating_add(1))
-            .min(steps);
-        cfg.burst_step_range = (burst_start, burst_end);
-        cfg.thermal_fault_step = thermal_fault_step;
-        cfg.offline_step_range = (offline_start, offline_end);
-    }
-
-    cfg
-}
-
 fn run_hierarchy(
-    nodes: usize,
-    gpus_per_node: usize,
-    steps: usize,
-    seeds: usize,
-    seed: u64,
+    workers: usize,
+    rounds: usize,
+    window_s: f64,
+    device_index: i32,
     json: bool,
 ) -> ExitCode {
-    if nodes == 0 || gpus_per_node == 0 || steps == 0 || seeds == 0 {
-        eprintln!(
-            "Argument error: --nodes, --gpus-per-node, --steps, and --seeds must all be >= 1"
-        );
+    let cfg = LiveHierarchyConfig {
+        workers,
+        rounds,
+        window_s,
+        device_index,
+    };
+    if let Err(err) = cfg.validate() {
+        eprintln!("Argument error: {err}");
         return ExitCode::from(2);
     }
 
-    let cfg = build_hierarchy_config(nodes, gpus_per_node, steps, seeds, seed);
-    let report = match run_hierarchy_benchmark(&cfg) {
+    let report = match run_live_hierarchy_benchmark(&cfg) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("Hierarchy benchmark failed: {e}");
+            eprintln!("Live hierarchy benchmark failed: {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -570,17 +682,26 @@ fn run_hierarchy(
         return ExitCode::SUCCESS;
     }
 
-    if report.is_simulated {
-        println!("[SIMULATED] Deterministic physics & fleet model — not live GPU hardware.");
-    }
     println!(
-        "CoreWeir 4-Tier Hierarchical Benchmark ({} nodes x {} GPUs, {} steps, {} seeds, base_seed={})",
-        cfg.n_nodes, cfg.gpus_per_node, cfg.steps, cfg.n_seeds, cfg.seed
+        "CoreWeir Live 4-Tier Hierarchical Benchmark ({} | {} workers [{}], {} rounds x {:.1}s)",
+        report.config.device_name,
+        report.config.n_workers,
+        report.config.hardware_mode,
+        report.config.rounds,
+        report.config.window_s
+    );
+    println!(
+        "Host OS: CPU {:.1}% ({} CPUs) | RAM {:.1}% | Loopback p50 {:.3} ms ({:.2} Gbps)",
+        report.os_host.cpu_util_pct,
+        report.os_host.logical_cpus,
+        report.os_host.ram_used_pct,
+        report.loopback_fabric.rtt_p50_ms,
+        report.loopback_fabric.throughput_gbps
     );
 
     let arms = [
         ("Baseline (OSPF+FF)", &report.baseline),
-        ("StaticSplit (24u)", &report.ablation_static_split),
+        ("StaticSplit", &report.ablation_static_split),
         ("HealthOnly (L2+LP)", &report.ablation_health_only),
         ("CoreWeir (4-Tier)", &report.coreweir),
     ];
@@ -646,18 +767,6 @@ fn run_hierarchy(
         c.power_cap_trim_steps
     );
     println!(
-        "Site Impact (1024-GPU ref{}): {:.1} MWh/yr saved | {:.0} L water/yr (+{:.0} L Nordic shift) | {:.0} EUR/yr",
-        if report.is_simulated {
-            ", SIMULATED"
-        } else {
-            ""
-        },
-        report.site_impact.saved_mwh,
-        report.site_impact.saved_water_l,
-        report.site_impact.nordic_water_l,
-        report.site_impact.saved_eur
-    );
-    println!(
         "Final L3 Site Budget: nominal={:.0} W | budget={:.0} W | sla_mult={:.2} | batch_shift={:.1}% | offline={}",
         report.final_site_budget.nominal_site_power_w,
         report.final_site_budget.site_power_budget_w,
@@ -676,38 +785,45 @@ fn main() -> ExitCode {
             burst,
             offline,
             job_gpus,
+            topology,
+            labeled_soh,
             json,
-        } => run_plan(burst, offline, job_gpus, json),
+        } => run_plan(burst, offline, job_gpus, topology, labeled_soh, json),
         Commands::Hierarchy {
-            nodes,
-            gpus_per_node,
-            steps,
-            seeds,
-            seed,
+            workers,
+            rounds,
+            window_s,
+            device_index,
             json,
-        } => run_hierarchy(nodes, gpus_per_node, steps, seeds, seed, json),
+        } => run_hierarchy(workers, rounds, window_s, device_index, json),
         Commands::Monitor {
             bind,
             interval_ms,
-            simulate,
+            device_index,
             bench_json,
         } => {
+            if device_index < 0 {
+                eprintln!("Argument error: --device-index must be >= 0");
+                return ExitCode::from(2);
+            }
             let cfg = MonitorConfig {
                 bind_addr: bind,
                 interval_ms,
-                simulate_gpus: simulate,
+                device_index,
                 bench_json_path: bench_json,
             };
-            let cluster = Arc::new(SimulatedClusterMonitor);
+            let cluster = Arc::new(LiveClusterMonitor);
             match serve_monitor_with_cluster(&cfg, Some(cluster)) {
                 Ok(()) => ExitCode::SUCCESS,
+                Err(coreweir::error::CoreWeirError::Io(msg)) => {
+                    eprintln!("Monitor failed: I/O error: {msg}");
+                    eprintln!(
+                        "Hint: port may already be in use or bind address is invalid; try `--bind 127.0.0.1:7879` or `--bind 127.0.0.1:0`."
+                    );
+                    ExitCode::from(2)
+                }
                 Err(err) => {
                     eprintln!("Monitor failed: {err}");
-                    if simulate.is_none() {
-                        eprintln!(
-                            "Hint: pass `--simulate 4` to run the dashboard without a physical GPU."
-                        );
-                    }
                     ExitCode::from(2)
                 }
             }
@@ -720,21 +836,67 @@ mod tests {
     use super::*;
 
     #[test]
-    fn simulated_cluster_monitor_handlers_return_valid_json() {
-        let handler = SimulatedClusterMonitor;
-        let plan_bytes = handler
-            .handle_plan(br#"{"burst":true,"offline":false,"job_gpus":64}"#)
-            .expect("handle_plan");
-        let plan: serde_json::Value = serde_json::from_slice(&plan_bytes).unwrap();
-        assert_eq!(plan["is_simulated"], true);
-        assert_eq!(plan["selected"]["plan_id"], "coreweir");
-        assert_eq!(plan["selected"]["passed"], true);
-        assert_eq!(plan["edge_loads"].as_array().unwrap().len(), 9);
+    fn cli_preserves_subcommands_and_live_defaults() {
+        let cli = Cli::try_parse_from(["coreweir-cluster", "plan", "--burst"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Plan {
+                burst: true,
+                offline: false,
+                job_gpus: None,
+                topology: None,
+                labeled_soh: None,
+                json: false
+            }
+        ));
 
-        let hier_bytes = handler
-            .handle_hierarchy(br#"{"nodes":2,"gpus_per_node":2,"steps":8,"seeds":2}"#)
-            .expect("handle_hierarchy");
-        let hier: serde_json::Value = serde_json::from_slice(&hier_bytes).unwrap();
-        assert_eq!(hier["is_simulated"], true);
+        let cli = Cli::try_parse_from(["coreweir-cluster", "hierarchy"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Hierarchy {
+                workers: 2,
+                rounds: 2,
+                window_s: 0.8,
+                device_index: 0,
+                json: false
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["coreweir-cluster", "monitor"]).unwrap();
+        match cli.command {
+            Commands::Monitor {
+                bind,
+                interval_ms,
+                device_index,
+                ..
+            } => {
+                assert_eq!(bind, "127.0.0.1:7878");
+                assert_eq!(interval_ms, 1000);
+                assert_eq!(device_index, 0);
+            }
+            _ => panic!("expected monitor"),
+        }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn plan_runs_on_live_os_telemetry_without_simulation() {
+        let res = handle_plan_request(br#"{"burst":true,"offline":false,"job_gpus":64}"#)
+            .expect("live OS/GPU plan request should succeed");
+        assert!(!res.fabric_source.is_empty());
+        assert!(!res.fleet_source.is_empty());
+        assert!(!res.edge_loads.is_empty());
+        assert!(res.selected.passed);
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[test]
+    fn plan_reports_explicit_error_when_os_telemetry_unsupported() {
+        let err = handle_plan_request(br#"{"burst":true,"offline":false,"job_gpus":64}"#)
+            .expect_err("non-Windows/Linux host should return explicit TelemetryUnavailable error");
+        assert!(matches!(
+            err,
+            coreweir::error::CoreWeirError::TelemetryUnavailable(_)
+        ));
     }
 }

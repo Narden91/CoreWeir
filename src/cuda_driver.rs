@@ -36,6 +36,8 @@ pub type CuModule = *mut c_void;
 pub type CuFunction = *mut c_void;
 pub type CuStream = *mut c_void;
 pub type CuEvent = *mut c_void;
+pub type CuGraph = *mut c_void;
+pub type CuGraphExec = *mut c_void;
 pub type CuGreenCtx = *mut c_void;
 pub type CuDevResourceDesc = *mut c_void;
 pub type CuDevicePtr = u64;
@@ -44,6 +46,7 @@ const CUDA_SUCCESS: CuResult = 0;
 const CUDA_ERROR_INVALID_VALUE: CuResult = 1;
 const CUDA_ERROR_NO_DEVICE: CuResult = 100;
 const CUDA_ERROR_INVALID_CONTEXT: CuResult = 201;
+const CUDA_ERROR_INVALID_HANDLE: CuResult = 400;
 const CUDA_ERROR_NOT_READY: CuResult = 600;
 const CUDA_ERROR_NOT_SUPPORTED: CuResult = 801;
 const CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION: CuResult = 915;
@@ -52,11 +55,42 @@ const CU_EVENT_DEFAULT: c_uint = 0x0;
 const CU_EVENT_DISABLE_TIMING: c_uint = 0x2;
 const CU_STREAM_NON_BLOCKING: c_uint = 0x1;
 const CU_GREEN_CTX_DEFAULT_STREAM: c_uint = 0x1;
+const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_uint = 1;
 
 const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 const CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE: c_int = 38;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
+const CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE: c_int = 108;
+const CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE: c_int = 109;
+
+const CU_LIMIT_PERSISTING_L2_CACHE_SIZE: c_int = 0x06;
+const CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW: c_int = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CuAccessPolicyWindow {
+    base_ptr: *mut c_void,
+    num_bytes: usize,
+    hit_ratio: f32,
+    hit_prop: c_int,
+    miss_prop: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+union CuStreamAttrValue {
+    pad: [u8; 64],
+    access_policy_window: CuAccessPolicyWindow,
+}
+
+impl Default for CuStreamAttrValue {
+    fn default() -> Self {
+        Self { pad: [0u8; 64] }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<CuStreamAttrValue>() == 64);
 
 const CU_DEV_RESOURCE_TYPE_SM: u32 = 1;
 const CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG: u32 = 1000;
@@ -170,11 +204,13 @@ type FnCuDeviceGetName = unsafe extern "C" fn(*mut c_char, c_int, CuDevice) -> C
 type FnCuDeviceTotalMem = unsafe extern "C" fn(*mut usize, CuDevice) -> CuResult;
 type FnCuDeviceGetAttribute = unsafe extern "C" fn(*mut c_int, c_int, CuDevice) -> CuResult;
 type FnCuDeviceGetPCIBusId = unsafe extern "C" fn(*mut c_char, c_int, CuDevice) -> CuResult;
+type FnCuDeviceCanAccessPeer = unsafe extern "C" fn(*mut c_int, CuDevice, CuDevice) -> CuResult;
 type FnCuDevicePrimaryCtxRetain = unsafe extern "C" fn(*mut CuContext, CuDevice) -> CuResult;
 type FnCuDevicePrimaryCtxRelease = unsafe extern "C" fn(CuDevice) -> CuResult;
 type FnCuCtxSetCurrent = unsafe extern "C" fn(CuContext) -> CuResult;
 type FnCuCtxGetCurrent = unsafe extern "C" fn(*mut CuContext) -> CuResult;
 type FnCuCtxSynchronize = unsafe extern "C" fn() -> CuResult;
+type FnCuCtxSetLimit = unsafe extern "C" fn(c_int, usize) -> CuResult;
 type FnCuGetErrorName = unsafe extern "C" fn(CuResult, *mut *const c_char) -> CuResult;
 type FnCuGetErrorString = unsafe extern "C" fn(CuResult, *mut *const c_char) -> CuResult;
 type FnCuModuleLoadData = unsafe extern "C" fn(*mut CuModule, *const c_void) -> CuResult;
@@ -212,6 +248,15 @@ type FnCuStreamCreateWithPriority =
 type FnCuCtxGetStreamPriorityRange = unsafe extern "C" fn(*mut c_int, *mut c_int) -> CuResult;
 type FnCuStreamDestroy = unsafe extern "C" fn(CuStream) -> CuResult;
 type FnCuStreamSynchronize = unsafe extern "C" fn(CuStream) -> CuResult;
+type FnCuStreamSetAttribute =
+    unsafe extern "C" fn(CuStream, c_int, *const CuStreamAttrValue) -> CuResult;
+type FnCuStreamBeginCapture = unsafe extern "C" fn(CuStream, c_uint) -> CuResult;
+type FnCuStreamEndCapture = unsafe extern "C" fn(CuStream, *mut CuGraph) -> CuResult;
+type FnCuGraphInstantiateWithFlags =
+    unsafe extern "C" fn(*mut CuGraphExec, CuGraph, u64) -> CuResult;
+type FnCuGraphLaunch = unsafe extern "C" fn(CuGraphExec, CuStream) -> CuResult;
+type FnCuGraphDestroy = unsafe extern "C" fn(CuGraph) -> CuResult;
+type FnCuGraphExecDestroy = unsafe extern "C" fn(CuGraphExec) -> CuResult;
 type FnCuEventCreate = unsafe extern "C" fn(*mut CuEvent, c_uint) -> CuResult;
 type FnCuEventDestroy = unsafe extern "C" fn(CuEvent) -> CuResult;
 type FnCuEventRecord = unsafe extern "C" fn(CuEvent, CuStream) -> CuResult;
@@ -262,6 +307,15 @@ struct GreenCtxSymbols {
     green_ctx_get_dev_resource: Option<FnCuGreenCtxGetDevResource>,
 }
 
+struct GraphSymbols {
+    stream_begin_capture: FnCuStreamBeginCapture,
+    stream_end_capture: FnCuStreamEndCapture,
+    graph_instantiate_with_flags: FnCuGraphInstantiateWithFlags,
+    graph_launch: FnCuGraphLaunch,
+    graph_destroy: FnCuGraphDestroy,
+    graph_exec_destroy: FnCuGraphExecDestroy,
+}
+
 struct DriverSymbols {
     driver_get_version: FnCuDriverGetVersion,
     device_get_count: FnCuDeviceGetCount,
@@ -270,11 +324,13 @@ struct DriverSymbols {
     device_total_mem: FnCuDeviceTotalMem,
     device_get_attribute: FnCuDeviceGetAttribute,
     device_get_pci_bus_id: FnCuDeviceGetPCIBusId,
+    device_can_access_peer: FnCuDeviceCanAccessPeer,
     primary_ctx_retain: FnCuDevicePrimaryCtxRetain,
     primary_ctx_release: FnCuDevicePrimaryCtxRelease,
     ctx_set_current: FnCuCtxSetCurrent,
     ctx_get_current: FnCuCtxGetCurrent,
     ctx_synchronize: FnCuCtxSynchronize,
+    ctx_set_limit: FnCuCtxSetLimit,
     get_error_name: Option<FnCuGetErrorName>,
     get_error_string: Option<FnCuGetErrorString>,
     module_load_data: FnCuModuleLoadData,
@@ -292,12 +348,14 @@ struct DriverSymbols {
     ctx_get_stream_priority_range: FnCuCtxGetStreamPriorityRange,
     stream_destroy: FnCuStreamDestroy,
     stream_synchronize: FnCuStreamSynchronize,
+    stream_set_attribute: Option<FnCuStreamSetAttribute>,
     event_create: FnCuEventCreate,
     event_destroy: FnCuEventDestroy,
     event_record: FnCuEventRecord,
     event_query: FnCuEventQuery,
     event_synchronize: FnCuEventSynchronize,
     event_elapsed_time: FnCuEventElapsedTime,
+    graph: Option<GraphSymbols>,
     green_ctx: Option<GreenCtxSymbols>,
 }
 
@@ -394,6 +452,19 @@ impl CudaDriver {
                     green_ctx_get_dev_resource: load_opt_sym(&lib, b"cuGreenCtxGetDevResource\0"),
                 })
             })();
+            let graph = (|| -> Option<GraphSymbols> {
+                Some(GraphSymbols {
+                    stream_begin_capture: load_opt_sym(&lib, b"cuStreamBeginCapture_v2\0")?,
+                    stream_end_capture: load_opt_sym(&lib, b"cuStreamEndCapture\0")?,
+                    graph_instantiate_with_flags: load_opt_sym(
+                        &lib,
+                        b"cuGraphInstantiateWithFlags\0",
+                    )?,
+                    graph_launch: load_opt_sym(&lib, b"cuGraphLaunch\0")?,
+                    graph_destroy: load_opt_sym(&lib, b"cuGraphDestroy\0")?,
+                    graph_exec_destroy: load_opt_sym(&lib, b"cuGraphExecDestroy\0")?,
+                })
+            })();
             let syms = DriverSymbols {
                 driver_get_version: load_sym(&lib, b"cuDriverGetVersion\0")?,
                 device_get_count: load_sym(&lib, b"cuDeviceGetCount\0")?,
@@ -402,11 +473,13 @@ impl CudaDriver {
                 device_total_mem: load_sym(&lib, b"cuDeviceTotalMem_v2\0")?,
                 device_get_attribute: load_sym(&lib, b"cuDeviceGetAttribute\0")?,
                 device_get_pci_bus_id: load_sym(&lib, b"cuDeviceGetPCIBusId\0")?,
+                device_can_access_peer: load_sym(&lib, b"cuDeviceCanAccessPeer\0")?,
                 primary_ctx_retain: load_sym(&lib, b"cuDevicePrimaryCtxRetain\0")?,
                 primary_ctx_release: load_sym(&lib, b"cuDevicePrimaryCtxRelease_v2\0")?,
                 ctx_set_current: load_sym(&lib, b"cuCtxSetCurrent\0")?,
                 ctx_get_current: load_sym(&lib, b"cuCtxGetCurrent\0")?,
                 ctx_synchronize: load_sym(&lib, b"cuCtxSynchronize\0")?,
+                ctx_set_limit: load_sym(&lib, b"cuCtxSetLimit\0")?,
                 get_error_name: load_opt_sym(&lib, b"cuGetErrorName\0"),
                 get_error_string: load_opt_sym(&lib, b"cuGetErrorString\0"),
                 module_load_data: load_sym(&lib, b"cuModuleLoadData\0")?,
@@ -424,12 +497,14 @@ impl CudaDriver {
                 ctx_get_stream_priority_range: load_sym(&lib, b"cuCtxGetStreamPriorityRange\0")?,
                 stream_destroy: load_sym(&lib, b"cuStreamDestroy_v2\0")?,
                 stream_synchronize: load_sym(&lib, b"cuStreamSynchronize\0")?,
+                stream_set_attribute: load_opt_sym(&lib, b"cuStreamSetAttribute\0"),
                 event_create: load_sym(&lib, b"cuEventCreate\0")?,
                 event_destroy: load_sym(&lib, b"cuEventDestroy_v2\0")?,
                 event_record: load_sym(&lib, b"cuEventRecord\0")?,
                 event_query: load_sym(&lib, b"cuEventQuery\0")?,
                 event_synchronize: load_sym(&lib, b"cuEventSynchronize\0")?,
                 event_elapsed_time: load_sym(&lib, b"cuEventElapsedTime_v2\0")?,
+                graph,
                 green_ctx,
             };
             (cu_init, syms)
@@ -487,6 +562,38 @@ impl CudaDriver {
         DriverContext::new(Arc::clone(self), device_index)
     }
 
+    /// Queries whether `dev_a` can directly access peer memory on `dev_b` via NVLink/PCIe P2P.
+    pub fn can_access_peer(&self, dev_a: i32, dev_b: i32) -> Result<bool> {
+        if dev_a < 0 || dev_b < 0 {
+            return Err(CoreWeirError::Cuda {
+                code: -1,
+                message: format!("can_access_peer requires device indices >= 0 (got {dev_a}, {dev_b})"),
+            });
+        }
+        let mut cu_a: CuDevice = 0;
+        let mut cu_b: CuDevice = 0;
+        // SAFETY: `cu_a` and `cu_b` are valid stack integers.
+        self.check(
+            unsafe { (self.syms.device_get)(&mut cu_a, dev_a) },
+            "cuDeviceGet(a)",
+        )?;
+        // SAFETY: `cu_b` is a valid stack integer.
+        self.check(
+            unsafe { (self.syms.device_get)(&mut cu_b, dev_b) },
+            "cuDeviceGet(b)",
+        )?;
+        if dev_a == dev_b {
+            return Ok(false);
+        }
+        let mut can_access: c_int = 0;
+        // SAFETY: `can_access` is a valid stack integer and `cu_a`/`cu_b` are valid `CUdevice`s.
+        self.check(
+            unsafe { (self.syms.device_can_access_peer)(&mut can_access, cu_a, cu_b) },
+            "cuDeviceCanAccessPeer",
+        )?;
+        Ok(can_access != 0)
+    }
+
     fn check(&self, rc: CuResult, op: &str) -> Result<()> {
         if rc == CUDA_SUCCESS {
             return Ok(());
@@ -541,11 +648,14 @@ struct KernelFunctions {
     probe_smids: CuFunction,
     fma_compute: CuFunction,
     stream_triad_vec4: CuFunction,
+    stream_triad_throttled_vec4: CuFunction,
+    set_i32_flag: CuFunction,
     urgent_reduce: CuFunction,
 }
 
 struct DriverContextInner {
     driver: Arc<CudaDriver>,
+    device_index: i32,
     cu_device: CuDevice,
     ctx: CuContext,
     module: CuModule,
@@ -663,6 +773,7 @@ impl DriverContext {
         Ok(Self {
             inner: Arc::new(DriverContextInner {
                 driver,
+                device_index,
                 cu_device,
                 ctx,
                 module,
@@ -1462,8 +1573,14 @@ impl DriverContext {
     ) -> Result<()> {
         if n <= 0 || (n as usize) * 4 > buf.bytes() {
             return Err(CoreWeirError::Cuda {
-                code: -4,
+                code: -1,
                 message: format!("launch_fill_f32 n={n} out of range for {} bytes", buf.bytes()),
+            });
+        }
+        if (buf.ptr() & 0x3) != 0 {
+            return Err(CoreWeirError::Cuda {
+                code: -2,
+                message: "launch_fill_f32 requires 4-byte aligned pointer".to_string(),
             });
         }
         let blocks = ((n as i64 + 255) / 256).clamp(1, 1024) as c_uint;
@@ -1491,8 +1608,14 @@ impl DriverContext {
         if n <= 0 || (n as usize) * 2 > buf.bytes() || !half_range.is_finite() || half_range < 0.0
         {
             return Err(CoreWeirError::Cuda {
-                code: -4,
+                code: -1,
                 message: format!("launch_fill_f16 invalid args n={n}, bytes={}", buf.bytes()),
+            });
+        }
+        if (buf.ptr() & 0x1) != 0 {
+            return Err(CoreWeirError::Cuda {
+                code: -2,
+                message: "launch_fill_f16 requires 2-byte aligned pointer".to_string(),
             });
         }
         let blocks = ((n as i64 + 255) / 256).clamp(1, 1024) as c_uint;
@@ -1520,8 +1643,14 @@ impl DriverContext {
     ) -> Result<()> {
         if count <= 0 || (count as usize) * 4 > buf.bytes() {
             return Err(CoreWeirError::Cuda {
-                code: -4,
+                code: -1,
                 message: format!("launch_fill_i32 count={count} out of range"),
+            });
+        }
+        if (buf.ptr() & 0x3) != 0 {
+            return Err(CoreWeirError::Cuda {
+                code: -2,
+                message: "launch_fill_i32 requires 4-byte aligned pointer".to_string(),
             });
         }
         let blocks = ((count as i64 + 255) / 256).clamp(1, 1024) as c_uint;
@@ -1545,13 +1674,25 @@ impl DriverContext {
         n_blocks: i32,
         spin_cycles: u64,
     ) -> Result<()> {
-        if n_blocks <= 0 || (n_blocks as usize) * 4 > buf.bytes() {
+        if n_blocks <= 0 || n_blocks > (1 << 20) {
+            return Err(CoreWeirError::Cuda {
+                code: -1,
+                message: format!("launch_probe_smids invalid n_blocks={n_blocks}"),
+            });
+        }
+        if (n_blocks as usize) * 4 > buf.bytes() {
             return Err(CoreWeirError::Cuda {
                 code: -4,
                 message: format!(
                     "launch_probe_smids n_blocks={n_blocks} exceeds {} bytes",
                     buf.bytes()
                 ),
+            });
+        }
+        if (buf.ptr() & 0x3) != 0 {
+            return Err(CoreWeirError::Cuda {
+                code: -2,
+                message: "launch_probe_smids requires 4-byte aligned pointer".to_string(),
             });
         }
         let mut d_smids = buf.ptr();
@@ -1684,10 +1825,24 @@ impl DriverContext {
         iters: i32,
         num_blocks: i32,
     ) -> Result<()> {
-        if n <= 0 || iters <= 0 || num_blocks <= 0 || (n as usize) * 4 > out.bytes() {
+        if n <= 0 || (n as usize) * 4 > out.bytes() {
             return Err(CoreWeirError::Cuda {
                 code: -4,
-                message: format!("launch_fma_compute invalid bounds for n={n}"),
+                message: format!("launch_fma_compute buffer too small for n={n}"),
+            });
+        }
+        if iters <= 0 || num_blocks <= 0 {
+            return Err(CoreWeirError::Cuda {
+                code: -1,
+                message: format!(
+                    "launch_fma_compute invalid iters={iters} or num_blocks={num_blocks}"
+                ),
+            });
+        }
+        if (out.ptr() & 0x3) != 0 {
+            return Err(CoreWeirError::Cuda {
+                code: -2,
+                message: "launch_fma_compute requires 4-byte aligned pointer".to_string(),
             });
         }
         let max_blocks = ((n as i64) + 255) / 256;
@@ -1718,15 +1873,21 @@ impl DriverContext {
     ) -> Result<()> {
         let need_bytes = (n_vec4.max(0) as usize) * 16;
         if n_vec4 <= 0
-            || num_blocks <= 0
-            || !alpha.is_finite()
             || a.bytes() < need_bytes
             || b.bytes() < need_bytes
             || c.bytes() < need_bytes
         {
             return Err(CoreWeirError::Cuda {
                 code: -4,
-                message: format!("launch_stream_triad invalid bounds for n_vec4={n_vec4}"),
+                message: format!("launch_stream_triad buffer too small for n_vec4={n_vec4}"),
+            });
+        }
+        if num_blocks <= 0 || !alpha.is_finite() {
+            return Err(CoreWeirError::Cuda {
+                code: -1,
+                message: format!(
+                    "launch_stream_triad invalid num_blocks={num_blocks} or alpha={alpha}"
+                ),
             });
         }
         if ((a.ptr() | b.ptr() | c.ptr()) & 0xF) != 0 {
@@ -1759,6 +1920,336 @@ impl DriverContext {
         )
     }
 
+    /// Launches cooperative DRAM-throttled `kernel_stream_triad_throttled_vec4` on `stream`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_stream_triad_throttled(
+        &self,
+        stream: DriverStreamRef<'_>,
+        a: &DriverBuffer,
+        b: &DriverBuffer,
+        c: &mut DriverBuffer,
+        alpha: f32,
+        n_vec4: i32,
+        num_blocks: i32,
+        flag: &DriverBuffer,
+        throttle_ns: u32,
+        check_stride: i32,
+    ) -> Result<()> {
+        let need_bytes = (n_vec4.max(0) as usize) * 16;
+        if n_vec4 <= 0
+            || a.bytes() < need_bytes
+            || b.bytes() < need_bytes
+            || c.bytes() < need_bytes
+            || flag.bytes() < 4
+        {
+            return Err(CoreWeirError::Cuda {
+                code: -4,
+                message: format!(
+                    "launch_stream_triad_throttled buffer too small for n_vec4={n_vec4}"
+                ),
+            });
+        }
+        if num_blocks <= 0 || check_stride <= 0 || !alpha.is_finite() {
+            return Err(CoreWeirError::Cuda {
+                code: -1,
+                message: format!(
+                    "launch_stream_triad_throttled invalid num_blocks={num_blocks}, check_stride={check_stride}, alpha={alpha}"
+                ),
+            });
+        }
+        if ((a.ptr() | b.ptr() | c.ptr()) & 0xF) != 0 || (flag.ptr() & 0x3) != 0 {
+            return Err(CoreWeirError::Cuda {
+                code: -2,
+                message: "launch_stream_triad_throttled requires 16B-aligned vectors and 4B-aligned flag"
+                    .to_string(),
+            });
+        }
+        let max_blocks = ((n_vec4 as i64) + 255) / 256;
+        let blocks = (i64::from(num_blocks).min(max_blocks)).max(1) as c_uint;
+        let mut d_a = a.ptr();
+        let mut d_b = b.ptr();
+        let mut d_c = c.ptr();
+        let mut alpha_arg = alpha;
+        let mut n_arg = n_vec4;
+        let mut d_flag = flag.ptr();
+        let mut throttle_arg = throttle_ns;
+        let mut stride_arg = check_stride;
+        let mut params: [*mut c_void; 8] = [
+            (&mut d_a as *mut CuDevicePtr).cast(),
+            (&mut d_b as *mut CuDevicePtr).cast(),
+            (&mut d_c as *mut CuDevicePtr).cast(),
+            (&mut alpha_arg as *mut f32).cast(),
+            (&mut n_arg as *mut i32).cast(),
+            (&mut d_flag as *mut CuDevicePtr).cast(),
+            (&mut throttle_arg as *mut u32).cast(),
+            (&mut stride_arg as *mut i32).cast(),
+        ];
+        // SAFETY: `params` matches `kernel_stream_triad_throttled_vec4(const float4*, const float4*, float4*, float, int32_t, const int32_t*, uint32_t, int32_t)`.
+        self.launch(
+            self.kernels.stream_triad_throttled_vec4,
+            blocks,
+            256,
+            stream,
+            &mut params,
+        )
+    }
+
+    /// Launches `kernel_set_i32_flag` on `stream` (L2-visible via `__threadfence`).
+    pub fn launch_set_flag(
+        &self,
+        stream: DriverStreamRef<'_>,
+        flag: &mut DriverBuffer,
+        value: i32,
+    ) -> Result<()> {
+        if flag.bytes() < 4 {
+            return Err(CoreWeirError::Cuda {
+                code: -4,
+                message: format!("launch_set_flag requires >= 4 bytes, got {}", flag.bytes()),
+            });
+        }
+        if (flag.ptr() & 0x3) != 0 {
+            return Err(CoreWeirError::Cuda {
+                code: -2,
+                message: "launch_set_flag requires 4-byte aligned pointer".to_string(),
+            });
+        }
+        let mut d_flag = flag.ptr();
+        let mut val_arg = value;
+        let mut params: [*mut c_void; 2] = [
+            (&mut d_flag as *mut CuDevicePtr).cast(),
+            (&mut val_arg as *mut i32).cast(),
+        ];
+        // SAFETY: `params` matches `kernel_set_i32_flag(int32_t*, int32_t)`.
+        self.launch(self.kernels.set_i32_flag, 1, 1, stream, &mut params)
+    }
+
+    /// Queries `(MAX_PERSISTING_L2_CACHE_SIZE, MAX_ACCESS_POLICY_WINDOW_SIZE)` in bytes.
+    pub fn query_max_persisting_l2_bytes(&self) -> Result<(i32, i32)> {
+        let query_opt = |attr: c_int| -> Result<i32> {
+            let mut val: c_int = 0;
+            // SAFETY: `val` is a valid stack integer and `self.inner.cu_device` is valid.
+            let rc = unsafe {
+                (self.inner.driver.syms.device_get_attribute)(
+                    &mut val,
+                    attr,
+                    self.inner.cu_device,
+                )
+            };
+            if rc == CUDA_ERROR_NOT_SUPPORTED || rc == CUDA_ERROR_INVALID_VALUE {
+                return Ok(0);
+            }
+            self.inner.driver.check(rc, "cuDeviceGetAttribute(L2)")?;
+            Ok(val.max(0))
+        };
+        let max_persist = query_opt(CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE)?;
+        let max_window = query_opt(CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE)?;
+        Ok((max_persist, max_window))
+    }
+
+    /// Configures `CU_LIMIT_PERSISTING_L2_CACHE_SIZE` on this context (`0` to release).
+    pub fn set_persisting_l2_limit(&self, bytes: u64) -> Result<()> {
+        self.make_current()?;
+        // SAFETY: Context is active on this thread and `CU_LIMIT_PERSISTING_L2_CACHE_SIZE` takes `size_t`.
+        self.inner.driver.check(
+            unsafe {
+                (self.inner.driver.syms.ctx_set_limit)(
+                    CU_LIMIT_PERSISTING_L2_CACHE_SIZE,
+                    bytes as usize,
+                )
+            },
+            "cuCtxSetLimit(CU_LIMIT_PERSISTING_L2_CACHE_SIZE)",
+        )
+    }
+
+    /// Applies `CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW` to `stream` (`num_bytes == 0` resets).
+    pub fn stream_set_l2_access_policy(
+        &self,
+        stream: DriverStreamRef<'_>,
+        base_ptr: u64,
+        num_bytes: u64,
+        hit_ratio: f32,
+        hit_prop: i32,
+        miss_prop: i32,
+    ) -> Result<()> {
+        if stream.raw().is_null()
+            || !hit_ratio.is_finite()
+            || !(0.0..=1.0).contains(&hit_ratio)
+            || !(0..=2).contains(&hit_prop)
+            || !(0..=1).contains(&miss_prop)
+            || (num_bytes > 0 && base_ptr == 0)
+        {
+            return Err(CoreWeirError::Cuda {
+                code: -1,
+                message: "stream_set_l2_access_policy invalid arguments".to_string(),
+            });
+        }
+        let set_attr = self
+            .inner
+            .driver
+            .syms
+            .stream_set_attribute
+            .ok_or_else(|| CoreWeirError::Cuda {
+                code: -5,
+                message: "Driver does not export cuStreamSetAttribute".to_string(),
+            })?;
+        self.make_current()?;
+        let attr_val = CuStreamAttrValue {
+            access_policy_window: CuAccessPolicyWindow {
+                base_ptr: base_ptr as usize as *mut c_void,
+                num_bytes: num_bytes as usize,
+                hit_ratio,
+                hit_prop,
+                miss_prop,
+            },
+        };
+        // SAFETY: `stream` is live and `attr_val` is a 64-byte `CUstreamAttrValue` union.
+        self.inner.driver.check(
+            unsafe { set_attr(stream.raw(), CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW, &attr_val) },
+            "cuStreamSetAttribute(ACCESS_POLICY_WINDOW)",
+        )
+    }
+
+    /// Captures `kernel_probe_smids` on `capture_stream` and instantiates a reusable [`DriverGraphExec`].
+    pub fn graph_capture_probe_smids(
+        &self,
+        capture_stream: DriverStreamRef<'_>,
+        smids: &mut DriverBuffer,
+        num_blocks: i32,
+        spin_cycles: u64,
+    ) -> Result<DriverGraphExec> {
+        if capture_stream.raw().is_null() || num_blocks <= 0 || num_blocks > (1 << 20) {
+            return Err(CoreWeirError::Cuda {
+                code: -1,
+                message: format!(
+                    "graph_capture_probe_smids invalid stream or num_blocks={num_blocks}"
+                ),
+            });
+        }
+        if (num_blocks as usize) * 4 > smids.bytes() {
+            return Err(CoreWeirError::Cuda {
+                code: -4,
+                message: format!(
+                    "graph_capture_probe_smids buffer too small ({} < {})",
+                    smids.bytes(),
+                    (num_blocks as usize) * 4
+                ),
+            });
+        }
+        if (smids.ptr() & 0x3) != 0 {
+            return Err(CoreWeirError::Cuda {
+                code: -2,
+                message: "graph_capture_probe_smids requires 4-byte aligned buffer".to_string(),
+            });
+        }
+        let g = self
+            .inner
+            .driver
+            .syms
+            .graph
+            .as_ref()
+            .ok_or_else(|| CoreWeirError::Cuda {
+                code: -5,
+                message: "Driver does not export CUDA 12.0+ Graph API symbols".to_string(),
+            })?;
+
+        self.make_current()?;
+        // SAFETY: `capture_stream` is a live non-blocking `CUstream`.
+        self.inner.driver.check(
+            unsafe { (g.stream_begin_capture)(capture_stream.raw(), CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) },
+            "cuStreamBeginCapture_v2",
+        )?;
+
+        let mut d_smids = smids.ptr();
+        let mut spin = spin_cycles;
+        let mut params: [*mut c_void; 2] = [
+            (&mut d_smids as *mut CuDevicePtr).cast(),
+            (&mut spin as *mut u64).cast(),
+        ];
+        // SAFETY: `params` matches `kernel_probe_smids(int32_t*, unsigned long long)`.
+        let rc_launch = unsafe {
+            (self.inner.driver.syms.launch_kernel)(
+                self.kernels.probe_smids,
+                num_blocks as c_uint,
+                1,
+                1,
+                32,
+                1,
+                1,
+                0,
+                capture_stream.raw(),
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        if rc_launch != CUDA_SUCCESS {
+            let mut cleanup_graph: CuGraph = std::ptr::null_mut();
+            // SAFETY: End failed capture cleanly and destroy any partial graph.
+            unsafe {
+                let _ = (g.stream_end_capture)(capture_stream.raw(), &mut cleanup_graph);
+                if !cleanup_graph.is_null() {
+                    let _ = (g.graph_destroy)(cleanup_graph);
+                }
+            }
+            return Err(format_cu_err(
+                &self.inner.driver.syms,
+                rc_launch,
+                "cuLaunchKernel(graph_capture_probe_smids)",
+            ));
+        }
+
+        let mut graph: CuGraph = std::ptr::null_mut();
+        // SAFETY: `graph` receives the captured `CUgraph`.
+        let rc_end = unsafe { (g.stream_end_capture)(capture_stream.raw(), &mut graph) };
+        if rc_end != CUDA_SUCCESS {
+            if !graph.is_null() {
+                // SAFETY: Clean up partial graph on end-capture failure.
+                unsafe {
+                    let _ = (g.graph_destroy)(graph);
+                }
+            }
+            return Err(format_cu_err(
+                &self.inner.driver.syms,
+                rc_end,
+                "cuStreamEndCapture",
+            ));
+        }
+        if graph.is_null() {
+            return Err(format_cu_err(
+                &self.inner.driver.syms,
+                CUDA_ERROR_INVALID_HANDLE,
+                "cuStreamEndCapture(null)",
+            ));
+        }
+
+        let mut graph_exec: CuGraphExec = std::ptr::null_mut();
+        // SAFETY: CUDA 12.0+ 3-argument `cuGraphInstantiateWithFlags` (matching `cuGraphInstantiate` macro).
+        let rc_inst = unsafe { (g.graph_instantiate_with_flags)(&mut graph_exec, graph, 0u64) };
+        // SAFETY: Destroy captured template graph immediately after instantiation.
+        unsafe {
+            let _ = (g.graph_destroy)(graph);
+        }
+        if rc_inst != CUDA_SUCCESS {
+            if !graph_exec.is_null() {
+                // SAFETY: Clean up partial graph exec handle on error.
+                unsafe {
+                    let _ = (g.graph_exec_destroy)(graph_exec);
+                }
+            }
+            return Err(format_cu_err(
+                &self.inner.driver.syms,
+                rc_inst,
+                "cuGraphInstantiateWithFlags",
+            ));
+        }
+
+        Ok(DriverGraphExec {
+            inner: Arc::clone(&self.inner),
+            handle: graph_exec,
+            closed: false,
+            _not_sync: PhantomData,
+        })
+    }
+
     /// Launches `kernel_urgent_reduce` on `stream`.
     pub fn launch_urgent_reduce(
         &self,
@@ -1770,7 +2261,6 @@ impl DriverContext {
         num_blocks: i32,
     ) -> Result<()> {
         if n <= 0
-            || fma_steps < 0
             || num_blocks <= 0
             || (n as usize) * 4 > input.bytes()
             || (num_blocks as usize) * 4 > out.bytes()
@@ -1778,8 +2268,22 @@ impl DriverContext {
             return Err(CoreWeirError::Cuda {
                 code: -4,
                 message: format!(
-                    "launch_urgent_reduce invalid bounds n={n}, num_blocks={num_blocks}"
+                    "launch_urgent_reduce buffer too small for n={n}, num_blocks={num_blocks}"
                 ),
+            });
+        }
+        if fma_steps < 0 || num_blocks > (1 << 22) {
+            return Err(CoreWeirError::Cuda {
+                code: -1,
+                message: format!(
+                    "launch_urgent_reduce invalid fma_steps={fma_steps} or num_blocks={num_blocks}"
+                ),
+            });
+        }
+        if ((input.ptr() | out.ptr()) & 0x3) != 0 {
+            return Err(CoreWeirError::Cuda {
+                code: -2,
+                message: "launch_urgent_reduce requires 4-byte aligned pointers".to_string(),
             });
         }
         let mut d_in = input.ptr();
@@ -1927,6 +2431,8 @@ fn resolve_kernels(driver: &CudaDriver, module: CuModule) -> Result<KernelFuncti
         probe_smids: get_fn(b"kernel_probe_smids\0")?,
         fma_compute: get_fn(b"kernel_fma_compute\0")?,
         stream_triad_vec4: get_fn(b"kernel_stream_triad_vec4\0")?,
+        stream_triad_throttled_vec4: get_fn(b"kernel_stream_triad_throttled_vec4\0")?,
+        set_i32_flag: get_fn(b"kernel_set_i32_flag\0")?,
         urgent_reduce: get_fn(b"kernel_urgent_reduce\0")?,
     })
 }
@@ -2201,6 +2707,18 @@ impl<'a> DriverStreamRef<'a> {
     pub fn raw_u64(self) -> u64 {
         self.handle as u64
     }
+
+    /// Wraps a raw `CUstream` handle encoded as `u64` without lifetime tracking.
+    ///
+    /// # Safety
+    /// `handle` must be a valid, live `CUstream` on the owning device that remains
+    /// undestroyed for `'a` and is not concurrently mutated or destroyed on another thread.
+    pub unsafe fn from_raw_u64_unchecked(handle: u64) -> Self {
+        Self {
+            handle: handle as usize as CuStream,
+            _lt: PhantomData,
+        }
+    }
 }
 
 /// RAII CUDA driver stream (`Send + !Sync`).
@@ -2220,6 +2738,11 @@ impl DriverStream {
             handle: self.handle,
             _lt: PhantomData,
         }
+    }
+
+    /// Raw opaque `CUstream` handle encoded as `u64`.
+    pub fn raw(&self) -> u64 {
+        self.handle as u64
     }
 
     /// Synchronizes all work on this stream.
@@ -2265,6 +2788,11 @@ pub struct DriverEvent {
 unsafe impl Send for DriverEvent {}
 
 impl DriverEvent {
+    /// Raw opaque `CUevent` handle encoded as `u64`.
+    pub fn raw(&self) -> u64 {
+        self.handle as u64
+    }
+
     /// Records this event onto `stream`.
     pub fn record(&self, stream: DriverStreamRef<'_>) -> Result<()> {
         // SAFETY: `self.handle` and `stream.raw()` are live CUDA handles.
@@ -2340,6 +2868,11 @@ impl DriverBuffer {
     /// Allocation size in bytes.
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// CUDA device ordinal on which this buffer was allocated.
+    pub fn device_index(&self) -> i32 {
+        self.inner.device_index
     }
 
     /// Sets `count` 32-bit words to `val` and synchronizes the default stream.
@@ -2469,6 +3002,16 @@ impl DriverGreenSplit {
         self.background_sms
     }
 
+    /// Raw urgent `CUstream` handle encoded as `u64` (`0` after `close()`).
+    pub fn urgent_stream_u64(&self) -> u64 {
+        self.stream_urgent as u64
+    }
+
+    /// Raw background `CUstream` handle encoded as `u64` (`0` after `close()`).
+    pub fn background_stream_u64(&self) -> u64 {
+        self.stream_bg as u64
+    }
+
     /// Lifetime-bound urgent Green Context stream reference.
     pub fn urgent_stream_ref(&self) -> Result<DriverStreamRef<'_>> {
         if self.closed || self.stream_urgent.is_null() {
@@ -2593,6 +3136,14 @@ impl DriverGreenNwaySplit {
         &self.sm_counts
     }
 
+    /// Raw `CUstream` handle encoded as `u64` for partition `index`, if open and in bounds.
+    pub fn stream_u64(&self, index: usize) -> Option<u64> {
+        if self.closed {
+            return None;
+        }
+        self.streams.get(index).map(|&s| s as u64)
+    }
+
     /// Lifetime-bound stream reference for partition `index`.
     pub fn stream_ref(&self, index: usize) -> Result<DriverStreamRef<'_>> {
         if self.closed {
@@ -2666,6 +3217,92 @@ impl DriverGreenNwaySplit {
 }
 
 impl Drop for DriverGreenNwaySplit {
+    fn drop(&mut self) {
+        if !self.closed {
+            let _ = self.close();
+        }
+    }
+}
+
+/// RAII CUDA driver executable graph (`CUgraphExec`, `Send + !Sync`).
+pub struct DriverGraphExec {
+    inner: Arc<DriverContextInner>,
+    handle: CuGraphExec,
+    closed: bool,
+    _not_sync: NotSync,
+}
+
+// SAFETY: `CUgraphExec` can be moved across threads; `!Sync` prevents concurrent `&self` sharing.
+unsafe impl Send for DriverGraphExec {}
+
+impl DriverGraphExec {
+    /// Raw opaque `CUgraphExec` handle encoded as `u64` (`0` after `close()`).
+    pub fn raw(&self) -> u64 {
+        self.handle as u64
+    }
+
+    /// Returns `true` if [`Self::close`] has already been called.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Launches this executable graph onto `stream`.
+    pub fn launch(&self, stream: DriverStreamRef<'_>) -> Result<()> {
+        if self.closed || self.handle.is_null() {
+            return Err(CoreWeirError::Cuda {
+                code: -1,
+                message: "DriverGraphExec is closed".to_string(),
+            });
+        }
+        let g = self
+            .inner
+            .driver
+            .syms
+            .graph
+            .as_ref()
+            .ok_or_else(|| CoreWeirError::Cuda {
+                code: -5,
+                message: "Driver does not export CUDA Graph API symbols".to_string(),
+            })?;
+        // SAFETY: `self.handle` is a live `CUgraphExec` and `stream` borrows a live `CUstream`.
+        self.inner.driver.check(
+            unsafe { (g.graph_launch)(self.handle, stream.raw()) },
+            "cuGraphLaunch",
+        )
+    }
+
+    /// Destroys the underlying `CUgraphExec` handle and zeroes it.
+    pub fn close(&mut self) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        let handle = std::mem::replace(&mut self.handle, std::ptr::null_mut());
+        if handle.is_null() {
+            return Ok(());
+        }
+        let g = self
+            .inner
+            .driver
+            .syms
+            .graph
+            .as_ref()
+            .ok_or_else(|| CoreWeirError::Cuda {
+                code: -5,
+                message: "Driver does not export CUDA Graph API symbols".to_string(),
+            })?;
+        // SAFETY: Bind owning context and destroy `CUgraphExec` once.
+        unsafe {
+            let _ = (self.inner.driver.syms.ctx_set_current)(self.inner.ctx);
+        }
+        self.inner.driver.check(
+            unsafe { (g.graph_exec_destroy)(handle) },
+            "cuGraphExecDestroy",
+        )
+    }
+}
+
+impl Drop for DriverGraphExec {
     fn drop(&mut self) {
         if !self.closed {
             let _ = self.close();
@@ -2862,6 +3499,12 @@ impl DriverCublasGemm {
                     b.bytes(),
                     c.bytes()
                 ),
+            });
+        }
+        if ((a.ptr() | b.ptr() | c.ptr()) & 0x1) != 0 {
+            return Err(CoreWeirError::Cuda {
+                code: -2,
+                message: "gemm_f16 requires 2-byte aligned pointers".to_string(),
             });
         }
 
@@ -3194,6 +3837,7 @@ mod tests {
         assert_send::<DriverStream>();
         assert_send::<DriverEvent>();
         assert_send::<DriverBuffer>();
+        assert_send::<DriverGraphExec>();
         assert_send::<DriverGreenSplit>();
         assert_send::<DriverGreenNwaySplit>();
         assert_send::<DriverCublasGemm>();

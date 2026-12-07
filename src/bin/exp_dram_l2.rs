@@ -9,6 +9,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,42 +19,8 @@ use serde::Serialize;
 use coreweir::error::Result;
 use coreweir::nvml::{NvmlMonitor, PowerSampler};
 use coreweir::silicon::{
-    check_cw, query_device_meta, CudaBuffer, CudaEvent, CudaStream, SiliconController, StreamRef,
+    query_device_meta, CudaBuffer, CudaEvent, CudaStream, SiliconController, StreamRef,
 };
-
-extern "C" {
-    fn cw_launch_stream_triad_throttled(
-        stream: u64,
-        d_a: u64,
-        d_b: u64,
-        d_c: u64,
-        alpha: f32,
-        n_vec4: i32,
-        num_blocks: i32,
-        d_flag: u64,
-        throttle_ns: u32,
-        check_stride: i32,
-    ) -> i32;
-
-    fn cw_launch_set_flag(stream: u64, d_flag: u64, value: i32) -> i32;
-
-    fn cw_query_max_persisting_l2_bytes(
-        device_index: i32,
-        out_max_persisting_bytes: *mut i32,
-        out_max_window_bytes: *mut i32,
-    ) -> i32;
-
-    fn cw_set_persisting_l2_limit(bytes: u64) -> i32;
-
-    fn cw_stream_set_l2_access_policy(
-        stream: u64,
-        base_ptr: u64,
-        num_bytes: u64,
-        hit_ratio: f32,
-        hit_prop: i32,
-        miss_prop: i32,
-    ) -> i32;
-}
 
 const ACCESS_PROP_NORMAL: i32 = 0;
 const ACCESS_PROP_STREAMING: i32 = 1;
@@ -74,7 +41,10 @@ const CHECK_STRIDE: i32 = 16;
 #[derive(Debug, Parser)]
 #[command(
     name = "exp_dram_l2",
-    about = "Bet #5 Phase 3 RTX 5080 A/B experiments: cooperative DRAM throttling & L2 access-policy window"
+    version,
+    about = "Bet #5 Phase 3 RTX 5080 A/B experiments: cooperative DRAM throttling & L2 access-policy window",
+    long_about = "Controlled RTX 5080 A/B experiments on a [16, 44] SM Green Context split:\nExperiment A evaluates cooperative __nanosleep + __ldcg DRAM throttling, and\nExperiment B evaluates CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW L2 partitioning\n(runs under default zero-nvcc driver or `--features full`).",
+    after_help = "Examples:\n  cargo run --release --bin exp_dram_l2\n  cargo run --release --features full --bin exp_dram_l2 -- --device 0 --rounds 4 --window-s 1.6"
 )]
 struct Args {
     /// CUDA device ordinal (default: 0).
@@ -216,7 +186,6 @@ struct ExperimentBReport {
 
 #[derive(Debug, Serialize)]
 struct ExpDramL2Report {
-    is_simulated: bool,
     device_name: String,
     compute_capability: String,
     total_sms: i32,
@@ -229,33 +198,31 @@ struct ExpDramL2Report {
 }
 
 /// Ensures stream L2 access policy windows and context persisting L2 limit are always reset on drop.
-struct L2PolicyGuard {
-    urgent_stream_raw: u64,
-    bg_stream_raw: u64,
+struct L2PolicyGuard<'a> {
+    ctrl: &'a SiliconController,
+    urgent_stream: StreamRef<'a>,
+    bg_stream: StreamRef<'a>,
 }
 
-impl Drop for L2PolicyGuard {
+impl Drop for L2PolicyGuard<'_> {
     fn drop(&mut self) {
-        // SAFETY: Streams remain valid for the guard's lifetime; resetting num_bytes=0 restores defaults.
-        unsafe {
-            let _ = cw_stream_set_l2_access_policy(
-                self.urgent_stream_raw,
-                0,
-                0,
-                0.0,
-                ACCESS_PROP_NORMAL,
-                ACCESS_PROP_NORMAL,
-            );
-            let _ = cw_stream_set_l2_access_policy(
-                self.bg_stream_raw,
-                0,
-                0,
-                0.0,
-                ACCESS_PROP_NORMAL,
-                ACCESS_PROP_NORMAL,
-            );
-            let _ = cw_set_persisting_l2_limit(0);
-        }
+        let _ = self.ctrl.stream_set_l2_access_policy(
+            self.urgent_stream,
+            0,
+            0,
+            0.0,
+            ACCESS_PROP_NORMAL,
+            ACCESS_PROP_NORMAL,
+        );
+        let _ = self.ctrl.stream_set_l2_access_policy(
+            self.bg_stream,
+            0,
+            0,
+            0.0,
+            ACCESS_PROP_NORMAL,
+            ACCESS_PROP_NORMAL,
+        );
+        let _ = self.ctrl.set_persisting_l2_limit(0);
     }
 }
 
@@ -346,9 +313,9 @@ fn paired_stats(vals: &[f64]) -> PairedStats {
 }
 
 struct Workloads {
-    triad_all: CudaBuffer,
-    triad_b_ptr: u64,
-    triad_c_ptr: u64,
+    triad_a: CudaBuffer,
+    triad_b: CudaBuffer,
+    triad_c: CudaBuffer,
     u_mem_in: CudaBuffer,
     u_mem_out: CudaBuffer,
     d_flag: CudaBuffer,
@@ -360,16 +327,12 @@ impl Workloads {
         let init_stream = CudaStream::new()?;
         let s = init_stream.stream_ref();
 
-        // Single contiguous 384 MiB allocation sliced into 3 x 128 MiB aligned buffers so
-        // Exp B's access policy window can cover up to MAX_ACCESS_POLICY_WINDOW_SIZE across Triad.
-        let mut triad_all = CudaBuffer::alloc_f32(3 * TRIAD_N)?;
-        let stride_bytes = (TRIAD_N as u64) * 4;
-        let triad_a_ptr = triad_all.ptr();
-        let triad_b_ptr = triad_a_ptr + stride_bytes;
-        let triad_c_ptr = triad_a_ptr + 2 * stride_bytes;
-
-        // Initialize triad_a and triad_b via fill_f32 on the whole buffer (deterministic PRNG).
-        triad_all.fill_f32(s, (2 * TRIAD_N) as i32, seed ^ 0x202)?;
+        // Three 128 MiB buffers (384 MiB total >> 48 MiB L2).
+        let mut triad_a = CudaBuffer::alloc_f32(TRIAD_N)?;
+        let mut triad_b = CudaBuffer::alloc_f32(TRIAD_N)?;
+        let triad_c = CudaBuffer::alloc_f32(TRIAD_N)?;
+        triad_a.fill_f32(s, TRIAD_N as i32, seed ^ 0x202)?;
+        triad_b.fill_f32(s, TRIAD_N as i32, seed ^ 0x303)?;
 
         let mut u_mem_in = CudaBuffer::alloc_f32(U_MEM_N as usize)?;
         u_mem_in.fill_f32(s, U_MEM_N, seed ^ 0x404)?;
@@ -382,9 +345,9 @@ impl Workloads {
         init_stream.synchronize()?;
 
         Ok(Self {
-            triad_all,
-            triad_b_ptr,
-            triad_c_ptr,
+            triad_a,
+            triad_b,
+            triad_c,
             u_mem_in,
             u_mem_out,
             d_flag,
@@ -394,63 +357,37 @@ impl Workloads {
 
     fn launch_bg(
         &mut self,
+        ctrl: &SiliconController,
         stream: StreamRef<'_>,
         arm: ArmKind,
     ) -> Result<()> {
-        let a_ptr = self.triad_all.ptr();
-        let b_ptr = self.triad_b_ptr;
-        let c_ptr = self.triad_c_ptr;
         match arm {
-            ArmKind::StandardTriad => {
-                // SAFETY: `a_ptr`, `b_ptr`, `c_ptr` are 128 MiB slices inside `triad_all`
-                // aligned to 128 MiB (>= 16 B) and `stream` borrows a live stream.
-                check_cw(unsafe {
-                    coreweir_launch_stream_triad_raw(
-                        stream.raw(),
-                        a_ptr,
-                        b_ptr,
-                        c_ptr,
-                        TRIAD_ALPHA,
-                        TRIAD_N_VEC4,
-                        TRIAD_BLOCKS,
-                    )
-                })
-            }
+            ArmKind::StandardTriad => ctrl.launch_stream_triad(
+                stream,
+                &self.triad_a,
+                &self.triad_b,
+                &mut self.triad_c,
+                TRIAD_ALPHA,
+                TRIAD_N_VEC4,
+                TRIAD_BLOCKS,
+            ),
             ArmKind::ThrottledTriad {
                 throttle_ns,
                 check_stride,
-            } => {
-                // SAFETY: `d_flag` is a valid 4-byte-aligned `i32` device pointer; pointers are valid.
-                check_cw(unsafe {
-                    cw_launch_stream_triad_throttled(
-                        stream.raw(),
-                        a_ptr,
-                        b_ptr,
-                        c_ptr,
-                        TRIAD_ALPHA,
-                        TRIAD_N_VEC4,
-                        TRIAD_BLOCKS,
-                        self.d_flag.ptr(),
-                        throttle_ns,
-                        check_stride,
-                    )
-                })
-            }
+            } => ctrl.launch_stream_triad_throttled(
+                stream,
+                &self.triad_a,
+                &self.triad_b,
+                &mut self.triad_c,
+                TRIAD_ALPHA,
+                TRIAD_N_VEC4,
+                TRIAD_BLOCKS,
+                &self.d_flag,
+                throttle_ns,
+                check_stride,
+            ),
         }
     }
-}
-
-extern "C" {
-    #[link_name = "cw_launch_stream_triad"]
-    fn coreweir_launch_stream_triad_raw(
-        stream: u64,
-        d_a: u64,
-        d_b: u64,
-        d_c: u64,
-        alpha: f32,
-        n_vec4: i32,
-        num_blocks: i32,
-    ) -> i32;
 }
 
 fn warmup_gpu(ctrl: &SiliconController, w: &mut Workloads, seconds: f64) -> Result<()> {
@@ -582,7 +519,7 @@ fn run_triad_trial(
     let set_flag = matches!(arm_kind, ArmKind::ThrottledTriad { .. });
 
     for _ in 0..8 {
-        w.launch_bg(bg_stream, arm_kind)?;
+        w.launch_bg(ctrl, bg_stream, arm_kind)?;
         ctrl.launch_urgent_reduce(
             urgent_stream,
             &w.u_mem_in,
@@ -603,7 +540,7 @@ fn run_triad_trial(
     let u_end = CudaEvent::new(true)?;
 
     for ev in &bg_events {
-        w.launch_bg(bg_stream, arm_kind)?;
+        w.launch_bg(ctrl, bg_stream, arm_kind)?;
         ev.record(bg_stream)?;
     }
 
@@ -626,8 +563,7 @@ fn run_triad_trial(
         if first_s <= 0.0 {
             u_start.record(urgent_stream)?;
             if set_flag {
-                // SAFETY: `urgent_stream` is live and `d_flag` is 4-byte aligned.
-                check_cw(unsafe { cw_launch_set_flag(urgent_stream.raw(), w.d_flag.ptr(), 1) })?;
+                ctrl.launch_set_flag(urgent_stream, &mut w.d_flag, 1)?;
             }
             ctrl.launch_urgent_reduce(
                 urgent_stream,
@@ -638,8 +574,7 @@ fn run_triad_trial(
                 U_MEM_BLOCKS,
             )?;
             if set_flag {
-                // SAFETY: `urgent_stream` is live and `d_flag` is 4-byte aligned.
-                check_cw(unsafe { cw_launch_set_flag(urgent_stream.raw(), w.d_flag.ptr(), 0) })?;
+                ctrl.launch_set_flag(urgent_stream, &mut w.d_flag, 0)?;
             }
             u_end.record(urgent_stream)?;
             in_flight = Some((first_s, 0.0));
@@ -659,7 +594,7 @@ fn run_triad_trial(
         for ev in &bg_events {
             if ev.query()? {
                 bg_completed += 1;
-                w.launch_bg(bg_stream, arm_kind)?;
+                w.launch_bg(ctrl, bg_stream, arm_kind)?;
                 ev.record(bg_stream)?;
                 progressed = true;
             }
@@ -680,10 +615,7 @@ fn run_triad_trial(
                     let q_ms = (elapsed_s - sched_s) * 1000.0;
                     u_start.record(urgent_stream)?;
                     if set_flag {
-                        // SAFETY: `urgent_stream` is live and `d_flag` is 4-byte aligned.
-                        check_cw(unsafe {
-                            cw_launch_set_flag(urgent_stream.raw(), w.d_flag.ptr(), 1)
-                        })?;
+                        ctrl.launch_set_flag(urgent_stream, &mut w.d_flag, 1)?;
                     }
                     ctrl.launch_urgent_reduce(
                         urgent_stream,
@@ -694,10 +626,7 @@ fn run_triad_trial(
                         U_MEM_BLOCKS,
                     )?;
                     if set_flag {
-                        // SAFETY: `urgent_stream` is live and `d_flag` is 4-byte aligned.
-                        check_cw(unsafe {
-                            cw_launch_set_flag(urgent_stream.raw(), w.d_flag.ptr(), 0)
-                        })?;
+                        ctrl.launch_set_flag(urgent_stream, &mut w.d_flag, 0)?;
                     }
                     u_end.record(urgent_stream)?;
                     in_flight = Some((sched_s, q_ms));
@@ -718,9 +647,9 @@ fn run_triad_trial(
         }
     }
 
-    let ew = sampler.stop()?;
     ctrl.stream_synchronize(urgent_stream)?;
     ctrl.stream_synchronize(bg_stream)?;
+    let ew = sampler.stop()?;
     w.d_flag.memset_i32(0, 1)?;
 
     let window_ms = window_s * 1000.0;
@@ -968,15 +897,52 @@ fn collect_gpu_lats(
     )
 }
 
-fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+fn validate_args(args: &Args) -> std::result::Result<(), String> {
+    if args.device < 0 {
+        return Err(format!("--device must be >= 0 (got {})", args.device));
+    }
+    if args.rounds == 0 {
+        return Err("--rounds must be >= 1 (got 0)".to_string());
+    }
+    if !args.window_s.is_finite() || args.window_s <= 0.0 {
+        return Err(format!(
+            "--window-s must be a finite number > 0 (got {})",
+            args.window_s
+        ));
+    }
+    if !args.warmup_s.is_finite() || args.warmup_s < 0.0 {
+        return Err(format!(
+            "--warmup-s must be a finite number >= 0 (got {})",
+            args.warmup_s
+        ));
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
     let args = Args::parse();
+    if let Err(msg) = validate_args(&args) {
+        eprintln!("Argument error: {msg}");
+        return ExitCode::from(2);
+    }
+    match run_exp(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("exp_dram_l2 failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_exp(args: Args) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let meta = query_device_meta(args.device)?;
     if !meta.supports_green_ctx {
         return Err("CUDA Green Contexts are not supported on this device/driver".into());
     }
 
     let ctrl = SiliconController::new(args.device)?;
-    let mon = NvmlMonitor::new_shared(args.device as u32)?;
+    let ctrl_meta = ctrl.query_meta()?;
+    let mon = NvmlMonitor::open_matching_pci(&ctrl_meta.pci_bus_id, args.device)?;
     let split = ctrl.create_split(16, false, true, None, true)?;
     let urgent_sms = split.urgent_sms();
     let background_sms = split.background_sms();
@@ -1095,31 +1061,23 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     // -------------------------------------------------------------------------
     // Experiment B: CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW
     // -------------------------------------------------------------------------
-    let mut max_persisting_l2_bytes = 0i32;
-    let mut max_access_policy_window_size = 0i32;
-    // SAFETY: Output pointers are valid stack integers.
-    check_cw(unsafe {
-        cw_query_max_persisting_l2_bytes(
-            args.device,
-            &mut max_persisting_l2_bytes,
-            &mut max_access_policy_window_size,
-        )
-    })?;
+    let (max_persisting_l2_bytes, max_access_policy_window_size) =
+        ctrl.query_max_persisting_l2_bytes()?;
 
     let target_l2_bytes = (max_persisting_l2_bytes.max(0) as u64).min(16 * 1024 * 1024);
     let max_win_u64 = max_access_policy_window_size.max(0) as u64;
     let urgent_window_bytes = workloads.u_mem_in.bytes().min(max_win_u64);
-    let bg_window_bytes = workloads.triad_all.bytes().min(max_win_u64);
+    let bg_window_bytes = workloads.triad_a.bytes().min(max_win_u64);
 
     let l2_guard = L2PolicyGuard {
-        urgent_stream_raw: urgent_stream.raw(),
-        bg_stream_raw: bg_stream.raw(),
+        ctrl: &ctrl,
+        urgent_stream,
+        bg_stream,
     };
 
     let persisting_l2_supported = target_l2_bytes > 0 && max_win_u64 > 0;
     if persisting_l2_supported {
-        // SAFETY: Active primary context is bound; `target_l2_bytes <= max_persisting_l2_bytes`.
-        check_cw(unsafe { cw_set_persisting_l2_limit(target_l2_bytes) })?;
+        ctrl.set_persisting_l2_limit(target_l2_bytes)?;
     }
 
     let exp_b_arms = ["arm_a_normal_l2", "arm_b_persisting_u_streaming_bg"];
@@ -1130,49 +1088,39 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         for idx in order {
             let arm_name = exp_b_arms[idx];
             if idx == 0 || !persisting_l2_supported {
-                // SAFETY: `urgent_stream` and `bg_stream` are live; num_bytes=0 resets to NORMAL.
-                check_cw(unsafe {
-                    cw_stream_set_l2_access_policy(
-                        urgent_stream.raw(),
-                        0,
-                        0,
-                        0.0,
-                        ACCESS_PROP_NORMAL,
-                        ACCESS_PROP_NORMAL,
-                    )
-                })?;
-                check_cw(unsafe {
-                    cw_stream_set_l2_access_policy(
-                        bg_stream.raw(),
-                        0,
-                        0,
-                        0.0,
-                        ACCESS_PROP_NORMAL,
-                        ACCESS_PROP_NORMAL,
-                    )
-                })?;
+                ctrl.stream_set_l2_access_policy(
+                    urgent_stream,
+                    0,
+                    0,
+                    0.0,
+                    ACCESS_PROP_NORMAL,
+                    ACCESS_PROP_NORMAL,
+                )?;
+                ctrl.stream_set_l2_access_policy(
+                    bg_stream,
+                    0,
+                    0,
+                    0.0,
+                    ACCESS_PROP_NORMAL,
+                    ACCESS_PROP_NORMAL,
+                )?;
             } else {
-                // SAFETY: `u_mem_in` (16 MiB) and `triad_all` (up to max_win_u64) are live device allocations.
-                check_cw(unsafe {
-                    cw_stream_set_l2_access_policy(
-                        urgent_stream.raw(),
-                        workloads.u_mem_in.ptr(),
-                        urgent_window_bytes,
-                        1.0,
-                        ACCESS_PROP_PERSISTING,
-                        ACCESS_PROP_NORMAL,
-                    )
-                })?;
-                check_cw(unsafe {
-                    cw_stream_set_l2_access_policy(
-                        bg_stream.raw(),
-                        workloads.triad_all.ptr(),
-                        bg_window_bytes,
-                        1.0,
-                        ACCESS_PROP_STREAMING,
-                        ACCESS_PROP_NORMAL,
-                    )
-                })?;
+                ctrl.stream_set_l2_access_policy(
+                    urgent_stream,
+                    workloads.u_mem_in.ptr(),
+                    urgent_window_bytes,
+                    1.0,
+                    ACCESS_PROP_PERSISTING,
+                    ACCESS_PROP_NORMAL,
+                )?;
+                ctrl.stream_set_l2_access_policy(
+                    bg_stream,
+                    workloads.triad_a.ptr(),
+                    bg_window_bytes,
+                    1.0,
+                    ACCESS_PROP_STREAMING,
+                    ACCESS_PROP_NORMAL,
+                )?;
             }
 
             let rec = collect_gpu_lats(
@@ -1227,7 +1175,6 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
 
     let report = ExpDramL2Report {
-        is_simulated: false,
         device_name: meta.sm_info.device_name,
         compute_capability: meta.sm_info.compute_capability,
         total_sms: meta.sm_info.total_sms,
@@ -1270,4 +1217,29 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     println!("\nSaved JSON report to: {}", args.json.display());
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_and_validate_defaults() {
+        let args = Args::try_parse_from(["exp_dram_l2"]).unwrap();
+        assert_eq!(args.device, 0);
+        assert_eq!(args.rounds, 4);
+        assert!(validate_args(&args).is_ok());
+
+        let bad_dev = Args::try_parse_from(["exp_dram_l2", "--device=-1"]).unwrap();
+        assert!(validate_args(&bad_dev).is_err());
+
+        let bad_rounds = Args::try_parse_from(["exp_dram_l2", "--rounds", "0"]).unwrap();
+        assert!(validate_args(&bad_rounds).is_err());
+
+        let bad_win = Args::try_parse_from(["exp_dram_l2", "--window-s", "0"]).unwrap();
+        assert!(validate_args(&bad_win).is_err());
+
+        let bad_warm = Args::try_parse_from(["exp_dram_l2", "--warmup-s=-0.5"]).unwrap();
+        assert!(validate_args(&bad_warm).is_err());
+    }
 }

@@ -42,14 +42,14 @@ required-features = ["cli"]
 [[bin]]
 name = "bench_rtx5080"
 path = "src/bin/bench_rtx5080.rs"
-required-features = ["cli", "cuda", "nvml"]
+required-features = ["cli", "driver", "nvml"]
 
 [[bin]]
 name = "graph_spike"
 path = "src/bin/graph_spike.rs"
-required-features = ["cli", "cuda", "nvml"]
+required-features = ["cli", "driver", "nvml"]
 
 [[bin]]
 name = "exp_dram_l2"
 path = "src/bin/exp_dram_l2.rs"
-required-features = ["cli", "cuda", "nvml"]
+required-features = ["cli", "driver", "nvml"]

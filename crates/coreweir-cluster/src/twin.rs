@@ -1,6 +1,5 @@
 //! Deterministic digital safety twin verifying combined route and GPU placement plans.
 //!
-//! Fixes audit findings R3-ML-03, R3-ML-04, and R3-ML-05:
 //! - Uses [`place_min_waste`] (joint crash + thermal straggler optimization) for `SoH`-aware
 //!   placement.
 //! - Exposes both `additive_wasted_share` and multiplicative `effective_time_loss`.
@@ -16,7 +15,7 @@ use crate::placement::{
     evaluate_placement, place_first_fit, place_min_waste, PlacementPlan, DEFAULT_HOURS,
     DEFAULT_RESTART_MIN,
 };
-use crate::routing::{network_waste, route_plans, RoutePlan, RoutePlans, PFC_CEILING};
+use crate::routing::{network_waste, route_plans_for_graph, Graph, RoutePlan, RoutePlans, PFC_CEILING};
 use crate::soh::{GpuRecord, SOH_MIN};
 
 /// Verification outcome for a single candidate `(route, placement)` plan.
@@ -155,41 +154,17 @@ fn compare_passing_plans(a: &PlanCheck, b: &PlanCheck) -> Ordering {
         .then_with(|| a.plan_id.cmp(&b.plan_id))
 }
 
-/// Runs the CoreWeir route + placement + safety twin controller for a `k`-GPU job.
-pub fn run_controller(
-    fleet: &[GpuRecord],
+#[allow(clippy::too_many_arguments)]
+fn evaluate_controller_plans(
+    routes: RoutePlans,
+    first_fit_placement: PlacementPlan,
+    health_placement: PlacementPlan,
     burst: bool,
     offline: bool,
-    k: usize,
     crash_limit: f64,
-    ckpt_min: f64,
     comm_share: f64,
+    t0: Instant,
 ) -> Result<ControllerRun> {
-    let t0 = Instant::now();
-    let routes = route_plans(burst)?;
-
-    let ff_idx = place_first_fit(fleet, k)?;
-    let health_idx = place_min_waste(fleet, k, ckpt_min, DEFAULT_RESTART_MIN)?;
-
-    let first_fit_placement = evaluate_placement(
-        fleet,
-        &ff_idx,
-        "first_fit",
-        "Health-blind first-fit",
-        DEFAULT_HOURS,
-        ckpt_min,
-        DEFAULT_RESTART_MIN,
-    )?;
-    let health_placement = evaluate_placement(
-        fleet,
-        &health_idx,
-        "health",
-        "SoH-aware waste-minimizing placement",
-        DEFAULT_HOURS,
-        ckpt_min,
-        DEFAULT_RESTART_MIN,
-    )?;
-
     let specs = [
         (
             "static",
@@ -264,22 +239,164 @@ pub fn run_controller(
     })
 }
 
+/// Runs the CoreWeir route + placement + safety twin controller on `graph` for a `k`-GPU job.
+#[allow(clippy::too_many_arguments)]
+pub fn run_controller(
+    graph: &Graph,
+    source: usize,
+    target: usize,
+    demand_gbps: f64,
+    fleet: &[GpuRecord],
+    burst: bool,
+    offline: bool,
+    k: usize,
+    crash_limit: f64,
+    ckpt_min: f64,
+    comm_share: f64,
+) -> Result<ControllerRun> {
+    let t0 = Instant::now();
+    let routes = route_plans_for_graph(graph, source, target, demand_gbps)?;
+
+    let ff_idx = place_first_fit(fleet, k)?;
+    let health_idx = place_min_waste(fleet, k, ckpt_min, DEFAULT_RESTART_MIN)?;
+
+    let first_fit_placement = evaluate_placement(
+        fleet,
+        &ff_idx,
+        "first_fit",
+        "Health-blind first-fit",
+        DEFAULT_HOURS,
+        ckpt_min,
+        DEFAULT_RESTART_MIN,
+    )?;
+    let health_placement = evaluate_placement(
+        fleet,
+        &health_idx,
+        "health",
+        "SoH-aware waste-minimizing placement",
+        DEFAULT_HOURS,
+        ckpt_min,
+        DEFAULT_RESTART_MIN,
+    )?;
+
+    evaluate_controller_plans(
+        routes,
+        first_fit_placement,
+        health_placement,
+        burst,
+        offline,
+        crash_limit,
+        comm_share,
+        t0,
+    )
+}
+
+/// Runs the CoreWeir fabric routing + safety twin controller on an OS-only host (`gpu_count == 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_fabric_only_controller(
+    graph: &Graph,
+    source: usize,
+    target: usize,
+    demand_gbps: f64,
+    burst: bool,
+    offline: bool,
+    crash_limit: f64,
+    comm_share: f64,
+) -> Result<ControllerRun> {
+    let t0 = Instant::now();
+    let routes = route_plans_for_graph(graph, source, target, demand_gbps)?;
+    let empty_place = |id: &str, label: &str| PlacementPlan {
+        plan_id: id.to_string(),
+        label: label.to_string(),
+        gpu_idx: Vec::new(),
+        min_soh: 100.0,
+        n_below_soh: 0,
+        crash_prob: 0.0,
+        expected_crashes: 0.0,
+        lost_gpu_h: 0.0,
+        straggler_slowdown: 1.0,
+        rollback_share: 0.0,
+        straggler_share: 0.0,
+        additive_wasted_share: 0.0,
+        wasted_share: 0.0,
+        effective_time_loss: 0.0,
+    };
+
+    evaluate_controller_plans(
+        routes,
+        empty_place("os_only", "No local GPU telemetry (OS fabric only)"),
+        empty_place("os_only", "No local GPU telemetry (OS fabric only)"),
+        burst,
+        offline,
+        crash_limit,
+        comm_share,
+        t0,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::routing::COMM_SHARE;
-    use crate::soh::{build_default_fleet, fit_default_risk_model};
+    use crate::soh::{throttle_slowdown, GpuFeatures};
+
+    fn fixture_gpu(gpu_id: usize, p7: f64, headroom_c: f64) -> GpuRecord {
+        GpuRecord {
+            gpu_id,
+            device_index: gpu_id as u32,
+            pci_bus_id: format!("00000000:{:02x}:00.0", gpu_id + 1),
+            node: gpu_id / 8,
+            slot: gpu_id % 8,
+            name: format!("Fixture-GPU-{gpu_id}"),
+            soh_source: "caller_provided",
+            features: GpuFeatures {
+                thermal_margin_norm: headroom_c / 30.0,
+                util_load: 0.5,
+                ecc_or_replay_log: 0.0,
+                throttle_events: 0.0,
+                clock_health_ratio: 1.0,
+            },
+            p7,
+            soh: 100.0 * (1.0 - p7),
+            slowdown: throttle_slowdown(headroom_c),
+        }
+    }
+
+    fn test_fabric() -> Graph {
+        let mut g = Graph::new();
+        g.add_edge_by_name("GPU-Pod-A", "Leaf-01", 240.0, 0.4).unwrap();
+        g.add_edge_by_name("GPU-Pod-A", "Leaf-02", 200.0, 0.5).unwrap();
+        g.add_edge_by_name("Leaf-01", "Opt-800G-Pri", 110.0, 1.8).unwrap();
+        g.add_edge_by_name("Leaf-01", "Spine-SRLinux", 140.0, 2.4).unwrap();
+        g.add_edge_by_name("Leaf-02", "Spine-SRLinux", 160.0, 2.2).unwrap();
+        g.add_edge_by_name("Leaf-02", "Opt-800G-Prot", 160.0, 2.9).unwrap();
+        g.add_edge_by_name("Opt-800G-Pri", "GPU-Pod-B", 110.0, 1.2).unwrap();
+        g.add_edge_by_name("Spine-SRLinux", "GPU-Pod-B", 150.0, 1.9).unwrap();
+        g.add_edge_by_name("Opt-800G-Prot", "GPU-Pod-B", 160.0, 2.1).unwrap();
+        g
+    }
 
     #[test]
     fn controller_online_and_offline_selection() {
-        let risk = fit_default_risk_model().unwrap();
-        let fleet = build_default_fleet(&risk).unwrap();
+        let g = test_fabric();
+        let (src, dst) = g.default_endpoints().unwrap();
+        let fleet: Vec<GpuRecord> = (0..16)
+            .map(|i| {
+                if i < 4 {
+                    fixture_gpu(i, 0.25, 0.5)
+                } else {
+                    fixture_gpu(i, 0.004, 22.0)
+                }
+            })
+            .collect();
 
-        let online = run_controller(&fleet, true, false, 64, 0.35, 60.0, COMM_SHARE).unwrap();
+        let online = run_controller(&g, src, dst, 155.0, &fleet, true, false, 8, 0.35, 60.0, COMM_SHARE)
+            .unwrap();
         assert_eq!(online.selected.plan_id, "coreweir");
         assert!(online.selected.wasted_share < 0.02);
 
-        let offline = run_controller(&fleet, true, true, 64, 0.35, 60.0, COMM_SHARE).unwrap();
+        let offline = run_controller(&g, src, dst, 155.0, &fleet, true, true, 8, 0.35, 60.0, COMM_SHARE)
+            .unwrap();
         assert_eq!(offline.selected.plan_id, "offline");
         assert!(!offline.selected.needs_controller);
     }

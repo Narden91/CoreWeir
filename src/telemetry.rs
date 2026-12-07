@@ -7,10 +7,9 @@
 //! - [`AmdSysfsTelemetryProvider`]: Linux AMDGPU sysfs (`/sys/class/drm/card*/device`)
 //!   reader preferring junction temperature (`temp2_input`/`temp2_crit` with `temp1` fallback)
 //!   and `power1_average`/`power1_input` fallback.
-//! - [`SimulatedTelemetryProvider`]: deterministic thread-safe multi-GPU provider for
-//!   CI and hierarchical cluster testing (explicitly tagged `is_simulated() == true`).
-//! - [`discover_telemetry`]: ordered discovery (NVML -> AMDGPU sysfs -> opt-in simulated),
-//!   preserving underlying error diagnostics if no live backend is available.
+//! - [`discover_telemetry`]: ordered live hardware discovery (NVML -> AMDGPU sysfs),
+//!   returning `Err(CoreWeirError::TelemetryUnavailable)` with underlying diagnostics if no
+//!   live provider is found.
 //! - [`GenericPowerSampler`]: `Condvar`-driven dual energy sampler over any
 //!   `Arc<dyn TelemetryProvider>` with honest provider-labeled energy sources and
 //!   zero-power window rejection.
@@ -19,25 +18,28 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::backend::{DeviceCapabilities, GpuPartitionBackend, GpuVendor, SimulatedGpuBackend};
+use crate::backend::DeviceCapabilities;
+#[cfg(any(feature = "nvml", target_os = "linux", test))]
+use crate::backend::GpuVendor;
 use crate::error::{CoreWeirError, Result};
+#[cfg(all(feature = "nvml", any(feature = "cuda", feature = "driver")))]
+use crate::nvml::normalize_pci_bus_id;
 use crate::nvml::{
-    compute_energy_window_with_source, decode_throttle_reasons, EnergyWindow, GpuSnapshot,
-    THERMAL_THROTTLE_MASK,
+    compute_energy_window_with_bounds, EnergyWindow, GpuSnapshot,
 };
 
-/// Thread-safe telemetry and power-control interface across GPU vendors.
+/// Thread-safe telemetry and power-control interface across physical GPU vendors.
 pub trait TelemetryProvider: Send + Sync {
-    /// Short identifier for the telemetry backend (`"nvml"`, `"amdgpu_sysfs"`, `"simulated"`).
+    /// Short identifier for the telemetry backend (`"nvml"`, `"amdgpu_sysfs"`).
     fn backend_name(&self) -> &'static str;
 
     /// Number of GPUs visible through this provider.
     fn device_count(&self) -> u32;
 
-    /// Hardware or simulated capability descriptor for `device_index`.
+    /// Hardware capability descriptor for `device_index`.
     fn device_capabilities(&self, device_index: u32) -> Result<DeviceCapabilities>;
 
-    /// Captures a live or simulated [`GpuSnapshot`] for `device_index`.
+    /// Captures a live [`GpuSnapshot`] for `device_index`.
     fn snapshot(&self, device_index: u32) -> Result<GpuSnapshot>;
 
     /// Reads the cumulative hardware energy counter in millijoules (`None` if unsupported).
@@ -45,41 +47,15 @@ pub trait TelemetryProvider: Send + Sync {
         Ok(self.snapshot(device_index)?.energy_mj)
     }
 
+    /// Supported `(min_w, max_w)` power management limit bounds in Watts (`None` if unsupported).
+    fn power_limit_bounds_w(&self, _device_index: u32) -> Result<Option<(f64, f64)>> {
+        Ok(None)
+    }
+
     /// Attempts to set the power management cap in Watts (`Ok(false)` if unsupported/unprivileged).
     fn set_power_limit_w(&self, _device_index: u32, _watts: f64) -> Result<bool> {
         Ok(false)
     }
-
-    /// Returns `true` iff this provider emits simulated telemetry rather than physical sensor readings.
-    fn is_simulated(&self) -> bool {
-        false
-    }
-}
-
-/// Normalizes a PCI bus ID (`"0000:01:00.0"` or `"00000000:01:00.0"`, any case) to
-/// canonical lowercase 8-hex-digit domain form `"dddddddd:bb:dd.f"`.
-#[cfg(any(all(feature = "cuda", feature = "nvml"), test))]
-fn normalize_pci_bus_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut parts = trimmed.split(':');
-    let domain_str = parts.next()?;
-    let bus_str = parts.next()?;
-    let dev_func_str = parts.next()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    let (dev_str, func_str) = match dev_func_str.split_once('.') {
-        Some((d, f)) => (d, f),
-        None => (dev_func_str, "0"),
-    };
-    let domain = u32::from_str_radix(domain_str, 16).ok()?;
-    let bus = u32::from_str_radix(bus_str, 16).ok()?;
-    let dev = u32::from_str_radix(dev_str, 16).ok()?;
-    let func = u32::from_str_radix(func_str, 16).ok()?;
-    Some(format!("{domain:08x}:{bus:02x}:{dev:02x}.{func:x}"))
 }
 
 /// Live NVIDIA multi-GPU telemetry provider backed by [`crate::nvml::NvmlMonitor`].
@@ -94,8 +70,9 @@ impl NvmlTelemetryProvider {
     /// Discovers and opens NVML handles for every reachable NVIDIA GPU (`0..device_count`).
     ///
     /// If one GPU handle fails to open, skips that GPU and continues opening remaining GPUs.
-    /// When compiled with `feature = "cuda"`, attaches CUDA SM/Green-Context metadata strictly
-    /// by matching normalized PCI bus IDs rather than assuming CUDA ordinal == NVML index.
+    /// When compiled with `feature = "cuda"` or `feature = "driver"`, attaches CUDA SM and
+    /// Green-Context metadata strictly by matching normalized PCI bus IDs rather than assuming
+    /// CUDA ordinal == NVML index.
     pub fn discover() -> Result<Self> {
         let count = crate::nvml::NvmlMonitor::device_count()?;
         if count == 0 {
@@ -119,6 +96,24 @@ impl NvmlTelemetryProvider {
             map
         };
 
+        #[cfg(all(not(feature = "cuda"), feature = "driver"))]
+        let cuda_by_pci: std::collections::HashMap<String, crate::silicon::CudaDeviceMeta> = {
+            let mut map = std::collections::HashMap::new();
+            if let Ok(drv) = crate::cuda_driver::CudaDriver::load() {
+                if let Ok(cuda_count) = drv.device_count() {
+                    for cuda_idx in 0..cuda_count {
+                        if let Ok(ctx) = drv.open_context(cuda_idx) {
+                            let meta = ctx.meta().clone();
+                            if let Some(norm) = normalize_pci_bus_id(&meta.pci_bus_id) {
+                                map.insert(norm, meta);
+                            }
+                        }
+                    }
+                }
+            }
+            map
+        };
+
         let mut monitors = Vec::with_capacity(count as usize);
         let mut capabilities = Vec::with_capacity(count as usize);
         let mut skipped_errors = Vec::new();
@@ -132,7 +127,9 @@ impl NvmlTelemetryProvider {
                 }
             };
             let pci_bus_id = mon.pci_bus_id();
-            #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+            let power_bounds_w = mon.power_limit_bounds_w().ok().flatten();
+            let power_default_limit_w = mon.power_default_limit_w();
+            #[cfg_attr(not(any(feature = "cuda", feature = "driver")), allow(unused_mut))]
             let mut cap = DeviceCapabilities {
                 device_index: monitors.len() as u32,
                 name: mon
@@ -148,12 +145,13 @@ impl NvmlTelemetryProvider {
                 pci_bus_id: pci_bus_id.clone(),
                 partition_capability: crate::backend::PartitionCapability::None,
                 supports_balanced_wq: false,
-                supports_power_cap: mon.power_limit_bounds_w().is_some(),
+                supports_power_cap: mon.supports_power_cap(),
                 supports_hw_energy: mon.read_energy_mj().ok().flatten().is_some(),
-                is_simulated: false,
+                power_bounds_w,
+                power_default_limit_w,
             };
 
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "driver"))]
             if let Some(norm_pci) = pci_bus_id.as_deref().and_then(normalize_pci_bus_id) {
                 if let Some(meta) = cuda_by_pci.get(&norm_pci) {
                     cap.name = meta.sm_info.device_name.clone();
@@ -237,12 +235,12 @@ impl TelemetryProvider for NvmlTelemetryProvider {
         self.monitor(device_index)?.read_energy_mj()
     }
 
-    fn set_power_limit_w(&self, device_index: u32, watts: f64) -> Result<bool> {
-        self.monitor(device_index)?.set_power_limit_w(watts)
+    fn power_limit_bounds_w(&self, device_index: u32) -> Result<Option<(f64, f64)>> {
+        self.monitor(device_index)?.power_limit_bounds_w()
     }
 
-    fn is_simulated(&self) -> bool {
-        false
+    fn set_power_limit_w(&self, device_index: u32, watts: f64) -> Result<bool> {
+        self.monitor(device_index)?.set_power_limit_w(watts)
     }
 }
 
@@ -264,7 +262,7 @@ pub struct AmdSysfsTelemetryProvider {
 impl AmdSysfsTelemetryProvider {
     /// Scans `/sys/class/drm/card*/device` on Linux for AMD GPUs (`vendor == 0x1002`).
     ///
-    /// Returns `Err(CoreWeirError::Backend)` on non-Linux operating systems or when
+    /// Returns `Err(CoreWeirError::TelemetryUnavailable)` on non-Linux operating systems or when
     /// no AMD DRM devices are present.
     #[cfg(target_os = "linux")]
     pub fn discover() -> Result<Self> {
@@ -273,7 +271,7 @@ impl AmdSysfsTelemetryProvider {
 
         let drm_root = Path::new("/sys/class/drm");
         let entries = fs::read_dir(drm_root).map_err(|err| {
-            CoreWeirError::Backend(format!("Failed to scan /sys/class/drm: {err}"))
+            CoreWeirError::TelemetryUnavailable(format!("Failed to scan /sys/class/drm: {err}"))
         })?;
 
         let mut card_dirs: Vec<std::path::PathBuf> = entries
@@ -319,6 +317,25 @@ impl AmdSysfsTelemetryProvider {
                     format!("AMD GPU ({dev_id})")
                 });
 
+            let (power_bounds_w, power_default_limit_w) = if let Some(hwmon) = &hwmon_dir {
+                let min_w = fs::read_to_string(hwmon.join("power1_cap_min"))
+                    .ok()
+                    .and_then(|s| parse_amd_microwatts_to_w(&s));
+                let max_w = fs::read_to_string(hwmon.join("power1_cap_max"))
+                    .ok()
+                    .and_then(|s| parse_amd_microwatts_to_w(&s));
+                let def_w = fs::read_to_string(hwmon.join("power1_cap_default"))
+                    .ok()
+                    .and_then(|s| parse_amd_microwatts_to_w(&s));
+                let bounds = match (min_w, max_w) {
+                    (Some(lo), Some(hi)) if hi >= lo && hi > 0.0 => Some((lo, hi)),
+                    _ => None,
+                };
+                (bounds, def_w)
+            } else {
+                (None, None)
+            };
+
             let idx = cards.len() as u32;
             let caps = DeviceCapabilities {
                 device_index: idx,
@@ -335,7 +352,8 @@ impl AmdSysfsTelemetryProvider {
                 supports_balanced_wq: false,
                 supports_power_cap: false,
                 supports_hw_energy: false,
-                is_simulated: false,
+                power_bounds_w,
+                power_default_limit_w,
             };
             cards.push(AmdCardEntry {
                 device_dir,
@@ -345,7 +363,7 @@ impl AmdSysfsTelemetryProvider {
         }
 
         if cards.is_empty() {
-            return Err(CoreWeirError::Backend(
+            return Err(CoreWeirError::TelemetryUnavailable(
                 "No AMD GPU devices (vendor 0x1002) found under /sys/class/drm".to_string(),
             ));
         }
@@ -355,10 +373,10 @@ impl AmdSysfsTelemetryProvider {
         })
     }
 
-    /// Always returns `Err(CoreWeirError::Backend)` on non-Linux platforms.
+    /// Always returns `Err(CoreWeirError::TelemetryUnavailable)` on non-Linux platforms.
     #[cfg(not(target_os = "linux"))]
     pub fn discover() -> Result<Self> {
-        Err(CoreWeirError::Backend(
+        Err(CoreWeirError::TelemetryUnavailable(
             "AMDGPU sysfs telemetry is only available on Linux".to_string(),
         ))
     }
@@ -401,25 +419,22 @@ fn parse_amd_microwatts_to_w(raw: &str) -> Option<f64> {
 }
 
 /// Selects AMD junction temperature (`temp2_input`/`temp2_crit`) first, falling back to
-/// edge temperature (`temp1_input`/`temp1_crit`), and defaulting slowdown only if no `*_crit`
-/// threshold is exposed.
+/// edge temperature (`temp1_input`/`temp1_crit`), returning `None` for `temp_slowdown_c`
+/// when no valid `*_crit` threshold is exposed.
 #[cfg(any(target_os = "linux", test))]
 fn select_amd_temp_and_slowdown(
     temp2_input: Option<u32>,
     temp2_crit: Option<u32>,
     temp1_input: Option<u32>,
     temp1_crit: Option<u32>,
-) -> (Option<u32>, u32) {
+) -> (Option<u32>, Option<u32>) {
     if let Some(t2) = temp2_input {
         let crit = temp2_crit
-            .filter(|&c| (50..=130).contains(&c))
-            .or_else(|| temp1_crit.filter(|&c| (50..=130).contains(&c)))
-            .unwrap_or(105);
+            .filter(|&c| (40..=135).contains(&c))
+            .or_else(|| temp1_crit.filter(|&c| (40..=135).contains(&c)));
         return (Some(t2), crit);
     }
-    let crit = temp1_crit
-        .filter(|&c| (50..=130).contains(&c))
-        .unwrap_or(95);
+    let crit = temp1_crit.filter(|&c| (40..=135).contains(&c));
     (temp1_input, crit)
 }
 
@@ -468,9 +483,22 @@ impl TelemetryProvider for AmdSysfsTelemetryProvider {
 
     #[cfg(not(target_os = "linux"))]
     fn device_capabilities(&self, _device_index: u32) -> Result<DeviceCapabilities> {
-        Err(CoreWeirError::Backend(
+        Err(CoreWeirError::TelemetryUnavailable(
             "AMDGPU sysfs telemetry is only available on Linux".to_string(),
         ))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn power_limit_bounds_w(&self, device_index: u32) -> Result<Option<(f64, f64)>> {
+        self.cards
+            .get(device_index as usize)
+            .map(|c| c.caps.power_bounds_w)
+            .ok_or_else(|| {
+                CoreWeirError::Backend(format!(
+                    "AMDGPU device_index {device_index} out of bounds (count={})",
+                    self.cards.len()
+                ))
+            })
     }
 
     #[cfg(target_os = "linux")]
@@ -492,6 +520,17 @@ impl TelemetryProvider for AmdSysfsTelemetryProvider {
             .ok()
             .and_then(|s| parse_sysfs_u64(&s))
             .map(|v| v.min(100) as u32);
+        let mem_used_bytes = fs::read_to_string(card.device_dir.join("mem_info_vram_used"))
+            .ok()
+            .and_then(|s| parse_sysfs_u64(&s));
+        let mem_free_bytes = mem_used_bytes.and_then(|used| {
+            let total = card.caps.total_memory_bytes;
+            if total >= used && total > 0 {
+                Some(total - used)
+            } else {
+                None
+            }
+        });
 
         let (temp_c, temp_slowdown_c, power_w, power_limit_w) = if let Some(hwmon) = &card.hwmon_dir
         {
@@ -522,223 +561,40 @@ impl TelemetryProvider for AmdSysfsTelemetryProvider {
                 .and_then(|s| parse_amd_microwatts_to_w(&s));
             (temp_sel, slowdown_sel, p, cap)
         } else {
-            (None, 95, None, None)
+            (None, None, None, None)
         };
 
         Ok(GpuSnapshot {
             timestamp_s: self.origin.elapsed().as_secs_f64(),
             power_w,
             power_limit_w,
+            power_default_limit_w: card.caps.power_default_limit_w,
             temp_c,
             temp_slowdown_c,
-            sm_clock_mhz: None,
-            mem_clock_mhz: None,
             gpu_util_pct,
             mem_util_pct,
-            throttle_mask: None,
-            throttle_labels: Vec::new(),
-            energy_mj: None,
+            mem_used_bytes,
+            mem_free_bytes,
+            ..GpuSnapshot::default()
         })
     }
 
     #[cfg(not(target_os = "linux"))]
     fn snapshot(&self, _device_index: u32) -> Result<GpuSnapshot> {
-        Err(CoreWeirError::Backend(
+        Err(CoreWeirError::TelemetryUnavailable(
             "AMDGPU sysfs telemetry is only available on Linux".to_string(),
         ))
     }
-
-    fn is_simulated(&self) -> bool {
-        false
-    }
 }
 
-struct SimTelemetrySlot {
-    caps: DeviceCapabilities,
-    snapshot: GpuSnapshot,
-    last_sample_s: f64,
-}
-
-/// Thread-safe deterministic multi-GPU telemetry provider for CI and cluster simulation.
-///
-/// Explicitly reports `is_simulated() == true` and enforces `vendor == GpuVendor::Simulated`
-/// on every reported [`DeviceCapabilities`].
-pub struct SimulatedTelemetryProvider {
-    slots: Mutex<Vec<SimTelemetrySlot>>,
-    origin: Instant,
-}
-
-impl SimulatedTelemetryProvider {
-    /// Constructs a simulated telemetry provider from `caps` (enforcing `is_simulated = true`).
-    pub fn new(caps: Vec<DeviceCapabilities>) -> Self {
-        let slots = caps
-            .into_iter()
-            .enumerate()
-            .map(|(i, mut c)| {
-                c.device_index = i as u32;
-                c.vendor = GpuVendor::Simulated;
-                c.is_simulated = true;
-                let snapshot = GpuSnapshot {
-                    timestamp_s: 0.0,
-                    power_w: Some(48.0),
-                    power_limit_w: Some(150.0),
-                    temp_c: Some(54),
-                    temp_slowdown_c: 87,
-                    sm_clock_mhz: Some(1860),
-                    mem_clock_mhz: Some(14001),
-                    gpu_util_pct: Some(28),
-                    mem_util_pct: Some(18),
-                    throttle_mask: Some(0),
-                    throttle_labels: Vec::new(),
-                    energy_mj: Some(0),
-                };
-                SimTelemetrySlot {
-                    caps: c,
-                    snapshot,
-                    last_sample_s: 0.0,
-                }
-            })
-            .collect();
-        Self {
-            slots: Mutex::new(slots),
-            origin: Instant::now(),
-        }
-    }
-
-    /// Convenience constructor creating `num_gpus` simulated RTX 5080-like telemetry devices.
-    pub fn rtx5080_cluster(num_gpus: u32) -> Self {
-        let count = num_gpus.max(1);
-        let caps = (0..count)
-            .map(|idx| {
-                SimulatedGpuBackend::rtx5080_like(idx, &[8, 16, 24])
-                    .capabilities()
-                    .clone()
-            })
-            .collect();
-        Self::new(caps)
-    }
-
-    /// Replaces the stored telemetry snapshot for `device_index`.
-    pub fn update_snapshot(&self, device_index: u32, snapshot: GpuSnapshot) -> Result<()> {
-        let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        let len = guard.len();
-        let slot = guard.get_mut(device_index as usize).ok_or_else(|| {
-            CoreWeirError::Backend(format!(
-                "Simulated device_index {device_index} out of bounds (count={len})"
-            ))
-        })?;
-        slot.snapshot = snapshot;
-        slot.last_sample_s = self.origin.elapsed().as_secs_f64();
-        Ok(())
-    }
-
-    /// Injects a thermal spike (and optional thermal throttle bitmask) on `device_index`.
-    pub fn inject_thermal_spike(
-        &self,
-        device_index: u32,
-        temp_c: u32,
-        throttled: bool,
-    ) -> Result<()> {
-        let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        let len = guard.len();
-        let slot = guard.get_mut(device_index as usize).ok_or_else(|| {
-            CoreWeirError::Backend(format!(
-                "Simulated device_index {device_index} out of bounds (count={len})"
-            ))
-        })?;
-        slot.snapshot.temp_c = Some(temp_c);
-        let mut mask = slot.snapshot.throttle_mask.unwrap_or(0);
-        if throttled {
-            mask |= THERMAL_THROTTLE_MASK;
-        } else {
-            mask &= !THERMAL_THROTTLE_MASK;
-        }
-        slot.snapshot.throttle_mask = Some(mask);
-        slot.snapshot.throttle_labels = decode_throttle_reasons(mask);
-        Ok(())
-    }
-}
-
-impl TelemetryProvider for SimulatedTelemetryProvider {
-    fn backend_name(&self) -> &'static str {
-        "simulated"
-    }
-
-    fn device_count(&self) -> u32 {
-        self.slots.lock().unwrap_or_else(|e| e.into_inner()).len() as u32
-    }
-
-    fn device_capabilities(&self, device_index: u32) -> Result<DeviceCapabilities> {
-        let guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .get(device_index as usize)
-            .map(|s| s.caps.clone())
-            .ok_or_else(|| {
-                CoreWeirError::Backend(format!(
-                    "Simulated device_index {device_index} out of bounds (count={})",
-                    guard.len()
-                ))
-            })
-    }
-
-    fn snapshot(&self, device_index: u32) -> Result<GpuSnapshot> {
-        let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        let len = guard.len();
-        let slot = guard.get_mut(device_index as usize).ok_or_else(|| {
-            CoreWeirError::Backend(format!(
-                "Simulated device_index {device_index} out of bounds (count={len})"
-            ))
-        })?;
-
-        let now_s = self.origin.elapsed().as_secs_f64();
-        let dt = (now_s - slot.last_sample_s).max(0.0);
-        if let (Some(pwr), Some(e_mj)) = (slot.snapshot.power_w, slot.snapshot.energy_mj) {
-            let add_mj = (pwr * dt * 1000.0).round().max(0.0) as u64;
-            slot.snapshot.energy_mj = Some(e_mj.wrapping_add(add_mj));
-        }
-        slot.last_sample_s = now_s;
-        let mut snap = slot.snapshot.clone();
-        snap.timestamp_s = now_s;
-        Ok(snap)
-    }
-
-    fn set_power_limit_w(&self, device_index: u32, watts: f64) -> Result<bool> {
-        if !watts.is_finite() || !(40.0..=500.0).contains(&watts) {
-            return Err(CoreWeirError::Backend(format!(
-                "Simulated power limit {watts} W outside valid range [40, 500] W"
-            )));
-        }
-        let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        let len = guard.len();
-        let slot = guard.get_mut(device_index as usize).ok_or_else(|| {
-            CoreWeirError::Backend(format!(
-                "Simulated device_index {device_index} out of bounds (count={len})"
-            ))
-        })?;
-        slot.snapshot.power_limit_w = Some(watts);
-        if let Some(pwr) = slot.snapshot.power_w {
-            if pwr > watts {
-                slot.snapshot.power_w = Some(watts);
-            }
-        }
-        Ok(true)
-    }
-
-    fn is_simulated(&self) -> bool {
-        true
-    }
-}
-
-/// Discovers the best available GPU telemetry provider in priority order:
+/// Discovers the best available live GPU telemetry provider in priority order:
 ///
 /// 1. Live NVIDIA NVML (`#[cfg(feature = "nvml")]`)
 /// 2. Live Linux AMDGPU sysfs (`/sys/class/drm/card*/device`)
-/// 3. [`SimulatedTelemetryProvider`] with `simulated_gpus.max(1)` devices, ONLY when
-///    `allow_simulated_fallback` is `true` (explicitly tagged `is_simulated() == true`).
-pub fn discover_telemetry(
-    allow_simulated_fallback: bool,
-    simulated_gpus: u32,
-) -> Result<Arc<dyn TelemetryProvider>> {
+///
+/// Returns `Err(CoreWeirError::TelemetryUnavailable)` with diagnostics if no live hardware
+/// telemetry provider is present.
+pub fn discover_telemetry() -> Result<Arc<dyn TelemetryProvider>> {
     let mut diagnostics = Vec::new();
 
     #[cfg(feature = "nvml")]
@@ -754,13 +610,8 @@ pub fn discover_telemetry(
         Err(err) => diagnostics.push(format!("amdgpu_sysfs: {err}")),
     }
 
-    if allow_simulated_fallback {
-        let count = simulated_gpus.max(1);
-        return Ok(Arc::new(SimulatedTelemetryProvider::rtx5080_cluster(count)));
-    }
-
-    Err(CoreWeirError::Backend(format!(
-        "No live GPU telemetry provider found ({}); enable simulated fallback explicitly if intended",
+    Err(CoreWeirError::TelemetryUnavailable(format!(
+        "No live GPU telemetry provider found ({})",
         diagnostics.join("; ")
     )))
 }
@@ -792,8 +643,8 @@ impl GenericPowerSampler {
         let interval = Duration::from_millis(interval_ms.max(1));
         let cap = (expected_window_ms / interval_ms.max(1)) as usize + 32;
 
-        let s0 = provider.snapshot(device_index)?;
         let start_instant = Instant::now();
+        let s0 = provider.snapshot(device_index)?;
         let start_energy_mj = s0.energy_mj;
 
         let mut samples = Vec::with_capacity(cap);
@@ -864,7 +715,18 @@ impl GenericPowerSampler {
             cvar.notify_all();
         }
         if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+            if let Err(payload) = handle.join() {
+                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "unknown panic".to_string()
+                };
+                return Err(CoreWeirError::Backend(format!(
+                    "GenericPowerSampler background thread panicked: {msg}"
+                )));
+            }
         }
 
         let s_end = self.provider.snapshot(self.device_index)?;
@@ -876,12 +738,18 @@ impl GenericPowerSampler {
         }
         guard.samples.push(s_end);
 
-        compute_energy_window_with_source(
+        let max_bound_w = self
+            .provider
+            .power_limit_bounds_w(self.device_index)
+            .ok()
+            .flatten()
+            .map(|(_, hi)| hi);
+        compute_energy_window_with_bounds(
             &guard.samples,
             duration_s,
             self.start_energy_mj,
             self.provider.backend_name(),
-            self.provider.is_simulated(),
+            max_bound_w,
         )
     }
 }
@@ -904,6 +772,7 @@ impl Drop for GenericPowerSampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nvml::normalize_pci_bus_id;
 
     fn assert_send_sync<T: Send + Sync>() {}
 
@@ -925,64 +794,8 @@ mod tests {
     }
 
     #[test]
-    fn simulated_telemetry_provider_and_generic_sampler_work() {
-        assert_send_sync::<SimulatedTelemetryProvider>();
-        assert_send_sync::<AmdSysfsTelemetryProvider>();
-
-        let prov = Arc::new(SimulatedTelemetryProvider::rtx5080_cluster(2));
-        assert!(prov.is_simulated());
-        assert_eq!(prov.backend_name(), "simulated");
-        assert_eq!(prov.device_count(), 2);
-
-        let caps0 = prov.device_capabilities(0).unwrap();
-        assert!(caps0.is_simulated);
-        assert_eq!(caps0.vendor, GpuVendor::Simulated);
-        assert!(prov.device_capabilities(2).is_err());
-
-        prov.inject_thermal_spike(1, 88, true).unwrap();
-        let snap1 = prov.snapshot(1).unwrap();
-        assert_eq!(snap1.temp_c, Some(88));
-        assert!(snap1.is_thermal_throttled());
-
-        assert!(prov.set_power_limit_w(0, 110.0).unwrap());
-        assert!(prov.set_power_limit_w(0, 10.0).is_err());
-
-        // Condvar immediate teardown test (< 250ms despite 2000ms interval) + honest simulated label.
-        let sampler = GenericPowerSampler::start(
-            Arc::clone(&prov) as Arc<dyn TelemetryProvider>,
-            0,
-            2000,
-            2000,
-        )
-        .unwrap();
-        std::thread::sleep(Duration::from_millis(25));
-        let t_stop = Instant::now();
-        let win = sampler.stop().unwrap();
-        let stop_ms = t_stop.elapsed().as_secs_f64() * 1000.0;
-        assert!(stop_ms < 250.0, "Condvar stop took {stop_ms:.1} ms");
-        assert!(win.samples >= 2);
-        assert!(win.power_samples >= 2);
-        assert!(win.is_simulated);
-        assert_eq!(win.energy_source, "simulated_trapezoid");
-        assert!(win.trap_energy_j > 0.0);
-
-        // Zero-power snapshots must return Err from GenericPowerSampler::stop().
-        let mut no_power = GpuSnapshot::synthetic(55, 87, 10, 0);
-        no_power.power_w = None;
-        no_power.energy_mj = None;
-        prov.update_snapshot(1, no_power).unwrap();
-        let bad_sampler = GenericPowerSampler::start(
-            Arc::clone(&prov) as Arc<dyn TelemetryProvider>,
-            1,
-            100,
-            50,
-        )
-        .unwrap();
-        assert!(bad_sampler.stop().is_err());
-    }
-
-    #[test]
     fn amd_sysfs_parsers_and_junction_selection_work() {
+        assert_send_sync::<AmdSysfsTelemetryProvider>();
         assert_eq!(parse_amd_millidegrees_to_c("62000\n"), Some(62));
         assert!((parse_amd_microwatts_to_w("125500000\n").unwrap() - 125.5).abs() < 1e-6);
         assert_eq!(
@@ -993,18 +806,42 @@ mod tests {
         // Prefer junction (temp2) + temp2_crit when present.
         assert_eq!(
             select_amd_temp_and_slowdown(Some(84), Some(110), Some(68), Some(95)),
-            (Some(84), 110)
+            (Some(84), Some(110))
         );
         // Fall back to edge (temp1) + temp1_crit when temp2 is absent.
         assert_eq!(
             select_amd_temp_and_slowdown(None, None, Some(68), Some(92)),
-            (Some(68), 92)
+            (Some(68), Some(92))
         );
-        // Default slowdown only when *_crit is absent.
+        // Missing *_crit yields None rather than inventing a magic slowdown threshold.
         assert_eq!(
             select_amd_temp_and_slowdown(Some(80), None, Some(65), None),
-            (Some(80), 105)
+            (Some(80), None)
         );
+    }
+
+    #[test]
+    fn discover_telemetry_never_returns_simulated_and_fails_cleanly_without_hw() {
+        #[cfg(all(not(feature = "nvml"), not(target_os = "linux")))]
+        assert!(matches!(
+            discover_telemetry(),
+            Err(CoreWeirError::TelemetryUnavailable(_))
+        ));
+
+        match discover_telemetry() {
+            Ok(prov) => {
+                assert_ne!(prov.backend_name(), "simulated");
+                assert!(prov.device_count() >= 1);
+                let caps = prov.device_capabilities(0).expect("device 0 capabilities");
+                assert!(matches!(caps.vendor, GpuVendor::Nvidia | GpuVendor::Amd));
+            }
+            Err(err) => {
+                assert!(
+                    matches!(err, CoreWeirError::TelemetryUnavailable(_)),
+                    "expected TelemetryUnavailable, got {err}"
+                );
+            }
+        }
     }
 
     #[cfg(feature = "nvml")]
@@ -1019,28 +856,41 @@ mod tests {
             Err(e) => panic!("live-gpu-tests enabled, NVML device_count failed: {e}"),
         }
 
-        let prov = discover_telemetry(false, 0).expect("live NVML discovery");
+        let prov = discover_telemetry().expect("live NVML discovery");
         assert_eq!(prov.backend_name(), "nvml");
-        assert!(!prov.is_simulated());
         assert!(prov.device_count() >= 1);
 
         let caps = prov.device_capabilities(0).expect("device 0 caps");
         assert_eq!(caps.vendor, GpuVendor::Nvidia);
-        assert!(!caps.is_simulated);
         assert!(caps.total_memory_bytes > 0);
         assert!(caps.pci_bus_id.is_some());
+        #[cfg(any(feature = "cuda", feature = "driver"))]
+        {
+            assert!(
+                caps.total_compute_units > 0,
+                "expected CUDA/driver SM metadata to populate total_compute_units"
+            );
+            assert!(caps.compute_capability.is_some());
+            assert_ne!(
+                caps.partition_capability,
+                crate::backend::PartitionCapability::None
+            );
+        }
 
         let snap = prov.snapshot(0).expect("device 0 snapshot");
         assert!(snap.power_w.is_some());
         assert!(snap.temp_c.is_some());
+        assert!(snap.power_limit_w.is_some());
 
         let sampler = GenericPowerSampler::start(Arc::clone(&prov), 0, 200, 20)
             .expect("start generic sampler on live NVML");
         std::thread::sleep(Duration::from_millis(60));
+        let t_stop = Instant::now();
         let win = sampler.stop().expect("stop generic sampler");
+        let stop_ms = t_stop.elapsed().as_secs_f64() * 1000.0;
+        assert!(stop_ms < 250.0, "Condvar stop took {stop_ms:.1} ms");
         assert!(win.samples >= 2);
         assert!(win.power_samples >= 2);
-        assert!(!win.is_simulated);
         assert_eq!(win.energy_source, "nvml_power_trapezoid");
         assert!(win.mean_power_w > 0.0);
     }

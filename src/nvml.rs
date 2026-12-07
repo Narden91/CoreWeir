@@ -2,8 +2,8 @@
 //! plus zero-dependency telemetry snapshot and energy-window primitives.
 //!
 //! Pure-Rust types ([`GpuSnapshot`], [`EnergyWindow`], [`compute_energy_window`],
-//! [`compute_energy_window_with_source`], [`decode_throttle_reasons`], and throttle
-//! bitmask constants) are always compiled without external dependencies. Live NVML
+//! [`compute_energy_window_with_source`], [`decode_throttle_reasons`], [`normalize_pci_bus_id`],
+//! and throttle bitmask constants) are always compiled without external dependencies. Live NVML
 //! bindings ([`NvmlMonitor`] and [`PowerSampler`]) are enabled via
 //! `#[cfg(feature = "nvml")]`.
 //!
@@ -60,27 +60,112 @@ pub fn decode_throttle_reasons(mask: u64) -> Vec<String> {
         .collect()
 }
 
-/// Instantaneous GPU telemetry sample from NVML, AMDGPU sysfs, or a simulated provider.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Normalizes a PCI bus ID (`"0000:01:00.0"` or `"00000000:01:00.0"`, any case) to
+/// canonical lowercase 8-hex-digit domain form `"dddddddd:bb:dd.f"`.
+pub fn normalize_pci_bus_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split(':');
+    let domain_str = parts.next()?;
+    let bus_str = parts.next()?;
+    let dev_func_str = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let (dev_str, func_str) = match dev_func_str.split_once('.') {
+        Some((d, f)) => (d, f),
+        None => (dev_func_str, "0"),
+    };
+    if [domain_str, bus_str, dev_str, func_str]
+        .iter()
+        .any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    let domain = u32::from_str_radix(domain_str, 16).ok()?;
+    let bus = u32::from_str_radix(bus_str, 16).ok()?;
+    let dev = u32::from_str_radix(dev_str, 16).ok()?;
+    let func = u32::from_str_radix(func_str, 16).ok()?;
+    if bus > 0xff || dev > 0x1f || func > 7 {
+        return None;
+    }
+    Some(format!("{domain:08x}:{bus:02x}:{dev:02x}.{func:x}"))
+}
+
+/// Instantaneous GPU telemetry sample from NVML or AMDGPU sysfs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GpuSnapshot {
-    /// Seconds elapsed since monitor creation (or synthetic origin).
+    /// Seconds elapsed since monitor creation.
     pub timestamp_s: f64,
     /// Instantaneous board power draw in Watts (`None` if unsupported).
     pub power_w: Option<f64>,
-    /// Enforced or management power limit in Watts (`None` if unsupported).
+    /// Active power limit in Watts (management limit, falling back to enforced limit; `None` if unsupported).
     pub power_limit_w: Option<f64>,
+    /// Configured power management limit in Watts (`None` if `[N/A]` / unsupported).
+    #[serde(default)]
+    pub power_management_limit_w: Option<f64>,
+    /// VBIOS default power limit in Watts (`None` if unsupported).
+    #[serde(default)]
+    pub power_default_limit_w: Option<f64>,
     /// Core GPU temperature in degrees Celsius (`None` if unsupported).
     pub temp_c: Option<u32>,
-    /// Thermal slowdown threshold in degrees Celsius.
-    pub temp_slowdown_c: u32,
+    /// Thermal slowdown threshold in degrees Celsius (`None` if unsupported).
+    pub temp_slowdown_c: Option<u32>,
+    /// Thermal shutdown threshold in degrees Celsius (`None` if unsupported).
+    #[serde(default)]
+    pub temp_shutdown_c: Option<u32>,
     /// Current SM / shader clock in MHz (`None` if unsupported).
     pub sm_clock_mhz: Option<u32>,
     /// Current memory clock in MHz (`None` if unsupported).
     pub mem_clock_mhz: Option<u32>,
+    /// Maximum supported SM clock in MHz (`None` if unsupported).
+    #[serde(default)]
+    pub max_sm_clock_mhz: Option<u32>,
+    /// Maximum supported memory clock in MHz (`None` if unsupported).
+    #[serde(default)]
+    pub max_mem_clock_mhz: Option<u32>,
     /// GPU compute utilization percentage (`None` if unsupported).
     pub gpu_util_pct: Option<u32>,
     /// Memory controller utilization percentage (`None` if unsupported).
     pub mem_util_pct: Option<u32>,
+    /// Used VRAM in bytes (`None` if unsupported).
+    #[serde(default)]
+    pub mem_used_bytes: Option<u64>,
+    /// Free VRAM in bytes (`None` if unsupported).
+    #[serde(default)]
+    pub mem_free_bytes: Option<u64>,
+    /// Current NVML performance state (`P0` = `0` .. `P15` = `15`, `None` if unsupported).
+    #[serde(default)]
+    pub pstate: Option<u32>,
+    /// Current PCIe link generation (`None` if unsupported).
+    #[serde(default)]
+    pub pcie_link_gen: Option<u32>,
+    /// Current PCIe link width (`None` if unsupported).
+    #[serde(default)]
+    pub pcie_link_width: Option<u32>,
+    /// PCIe transmit throughput in KiB/s (`None` if unsupported).
+    #[serde(default)]
+    pub pcie_tx_kbps: Option<u32>,
+    /// PCIe receive throughput in KiB/s (`None` if unsupported).
+    #[serde(default)]
+    pub pcie_rx_kbps: Option<u32>,
+    /// Cumulative PCIe replay counter (`None` if unsupported).
+    #[serde(default)]
+    pub pcie_replay_count: Option<u64>,
+    /// Aggregate corrected ECC errors (`None` if unsupported / ECC disabled).
+    #[serde(default)]
+    pub ecc_corrected_total: Option<u64>,
+    /// Aggregate uncorrected ECC errors (`None` if unsupported / ECC disabled).
+    #[serde(default)]
+    pub ecc_uncorrected_total: Option<u64>,
+    /// Cumulative power policy violation duration in nanoseconds (`None` if unsupported).
+    #[serde(default)]
+    pub power_violation_ns: Option<u64>,
+    /// Cumulative thermal policy violation duration in nanoseconds (`None` if unsupported).
+    #[serde(default)]
+    pub thermal_violation_ns: Option<u64>,
     /// Raw clock throttle / event bitmask (`None` if unsupported).
     pub throttle_mask: Option<u64>,
     /// Decoded throttle labels.
@@ -90,33 +175,13 @@ pub struct GpuSnapshot {
 }
 
 impl GpuSnapshot {
-    /// Constructs a deterministic synthetic snapshot for unit tests and offline policy verification.
-    pub fn synthetic(
-        temp_c: u32,
-        temp_slowdown_c: u32,
-        mem_util_pct: u32,
-        throttle_mask: u64,
-    ) -> Self {
-        Self {
-            timestamp_s: 0.0,
-            power_w: Some(50.0),
-            power_limit_w: Some(55.0),
-            temp_c: Some(temp_c),
-            temp_slowdown_c,
-            sm_clock_mhz: Some(1000),
-            mem_clock_mhz: Some(10000),
-            gpu_util_pct: Some(95),
-            mem_util_pct: Some(mem_util_pct),
-            throttle_mask: Some(throttle_mask),
-            throttle_labels: decode_throttle_reasons(throttle_mask),
-            energy_mj: None,
-        }
-    }
-
-    /// Degrees Celsius below the thermal slowdown threshold.
+    /// Degrees Celsius below the thermal slowdown threshold (`None` if either temperature or
+    /// slowdown threshold is unavailable).
     pub fn thermal_headroom_c(&self) -> Option<f64> {
-        self.temp_c
-            .map(|t| f64::from(self.temp_slowdown_c.saturating_sub(t)))
+        match (self.temp_c, self.temp_slowdown_c) {
+            (Some(t), Some(slow)) => Some(f64::from(slow) - f64::from(t)),
+            _ => None,
+        }
     }
 
     /// Returns `true` if either software or hardware thermal slowdown is active.
@@ -131,13 +196,32 @@ impl GpuSnapshot {
             .is_some_and(|m| (m & POWER_THROTTLE_MASK) != 0)
     }
 
-    /// Instantaneous thermal/clock health score in `[0, 100]` (`None` if temperature unavailable).
+    /// Multi-signal hardware health score in `[0, 100]` (`None` if core temperature or power
+    /// sensors are unavailable).
+    ///
+    /// Incorporates thermal margin below slowdown threshold, active thermal/power/hardware
+    /// throttle flags, cumulative power/thermal violation counters, PCIe replay and ECC error
+    /// rates, and active-load SM clock ratio (`sm_clock_mhz / max_sm_clock_mhz`).
     pub fn soh_score(&self) -> Option<f64> {
-        let headroom = self.thermal_headroom_c()?;
-        let headroom_frac = (headroom / 15.0).min(1.0);
-        let mut score = 60.0 + 40.0 * headroom_frac;
+        let temp = self.temp_c?;
+        let _power = self.power_w?;
+
+        let mut score = 100.0;
+
+        // 1. Thermal margin penalty (only when real slowdown threshold is known, else gentle high-temp guard).
+        if let Some(headroom) = self.thermal_headroom_c() {
+            let deficit = (20.0 - headroom).clamp(0.0, 25.0);
+            score -= 35.0 * (deficit / 25.0);
+        } else if temp > 75 {
+            score -= f64::from((temp - 75).min(25)) * 1.2;
+        }
+
+        // 2. Active clock-event throttle penalties.
         if self.is_thermal_throttled() {
             score -= 20.0;
+        }
+        if self.is_power_throttled() {
+            score -= 8.0;
         }
         if self
             .throttle_mask
@@ -145,6 +229,41 @@ impl GpuSnapshot {
         {
             score -= 15.0;
         }
+
+        // 3. Cumulative thermal/power violation durations (in ms).
+        if let Some(p_viol_ns) = self.power_violation_ns.filter(|&v| v > 0) {
+            let ms = (p_viol_ns as f64) / 1_000_000.0;
+            score -= (1.5 * ms.ln_1p()).clamp(0.0, 8.0);
+        }
+        if let Some(t_viol_ns) = self.thermal_violation_ns.filter(|&v| v > 0) {
+            let ms = (t_viol_ns as f64) / 1_000_000.0;
+            score -= (2.5 * ms.ln_1p()).clamp(0.0, 12.0);
+        }
+
+        // 4. PCIe replay & ECC error counters.
+        if let Some(replays) = self.pcie_replay_count.filter(|&v| v > 0) {
+            score -= (4.0 * (replays as f64).ln_1p()).clamp(0.0, 15.0);
+        }
+        if let Some(corr) = self.ecc_corrected_total.filter(|&v| v > 0) {
+            score -= (2.0 * (corr as f64).ln_1p()).clamp(0.0, 10.0);
+        }
+        if let Some(uncorr) = self.ecc_uncorrected_total.filter(|&v| v > 0) {
+            score -= (25.0 * (uncorr as f64).ln_1p()).clamp(0.0, 40.0);
+        }
+
+        // 5. Active-load SM clock degradation (`sm_clock_mhz / max_sm_clock_mhz`).
+        // Guarded by `gpu_util_pct >= 50` so idle P8 clocks never penalize healthy GPUs.
+        if self.gpu_util_pct.unwrap_or(0) >= 50 {
+            if let (Some(sm), Some(max_sm)) = (self.sm_clock_mhz, self.max_sm_clock_mhz) {
+                if max_sm > 0 {
+                    let ratio = (f64::from(sm) / f64::from(max_sm)).clamp(0.0, 1.2);
+                    if ratio < 0.70 {
+                        score -= ((0.70 - ratio) / 0.70 * 20.0).clamp(0.0, 20.0);
+                    }
+                }
+            }
+        }
+
         Some(score.clamp(0.0, 100.0))
     }
 }
@@ -156,7 +275,7 @@ pub struct EnergyWindow {
     pub duration_s: f64,
     /// Selected energy measurement in Joules (`hw_energy_j` when valid and `>= 1.0 s`, else `trap_energy_j`).
     pub energy_j: f64,
-    /// Hardware or simulated counter delta in Joules if valid and plausible.
+    /// Hardware counter delta in Joules if valid and plausible.
     pub hw_energy_j: Option<f64>,
     /// Whether the cumulative energy counter delta passed wraparound and plausibility checks.
     pub hw_energy_valid: bool,
@@ -185,23 +304,13 @@ pub struct EnergyWindow {
     /// Number of snapshots containing a valid `power_w` sensor reading.
     #[serde(default)]
     pub power_samples: usize,
-    /// `true` iff this energy window was derived from simulated telemetry.
-    #[serde(default)]
-    pub is_simulated: bool,
-    /// Honest energy source identifier (e.g. `"nvml_hardware_counter"`,
-    /// `"nvml_power_trapezoid"`, `"amd_sysfs_trapezoid"`, `"simulated_counter"`,
-    /// or `"simulated_trapezoid"`).
+    /// Honest energy source identifier (`"nvml_hardware_counter"`,
+    /// `"nvml_power_trapezoid"`, or `"amd_sysfs_trapezoid"`).
     pub energy_source: String,
 }
 
-fn format_energy_source(source_prefix: &str, is_simulated: bool, use_counter: bool) -> String {
-    if is_simulated || source_prefix == "simulated" {
-        if use_counter {
-            "simulated_counter".to_string()
-        } else {
-            "simulated_trapezoid".to_string()
-        }
-    } else if matches!(source_prefix, "amdgpu_sysfs" | "amd_sysfs") {
+fn format_energy_source(source_prefix: &str, use_counter: bool) -> String {
+    if matches!(source_prefix, "amdgpu_sysfs" | "amd_sysfs") {
         if use_counter {
             "amd_sysfs_counter".to_string()
         } else {
@@ -225,7 +334,7 @@ fn compute_energy_window_inner(
     duration_s: f64,
     start_energy_mj: Option<u64>,
     source_prefix: &str,
-    is_simulated: bool,
+    max_power_bound_w: Option<f64>,
 ) -> EnergyWindow {
     let dur = duration_s.max(1e-6);
     if samples.is_empty() {
@@ -246,8 +355,7 @@ fn compute_energy_window_inner(
             power_throttle_frac: 0.0,
             samples: 0,
             power_samples: 0,
-            is_simulated,
-            energy_source: format_energy_source(source_prefix, is_simulated, false),
+            energy_source: format_energy_source(source_prefix, false),
         };
     }
 
@@ -294,7 +402,8 @@ fn compute_energy_window_inner(
     let max_temp_c = samples.iter().filter_map(|s| s.temp_c).max().unwrap_or(0);
     let max_limit_w = samples
         .iter()
-        .filter_map(|s| s.power_limit_w)
+        .flat_map(|s| [s.power_limit_w, s.power_management_limit_w, s.power_default_limit_w])
+        .flatten()
         .fold(0.0_f64, f64::max);
 
     let mean_temp_c = if temp_w_sum > 0.0 {
@@ -331,17 +440,26 @@ fn compute_energy_window_inner(
         / n_f;
 
     let end_energy_mj = samples.last().and_then(|s| s.energy_mj);
-    let max_plausible_power_w = max_limit_w.max(peak_power_w).max(150.0);
+    let bound_w = max_power_bound_w
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .unwrap_or(0.0);
+    let max_plausible_power_w = bound_w.max(max_limit_w).max(peak_power_w).max(1000.0);
     let plausibility_cap_j = max_plausible_power_w * dur * 2.0;
 
     let (hw_energy_j, hw_energy_valid) = match (start_energy_mj, end_energy_mj) {
         (Some(e0), Some(e1)) => {
             let delta_mj = e1.wrapping_sub(e0);
-            let candidate_j = (delta_mj as f64) / 1000.0;
-            if delta_mj > 0 && candidate_j <= plausibility_cap_j {
-                (Some(candidate_j), true)
-            } else {
+            if delta_mj == 0 {
+                // Zero counter delta (e.g. sub-second window or coarse counter update):
+                // fall back cleanly to trapezoidal integration rather than flagging overflow.
                 (None, false)
+            } else {
+                let candidate_j = (delta_mj as f64) / 1000.0;
+                if candidate_j <= plausibility_cap_j {
+                    (Some(candidate_j), true)
+                } else {
+                    (None, false)
+                }
             }
         }
         _ => (None, false),
@@ -353,7 +471,7 @@ fn compute_energy_window_inner(
     } else {
         trap_j
     };
-    let energy_source = format_energy_source(source_prefix, is_simulated, use_counter);
+    let energy_source = format_energy_source(source_prefix, use_counter);
 
     EnergyWindow {
         duration_s: dur,
@@ -372,7 +490,6 @@ fn compute_energy_window_inner(
         power_throttle_frac,
         samples: samples.len(),
         power_samples,
-        is_simulated,
         energy_source,
     }
 }
@@ -386,7 +503,7 @@ pub fn compute_energy_window(
     duration_s: f64,
     start_energy_mj: Option<u64>,
 ) -> EnergyWindow {
-    compute_energy_window_inner(samples, duration_s, start_energy_mj, "nvml", false)
+    compute_energy_window_inner(samples, duration_s, start_energy_mj, "nvml", None)
 }
 
 /// Computes time-weighted telemetry metrics with honest provider source labeling,
@@ -396,16 +513,27 @@ pub fn compute_energy_window_with_source(
     duration_s: f64,
     start_energy_mj: Option<u64>,
     source_prefix: &str,
-    is_simulated: bool,
+) -> Result<EnergyWindow> {
+    compute_energy_window_with_bounds(samples, duration_s, start_energy_mj, source_prefix, None)
+}
+
+/// Computes time-weighted telemetry metrics using an optional device max power bound (`bounds.1`)
+/// for hardware energy-counter plausibility validation.
+pub fn compute_energy_window_with_bounds(
+    samples: &[GpuSnapshot],
+    duration_s: f64,
+    start_energy_mj: Option<u64>,
+    source_prefix: &str,
+    max_power_bound_w: Option<f64>,
 ) -> Result<EnergyWindow> {
     let win = compute_energy_window_inner(
         samples,
         duration_s,
         start_energy_mj,
         source_prefix,
-        is_simulated,
+        max_power_bound_w,
     );
-    if win.power_samples == 0 && !win.hw_energy_valid {
+    if win.samples == 0 || (win.power_samples == 0 && !win.hw_energy_valid) {
         return Err(CoreWeirError::Backend(format!(
             "No valid power or hardware energy readings collected in window (source={source_prefix}, samples={})",
             win.samples
@@ -438,9 +566,20 @@ mod live {
     const NVML_ERROR_FUNCTION_NOT_FOUND: c_uint = 13;
 
     const NVML_TEMPERATURE_GPU: c_uint = 0;
+    const NVML_TEMPERATURE_THRESHOLD_SHUTDOWN: c_uint = 0;
     const NVML_TEMPERATURE_THRESHOLD_SLOWDOWN: c_uint = 1;
     const NVML_CLOCK_SM: c_uint = 1;
     const NVML_CLOCK_MEM: c_uint = 2;
+
+    const NVML_PCIE_UTIL_TX_BYTES: c_uint = 0;
+    const NVML_PCIE_UTIL_RX_BYTES: c_uint = 1;
+
+    const NVML_MEMORY_ERROR_TYPE_CORRECTED: c_uint = 0;
+    const NVML_MEMORY_ERROR_TYPE_UNCORRECTED: c_uint = 1;
+    const NVML_AGGREGATE_ECC: c_uint = 1;
+
+    const NVML_PERF_POLICY_POWER: c_uint = 0;
+    const NVML_PERF_POLICY_THERMAL: c_uint = 1;
 
     const NVML_DEVICE_PCI_BUS_ID_BUFFER_SIZE: usize = 32;
     const NVML_DEVICE_PCI_BUS_ID_BUFFER_V2_SIZE: usize = 16;
@@ -458,6 +597,13 @@ mod live {
         total: c_ulonglong,
         free: c_ulonglong,
         used: c_ulonglong,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Copy, Clone)]
+    struct NvmlViolationTime {
+        reference_time: c_ulonglong,
+        violation_time: c_ulonglong,
     }
 
     #[repr(C)]
@@ -514,6 +660,14 @@ mod live {
         unsafe extern "C" fn(NvmlDevice, *mut c_ulonglong) -> NvmlReturn;
     type FnDeviceGetTotalEnergy =
         unsafe extern "C" fn(NvmlDevice, *mut c_ulonglong) -> NvmlReturn;
+    type FnDeviceGetPerformanceState = unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> NvmlReturn;
+    type FnDeviceGetUintQuery = unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> NvmlReturn;
+    type FnDeviceGetPcieThroughput =
+        unsafe extern "C" fn(NvmlDevice, c_uint, *mut c_uint) -> NvmlReturn;
+    type FnDeviceGetTotalEccErrors =
+        unsafe extern "C" fn(NvmlDevice, c_uint, c_uint, *mut c_ulonglong) -> NvmlReturn;
+    type FnDeviceGetViolationStatus =
+        unsafe extern "C" fn(NvmlDevice, c_uint, *mut NvmlViolationTime) -> NvmlReturn;
 
     /// Ensures `nvmlShutdown()` runs on every early-return error path after `nvmlInit_v2()`.
     struct NvmlInitGuard {
@@ -545,16 +699,25 @@ mod live {
         get_pci_info: Option<FnDeviceGetPciInfo>,
         get_memory_info: Option<FnDeviceGetMemoryInfo>,
         get_power_usage: FnDeviceGetPowerUsage,
-        get_power_limit: Option<FnDeviceGetPowerLimit>,
+        get_enforced_power_limit: Option<FnDeviceGetPowerLimit>,
         get_management_power_limit: Option<FnDeviceGetPowerLimit>,
+        get_default_power_limit: Option<FnDeviceGetPowerLimit>,
         get_power_limit_constraints: Option<FnDeviceGetPowerLimitConstraints>,
         set_power_limit: Option<FnDeviceSetPowerLimit>,
         get_temperature: FnDeviceGetTemperature,
         get_sm_clock: FnDeviceGetClockInfo,
         get_mem_clock: FnDeviceGetClockInfo,
+        get_max_clock: Option<FnDeviceGetClockInfo>,
         get_util_rates: FnDeviceGetUtilizationRates,
         get_throttle_reasons: Option<FnDeviceGetThrottleReasons>,
         get_total_energy: Option<FnDeviceGetTotalEnergy>,
+        get_performance_state: Option<FnDeviceGetPerformanceState>,
+        get_pcie_link_gen: Option<FnDeviceGetUintQuery>,
+        get_pcie_link_width: Option<FnDeviceGetUintQuery>,
+        get_pcie_throughput: Option<FnDeviceGetPcieThroughput>,
+        get_pcie_replay_counter: Option<FnDeviceGetUintQuery>,
+        get_total_ecc_errors: Option<FnDeviceGetTotalEccErrors>,
+        get_violation_status: Option<FnDeviceGetViolationStatus>,
     }
 
     /// Thread-safe RAII NVML reader for a single NVIDIA GPU via `nvml.dll` or `libnvidia-ml.so.1`.
@@ -566,7 +729,10 @@ mod live {
         syms: NvmlSymbols,
         device: NvmlDevice,
         device_index: u32,
-        temp_slowdown_c: u32,
+        temp_slowdown_c: Option<u32>,
+        temp_shutdown_c: Option<u32>,
+        max_sm_clock_mhz: Option<u32>,
+        max_mem_clock_mhz: Option<u32>,
         origin: Instant,
         original_power_limit_mw: Mutex<Option<c_uint>>,
     }
@@ -726,10 +892,6 @@ mod live {
 
             // SAFETY: Resolving telemetry query symbols from the same loaded `lib`.
             let syms = unsafe {
-                let get_management_power_limit =
-                    load_opt_sym(&lib, b"nvmlDeviceGetPowerManagementLimit\0");
-                let get_power_limit = load_opt_sym(&lib, b"nvmlDeviceGetEnforcedPowerLimit\0")
-                    .or(get_management_power_limit);
                 let get_throttle_reasons = load_opt_sym(
                     &lib,
                     b"nvmlDeviceGetCurrentClocksEventReasons\0",
@@ -746,8 +908,18 @@ mod live {
                     get_pci_info,
                     get_memory_info: load_opt_sym(&lib, b"nvmlDeviceGetMemoryInfo\0"),
                     get_power_usage: load_sym(&lib, b"nvmlDeviceGetPowerUsage\0")?,
-                    get_power_limit,
-                    get_management_power_limit,
+                    get_enforced_power_limit: load_opt_sym(
+                        &lib,
+                        b"nvmlDeviceGetEnforcedPowerLimit\0",
+                    ),
+                    get_management_power_limit: load_opt_sym(
+                        &lib,
+                        b"nvmlDeviceGetPowerManagementLimit\0",
+                    ),
+                    get_default_power_limit: load_opt_sym(
+                        &lib,
+                        b"nvmlDeviceGetPowerManagementDefaultLimit\0",
+                    ),
                     get_power_limit_constraints: load_opt_sym(
                         &lib,
                         b"nvmlDeviceGetPowerManagementLimitConstraints\0",
@@ -756,26 +928,64 @@ mod live {
                     get_temperature: load_sym(&lib, b"nvmlDeviceGetTemperature\0")?,
                     get_sm_clock: load_sym(&lib, b"nvmlDeviceGetClockInfo\0")?,
                     get_mem_clock: load_sym(&lib, b"nvmlDeviceGetClockInfo\0")?,
+                    get_max_clock: load_opt_sym(&lib, b"nvmlDeviceGetMaxClockInfo\0"),
                     get_util_rates: load_sym(&lib, b"nvmlDeviceGetUtilizationRates\0")?,
                     get_throttle_reasons,
                     get_total_energy: load_opt_sym(&lib, b"nvmlDeviceGetTotalEnergyConsumption\0"),
+                    get_performance_state: load_opt_sym(&lib, b"nvmlDeviceGetPerformanceState\0"),
+                    get_pcie_link_gen: load_opt_sym(&lib, b"nvmlDeviceGetCurrPcieLinkGeneration\0"),
+                    get_pcie_link_width: load_opt_sym(&lib, b"nvmlDeviceGetCurrPcieLinkWidth\0"),
+                    get_pcie_throughput: load_opt_sym(&lib, b"nvmlDeviceGetPcieThroughput\0"),
+                    get_pcie_replay_counter: load_opt_sym(
+                        &lib,
+                        b"nvmlDeviceGetPcieReplayCounter\0",
+                    ),
+                    get_total_ecc_errors: load_opt_sym(&lib, b"nvmlDeviceGetTotalEccErrors\0"),
+                    get_violation_status: load_opt_sym(&lib, b"nvmlDeviceGetViolationStatus\0"),
                 }
             };
 
-            let mut temp_slowdown_c = 87u32;
-            // SAFETY: Optional query for GPU slowdown temperature threshold.
+            let mut temp_slowdown_c = None;
+            let mut temp_shutdown_c = None;
+            // SAFETY: Optional queries for GPU slowdown and shutdown temperature thresholds.
             if let Some(get_thresh) = unsafe {
                 load_opt_sym::<FnDeviceGetTemperatureThreshold>(
                     &lib,
                     b"nvmlDeviceGetTemperatureThreshold\0",
                 )
             } {
-                let mut thresh: c_uint = 0;
-                // SAFETY: `device` is valid and `thresh` is writable.
+                let mut slow: c_uint = 0;
+                // SAFETY: `device` is valid and `slow` is writable.
                 let rc_th =
-                    unsafe { get_thresh(device, NVML_TEMPERATURE_THRESHOLD_SLOWDOWN, &mut thresh) };
-                if rc_th == NVML_SUCCESS && (50..=115).contains(&thresh) {
-                    temp_slowdown_c = thresh;
+                    unsafe { get_thresh(device, NVML_TEMPERATURE_THRESHOLD_SLOWDOWN, &mut slow) };
+                if rc_th == NVML_SUCCESS && (40..=125).contains(&slow) {
+                    temp_slowdown_c = Some(slow);
+                }
+                let mut shut: c_uint = 0;
+                // SAFETY: `device` is valid and `shut` is writable.
+                let rc_sh =
+                    unsafe { get_thresh(device, NVML_TEMPERATURE_THRESHOLD_SHUTDOWN, &mut shut) };
+                if rc_sh == NVML_SUCCESS && (40..=135).contains(&shut) {
+                    temp_shutdown_c = Some(shut);
+                }
+            }
+
+            let mut max_sm_clock_mhz = None;
+            let mut max_mem_clock_mhz = None;
+            if let Some(get_max_clk) = syms.get_max_clock {
+                let mut sm_max: c_uint = 0;
+                // SAFETY: `device` is valid and `sm_max` is writable.
+                if unsafe { get_max_clk(device, NVML_CLOCK_SM, &mut sm_max) } == NVML_SUCCESS
+                    && sm_max > 0
+                {
+                    max_sm_clock_mhz = Some(sm_max);
+                }
+                let mut mem_max: c_uint = 0;
+                // SAFETY: `device` is valid and `mem_max` is writable.
+                if unsafe { get_max_clk(device, NVML_CLOCK_MEM, &mut mem_max) } == NVML_SUCCESS
+                    && mem_max > 0
+                {
+                    max_mem_clock_mhz = Some(mem_max);
                 }
             }
 
@@ -787,6 +997,9 @@ mod live {
                 device,
                 device_index,
                 temp_slowdown_c,
+                temp_shutdown_c,
+                max_sm_clock_mhz,
+                max_mem_clock_mhz,
                 origin: Instant::now(),
                 original_power_limit_mw: Mutex::new(None),
             })
@@ -797,14 +1010,68 @@ mod live {
             Self::new(device_index).map(Arc::new)
         }
 
+        /// Opens the NVML monitor matching `cuda_pci_bus_id` via [`normalize_pci_bus_id`].
+        ///
+        /// Falls back to `fallback_index` **only** when `cuda_pci_bus_id.trim().is_empty()`
+        /// on a single-GPU/SoC host (`device_count == 1`). If `cuda_pci_bus_id` is non-empty and
+        /// fails to match any NVML device, or if `cuda_pci_bus_id` is empty on a multi-GPU host,
+        /// returns `Err(CoreWeirError::Nvml)` rather than attaching to the wrong physical GPU.
+        pub fn open_matching_pci(cuda_pci_bus_id: &str, fallback_index: i32) -> Result<Arc<Self>> {
+            let count = Self::device_count()?;
+            if count == 0 {
+                return Err(CoreWeirError::Nvml(
+                    "NVML initialized but reported 0 NVIDIA GPUs".to_string(),
+                ));
+            }
+
+            let trimmed = cuda_pci_bus_id.trim();
+            if trimmed.is_empty() {
+                if count == 1 && fallback_index >= 0 && (fallback_index as u32) < count {
+                    return Self::new_shared(fallback_index as u32);
+                }
+                return Err(CoreWeirError::Nvml(format!(
+                    "Cannot resolve NVML device with empty PCI bus ID (nvml_count={count}, fallback_index={fallback_index})"
+                )));
+            }
+
+            let target = normalize_pci_bus_id(trimmed).ok_or_else(|| {
+                CoreWeirError::Nvml(format!(
+                    "Invalid CUDA PCI bus ID '{cuda_pci_bus_id}' for NVML matching"
+                ))
+            })?;
+
+            for idx in 0..count {
+                if let Ok(mon) = Self::new(idx) {
+                    if mon
+                        .pci_bus_id()
+                        .as_deref()
+                        .and_then(normalize_pci_bus_id)
+                        .as_deref()
+                        == Some(target.as_str())
+                    {
+                        return Ok(Arc::new(mon));
+                    }
+                }
+            }
+
+            Err(CoreWeirError::Nvml(format!(
+                "No NVML GPU matched CUDA PCI bus ID '{cuda_pci_bus_id}' (normalized '{target}') across {count} NVML device(s)"
+            )))
+        }
+
         /// Device index this monitor is bound to.
         pub fn device_index(&self) -> u32 {
             self.device_index
         }
 
-        /// Slowdown temperature threshold in degrees Celsius.
-        pub fn temp_slowdown_c(&self) -> u32 {
+        /// Slowdown temperature threshold in degrees Celsius (`None` if unsupported).
+        pub fn temp_slowdown_c(&self) -> Option<u32> {
             self.temp_slowdown_c
+        }
+
+        /// Shutdown temperature threshold in degrees Celsius (`None` if unsupported).
+        pub fn temp_shutdown_c(&self) -> Option<u32> {
+            self.temp_shutdown_c
         }
 
         /// Product name reported by `nvmlDeviceGetName`, if available.
@@ -866,29 +1133,42 @@ mod live {
             ))
         }
 
-        /// Total device memory in bytes reported by `nvmlDeviceGetMemoryInfo`, if available.
-        pub fn memory_total_bytes(&self) -> Option<u64> {
-            let f = self.syms.get_memory_info?;
+        fn read_memory_info(&self) -> Result<Option<NvmlMemory>> {
+            let Some(f) = self.syms.get_memory_info else {
+                return Ok(None);
+            };
             let mut mem = NvmlMemory::default();
             // SAFETY: `self.device` is valid and `mem` matches `nvmlMemory_t`.
             let rc = unsafe { f(self.device, &mut mem) };
-            if rc == NVML_SUCCESS && mem.total > 0 {
-                Some(mem.total)
-            } else {
-                None
-            }
+            self.classify_field_rc("nvmlDeviceGetMemoryInfo", rc, mem)
         }
 
-        fn read_management_power_limit_mw(&self) -> Option<c_uint> {
-            let f = self.syms.get_management_power_limit?;
+        /// Total device memory in bytes reported by `nvmlDeviceGetMemoryInfo`, if available.
+        pub fn memory_total_bytes(&self) -> Option<u64> {
+            self.read_memory_info()
+                .ok()
+                .flatten()
+                .filter(|m| m.total > 0)
+                .map(|m| m.total)
+        }
+
+        fn read_power_mw_opt(&self, op: &str, sym: Option<FnDeviceGetPowerLimit>) -> Result<Option<c_uint>> {
+            let Some(f) = sym else {
+                return Ok(None);
+            };
             let mut limit_mw: c_uint = 0;
             // SAFETY: `self.device` is valid and `limit_mw` is writable.
             let rc = unsafe { f(self.device, &mut limit_mw) };
-            if rc == NVML_SUCCESS && limit_mw > 0 {
-                Some(limit_mw)
-            } else {
-                None
-            }
+            Ok(self.classify_field_rc(op, rc, limit_mw)?.filter(|&v| v > 0))
+        }
+
+        fn read_management_power_limit_mw(&self) -> Option<c_uint> {
+            self.read_power_mw_opt(
+                "nvmlDeviceGetPowerManagementLimit",
+                self.syms.get_management_power_limit,
+            )
+            .ok()
+            .flatten()
         }
 
         /// Current configured power management limit in Watts from
@@ -898,18 +1178,56 @@ mod live {
                 .map(|mw| f64::from(mw) / 1000.0)
         }
 
+        /// Current enforced power limit in Watts from `nvmlDeviceGetEnforcedPowerLimit`, if available.
+        pub fn enforced_power_limit_w(&self) -> Option<f64> {
+            self.read_power_mw_opt(
+                "nvmlDeviceGetEnforcedPowerLimit",
+                self.syms.get_enforced_power_limit,
+            )
+            .ok()
+            .flatten()
+            .map(|mw| f64::from(mw) / 1000.0)
+        }
+
+        /// VBIOS default power management limit in Watts from
+        /// `nvmlDeviceGetPowerManagementDefaultLimit`, if available.
+        pub fn power_default_limit_w(&self) -> Option<f64> {
+            self.read_power_mw_opt(
+                "nvmlDeviceGetPowerManagementDefaultLimit",
+                self.syms.get_default_power_limit,
+            )
+            .ok()
+            .flatten()
+            .map(|mw| f64::from(mw) / 1000.0)
+        }
+
         /// Supported `(min_w, max_w)` power management limit bounds in Watts, if available.
-        pub fn power_limit_bounds_w(&self) -> Option<(f64, f64)> {
-            let f = self.syms.get_power_limit_constraints?;
+        pub fn power_limit_bounds_w(&self) -> Result<Option<(f64, f64)>> {
+            let Some(f) = self.syms.get_power_limit_constraints else {
+                return Ok(None);
+            };
             let mut min_mw: c_uint = 0;
             let mut max_mw: c_uint = 0;
             // SAFETY: `self.device` is valid and output pointers are writable.
             let rc = unsafe { f(self.device, &mut min_mw, &mut max_mw) };
-            if rc == NVML_SUCCESS && max_mw >= min_mw && max_mw > 0 {
-                Some((f64::from(min_mw) / 1000.0, f64::from(max_mw) / 1000.0))
-            } else {
-                None
+            match self.classify_field_rc(
+                "nvmlDeviceGetPowerManagementLimitConstraints",
+                rc,
+                (min_mw, max_mw),
+            )? {
+                Some((lo, hi)) if hi >= lo && hi > 0 => {
+                    Ok(Some((f64::from(lo) / 1000.0, f64::from(hi) / 1000.0)))
+                }
+                _ => Ok(None),
             }
+        }
+
+        /// Returns `true` iff dynamic NVML power limit setting is supported and has a verified
+        /// management limit restore point.
+        pub fn supports_power_cap(&self) -> bool {
+            self.syms.set_power_limit.is_some()
+                && self.power_limit_bounds_w().ok().flatten().is_some()
+                && self.read_management_power_limit_mw().is_some()
         }
 
         /// Sets the NVML power management limit in Watts after validating hardware bounds.
@@ -926,7 +1244,7 @@ mod live {
                     "Power limit must be finite and positive, got {watts}"
                 )));
             }
-            if let Some((min_w, max_w)) = self.power_limit_bounds_w() {
+            if let Some((min_w, max_w)) = self.power_limit_bounds_w()? {
                 if watts < min_w || watts > max_w {
                     return Err(CoreWeirError::Nvml(format!(
                         "Requested power limit {watts:.2} W outside hardware bounds [{min_w:.2}, {max_w:.2}] W"
@@ -1020,18 +1338,22 @@ mod live {
                 f64::from(pwr_mw) / 1000.0,
             )?;
 
-            let power_limit_w = if let Some(f) = self.syms.get_power_limit {
-                let mut limit_mw: c_uint = 0;
-                // SAFETY: Valid NVML device handle and output pointer.
-                let rc = unsafe { f(self.device, &mut limit_mw) };
-                self.classify_field_rc(
-                    "nvmlDeviceGetPowerLimit",
-                    rc,
-                    f64::from(limit_mw) / 1000.0,
-                )?
-            } else {
-                None
-            };
+            let mgmt_mw = self.read_power_mw_opt(
+                "nvmlDeviceGetPowerManagementLimit",
+                self.syms.get_management_power_limit,
+            )?;
+            let enforced_mw = self.read_power_mw_opt(
+                "nvmlDeviceGetEnforcedPowerLimit",
+                self.syms.get_enforced_power_limit,
+            )?;
+            let default_mw = self.read_power_mw_opt(
+                "nvmlDeviceGetPowerManagementDefaultLimit",
+                self.syms.get_default_power_limit,
+            )?;
+            let power_management_limit_w = mgmt_mw.map(|mw| f64::from(mw) / 1000.0);
+            let power_default_limit_w = default_mw.map(|mw| f64::from(mw) / 1000.0);
+            let power_limit_w = power_management_limit_w
+                .or_else(|| enforced_mw.map(|mw| f64::from(mw) / 1000.0));
 
             let mut temp_raw: c_uint = 0;
             // SAFETY: Valid NVML device handle and output pointer.
@@ -1060,6 +1382,120 @@ mod live {
             let util_opt =
                 self.classify_field_rc("nvmlDeviceGetUtilizationRates", rc_util, util)?;
 
+            let mem_info = self.read_memory_info()?;
+
+            let pstate = if let Some(f) = self.syms.get_performance_state {
+                let mut ps: c_uint = 0;
+                // SAFETY: Valid NVML device handle and output pointer.
+                let rc = unsafe { f(self.device, &mut ps) };
+                self.classify_field_rc("nvmlDeviceGetPerformanceState", rc, ps)?
+            } else {
+                None
+            };
+
+            let pcie_link_gen = if let Some(f) = self.syms.get_pcie_link_gen {
+                let mut gen: c_uint = 0;
+                // SAFETY: Valid NVML device handle and output pointer.
+                let rc = unsafe { f(self.device, &mut gen) };
+                self.classify_field_rc("nvmlDeviceGetCurrPcieLinkGeneration", rc, gen)?
+            } else {
+                None
+            };
+
+            let pcie_link_width = if let Some(f) = self.syms.get_pcie_link_width {
+                let mut width: c_uint = 0;
+                // SAFETY: Valid NVML device handle and output pointer.
+                let rc = unsafe { f(self.device, &mut width) };
+                self.classify_field_rc("nvmlDeviceGetCurrPcieLinkWidth", rc, width)?
+            } else {
+                None
+            };
+
+            let pcie_tx_kbps = if let Some(f) = self.syms.get_pcie_throughput {
+                let mut tx: c_uint = 0;
+                // SAFETY: Valid NVML device handle and output pointer.
+                let rc = unsafe { f(self.device, NVML_PCIE_UTIL_TX_BYTES, &mut tx) };
+                self.classify_field_rc("nvmlDeviceGetPcieThroughput(TX)", rc, tx)?
+            } else {
+                None
+            };
+
+            let pcie_rx_kbps = if let Some(f) = self.syms.get_pcie_throughput {
+                let mut rx: c_uint = 0;
+                // SAFETY: Valid NVML device handle and output pointer.
+                let rc = unsafe { f(self.device, NVML_PCIE_UTIL_RX_BYTES, &mut rx) };
+                self.classify_field_rc("nvmlDeviceGetPcieThroughput(RX)", rc, rx)?
+            } else {
+                None
+            };
+
+            let pcie_replay_count = if let Some(f) = self.syms.get_pcie_replay_counter {
+                let mut replays: c_uint = 0;
+                // SAFETY: Valid NVML device handle and output pointer.
+                let rc = unsafe { f(self.device, &mut replays) };
+                self.classify_field_rc("nvmlDeviceGetPcieReplayCounter", rc, u64::from(replays))?
+            } else {
+                None
+            };
+
+            let ecc_corrected_total = if let Some(f) = self.syms.get_total_ecc_errors {
+                let mut ecc: c_ulonglong = 0;
+                // SAFETY: Valid NVML device handle and output pointer.
+                let rc = unsafe {
+                    f(
+                        self.device,
+                        NVML_MEMORY_ERROR_TYPE_CORRECTED,
+                        NVML_AGGREGATE_ECC,
+                        &mut ecc,
+                    )
+                };
+                self.classify_field_rc("nvmlDeviceGetTotalEccErrors(CORRECTED)", rc, ecc)?
+            } else {
+                None
+            };
+
+            let ecc_uncorrected_total = if let Some(f) = self.syms.get_total_ecc_errors {
+                let mut ecc: c_ulonglong = 0;
+                // SAFETY: Valid NVML device handle and output pointer.
+                let rc = unsafe {
+                    f(
+                        self.device,
+                        NVML_MEMORY_ERROR_TYPE_UNCORRECTED,
+                        NVML_AGGREGATE_ECC,
+                        &mut ecc,
+                    )
+                };
+                self.classify_field_rc("nvmlDeviceGetTotalEccErrors(UNCORRECTED)", rc, ecc)?
+            } else {
+                None
+            };
+
+            let power_violation_ns = if let Some(f) = self.syms.get_violation_status {
+                let mut viol = NvmlViolationTime::default();
+                // SAFETY: Valid NVML device handle and output struct pointer.
+                let rc = unsafe { f(self.device, NVML_PERF_POLICY_POWER, &mut viol) };
+                self.classify_field_rc(
+                    "nvmlDeviceGetViolationStatus(POWER)",
+                    rc,
+                    viol.violation_time,
+                )?
+            } else {
+                None
+            };
+
+            let thermal_violation_ns = if let Some(f) = self.syms.get_violation_status {
+                let mut viol = NvmlViolationTime::default();
+                // SAFETY: Valid NVML device handle and output struct pointer.
+                let rc = unsafe { f(self.device, NVML_PERF_POLICY_THERMAL, &mut viol) };
+                self.classify_field_rc(
+                    "nvmlDeviceGetViolationStatus(THERMAL)",
+                    rc,
+                    viol.violation_time,
+                )?
+            } else {
+                None
+            };
+
             let throttle_mask = if let Some(f) = self.syms.get_throttle_reasons {
                 let mut reasons: c_ulonglong = 0;
                 // SAFETY: Valid NVML device handle and output pointer.
@@ -1082,12 +1518,29 @@ mod live {
                 timestamp_s: self.origin.elapsed().as_secs_f64(),
                 power_w,
                 power_limit_w,
+                power_management_limit_w,
+                power_default_limit_w,
                 temp_c,
                 temp_slowdown_c: self.temp_slowdown_c,
+                temp_shutdown_c: self.temp_shutdown_c,
                 sm_clock_mhz,
                 mem_clock_mhz,
+                max_sm_clock_mhz: self.max_sm_clock_mhz,
+                max_mem_clock_mhz: self.max_mem_clock_mhz,
                 gpu_util_pct: util_opt.map(|u| u.gpu),
                 mem_util_pct: util_opt.map(|u| u.memory),
+                mem_used_bytes: mem_info.map(|m| m.used),
+                mem_free_bytes: mem_info.map(|m| m.free),
+                pstate,
+                pcie_link_gen,
+                pcie_link_width,
+                pcie_tx_kbps,
+                pcie_rx_kbps,
+                pcie_replay_count,
+                ecc_corrected_total,
+                ecc_uncorrected_total,
+                power_violation_ns,
+                thermal_violation_ns,
                 throttle_mask,
                 throttle_labels,
                 energy_mj,
@@ -1155,8 +1608,8 @@ mod live {
             let interval = Duration::from_millis(interval_ms.max(1));
             let cap = (expected_window_ms / interval_ms.max(1)) as usize + 32;
 
-            let s0 = monitor.snapshot()?;
             let start_instant = Instant::now();
+            let s0 = monitor.snapshot()?;
             let start_energy_mj = s0.energy_mj;
 
             let mut samples = Vec::with_capacity(cap);
@@ -1226,7 +1679,18 @@ mod live {
                 cvar.notify_all();
             }
             if let Some(handle) = self.thread.take() {
-                let _ = handle.join();
+                if let Err(payload) = handle.join() {
+                    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                        (*s).to_string()
+                    } else if let Some(s) = payload.downcast_ref::<String>() {
+                        s.clone()
+                    } else {
+                        "unknown panic".to_string()
+                    };
+                    return Err(CoreWeirError::Nvml(format!(
+                        "PowerSampler background thread panicked: {msg}"
+                    )));
+                }
             }
 
             let s_end = self.monitor.snapshot()?;
@@ -1238,12 +1702,18 @@ mod live {
             }
             guard.samples.push(s_end);
 
-            compute_energy_window_with_source(
+            let max_bound_w = self
+                .monitor
+                .power_limit_bounds_w()
+                .ok()
+                .flatten()
+                .map(|(_, hi)| hi);
+            compute_energy_window_with_bounds(
                 &guard.samples,
                 duration_s,
                 self.start_energy_mj,
                 "nvml",
-                false,
+                max_bound_w,
             )
         }
     }
@@ -1271,27 +1741,79 @@ pub use live::{NvmlMonitor, PowerSampler};
 mod tests {
     use super::*;
 
+    fn test_snapshot(temp_c: u32, temp_slowdown_c: Option<u32>, throttle_mask: u64) -> GpuSnapshot {
+        GpuSnapshot {
+            power_w: Some(50.0),
+            power_limit_w: Some(80.0),
+            temp_c: Some(temp_c),
+            temp_slowdown_c,
+            sm_clock_mhz: Some(2100),
+            max_sm_clock_mhz: Some(3000),
+            mem_clock_mhz: Some(14001),
+            gpu_util_pct: Some(90),
+            mem_util_pct: Some(20),
+            throttle_mask: Some(throttle_mask),
+            throttle_labels: decode_throttle_reasons(throttle_mask),
+            ..GpuSnapshot::default()
+        }
+    }
+
     #[test]
-    fn throttle_decode_and_soh_score_work_without_nvml_feature() {
+    fn normalize_pci_bus_id_validates_hex_and_pci_ranges() {
+        assert_eq!(
+            normalize_pci_bus_id("0000:01:00.0"),
+            Some("00000000:01:00.0".to_string())
+        );
+        assert_eq!(
+            normalize_pci_bus_id("00000000:ff:1f.7"),
+            Some("00000000:ff:1f.7".to_string())
+        );
+        assert_eq!(
+            normalize_pci_bus_id("0000:AB:0C"),
+            Some("00000000:ab:0c.0".to_string())
+        );
+
+        // Reject signed/non-hex tokens and out-of-range PCI bus/dev/func numbers.
+        assert_eq!(normalize_pci_bus_id("0000:+1:00.0"), None);
+        assert_eq!(normalize_pci_bus_id("+000:01:00.0"), None);
+        assert_eq!(normalize_pci_bus_id("0000:100:00.0"), None);
+        assert_eq!(normalize_pci_bus_id("0000:01:20.0"), None);
+        assert_eq!(normalize_pci_bus_id("0000:01:00.8"), None);
+        assert_eq!(normalize_pci_bus_id("0000:01:00."), None);
+        assert_eq!(normalize_pci_bus_id(""), None);
+    }
+
+    #[test]
+    fn throttle_decode_headroom_and_soh_score_work_without_nvml_feature() {
         let labels = decode_throttle_reasons(THERMAL_THROTTLE_MASK | POWER_THROTTLE_MASK);
         assert!(labels.contains(&"sw_thermal_slowdown".to_string()));
         assert!(labels.contains(&"hw_thermal_slowdown".to_string()));
         assert!(labels.contains(&"sw_power_cap".to_string()));
         assert!(labels.contains(&"hw_power_brake".to_string()));
 
-        let healthy = GpuSnapshot::synthetic(60, 87, 20, 0);
+        let healthy = test_snapshot(60, Some(87), 0);
         assert_eq!(healthy.thermal_headroom_c(), Some(27.0));
         assert_eq!(healthy.soh_score(), Some(100.0));
         assert!(!healthy.is_thermal_throttled());
 
-        let hot = GpuSnapshot::synthetic(86, 87, 20, THERMAL_THROTTLE_MASK | HW_SLOWDOWN_MASK);
+        // Missing slowdown threshold yields None rather than assuming 87 C.
+        let no_thresh = test_snapshot(60, None, 0);
+        assert_eq!(no_thresh.thermal_headroom_c(), None);
+
+        // Missing core temp or power sensors yields None from soh_score.
+        let mut missing_pwr = healthy.clone();
+        missing_pwr.power_w = None;
+        assert_eq!(missing_pwr.soh_score(), None);
+
+        let mut hot = test_snapshot(86, Some(87), THERMAL_THROTTLE_MASK | HW_SLOWDOWN_MASK);
+        hot.pcie_replay_count = Some(12);
         assert!(hot.is_thermal_throttled());
-        assert!(hot.soh_score().unwrap() < 35.0);
+        assert!(hot.soh_score().unwrap() < 40.0);
     }
 
     #[test]
-    fn energy_window_handles_wraparound_honest_labels_and_rejects_zero_power() {
-        let mut s0 = GpuSnapshot::synthetic(65, 87, 30, 0);
+    fn energy_window_handles_wraparound_zero_delta_bounds_and_rejects_zero_power() {
+        let mut s0 = test_snapshot(65, Some(87), 0);
         s0.timestamp_s = 0.0;
         s0.power_w = Some(100.0);
         s0.power_limit_w = Some(150.0);
@@ -1303,33 +1825,48 @@ mod tests {
 
         let win = compute_energy_window(&[s0.clone(), s1.clone()], 1.5, Some(u64::MAX - 50_000));
         assert!(win.hw_energy_valid);
-        assert!(!win.is_simulated);
         assert_eq!(win.power_samples, 2);
         assert_eq!(win.energy_source, "nvml_hardware_counter");
         assert!((win.energy_j - 150.001).abs() < 0.01);
         assert!((win.trap_energy_j - 150.0).abs() < 1e-6);
 
-        // Simulated and AMD providers must never be mislabeled as NVML.
-        let sim_win = compute_energy_window_with_source(
-            &[s0.clone(), s1.clone()],
-            1.5,
-            Some(u64::MAX - 50_000),
-            "simulated",
-            true,
-        )
-        .unwrap();
-        assert!(sim_win.is_simulated);
-        assert_eq!(sim_win.energy_source, "simulated_counter");
+        // delta_mj == 0 falls back cleanly to trapezoid integration without error.
+        let mut s0_same = s0.clone();
+        s0_same.energy_mj = Some(500_000);
+        let mut s1_same = s1.clone();
+        s1_same.energy_mj = Some(500_000);
+        let zero_delta_win =
+            compute_energy_window_with_source(&[s0_same, s1_same], 1.5, Some(500_000), "nvml")
+                .unwrap();
+        assert!(!zero_delta_win.hw_energy_valid);
+        assert_eq!(zero_delta_win.hw_energy_j, None);
+        assert_eq!(zero_delta_win.energy_source, "nvml_power_trapezoid");
+        assert!((zero_delta_win.energy_j - 150.0).abs() < 1e-6);
 
-        let amd_win = compute_energy_window_with_source(
-            &[s0.clone(), s1.clone()],
-            0.5,
-            None,
-            "amdgpu_sysfs",
-            false,
+        // Plausibility cap honors >150 W hardware bounds cleanly (e.g. 600 W H100/RTX5090).
+        let mut s0_hi = s0.clone();
+        s0_hi.power_w = Some(550.0);
+        s0_hi.power_limit_w = Some(600.0);
+        s0_hi.energy_mj = Some(1_000_000);
+        let mut s1_hi = s1.clone();
+        s1_hi.power_w = Some(550.0);
+        s1_hi.power_limit_w = Some(600.0);
+        s1_hi.energy_mj = Some(1_825_000); // 825 J over 1.5 s = 550 W
+        let hi_win = compute_energy_window_with_bounds(
+            &[s0_hi, s1_hi],
+            1.5,
+            Some(1_000_000),
+            "nvml",
+            Some(600.0),
         )
         .unwrap();
-        assert!(!amd_win.is_simulated);
+        assert!(hi_win.hw_energy_valid);
+        assert!((hi_win.hw_energy_j.unwrap() - 825.0).abs() < 1e-6);
+
+        // AMD sysfs provider keeps honest AMD source label.
+        let amd_win =
+            compute_energy_window_with_source(&[s0.clone(), s1.clone()], 0.5, None, "amdgpu_sysfs")
+                .unwrap();
         assert_eq!(amd_win.energy_source, "amd_sysfs_trapezoid");
 
         // Silent zero-power windows must return Err instead of 0 J.
@@ -1339,19 +1876,13 @@ mod tests {
         let mut no_pwr1 = s1;
         no_pwr1.power_w = None;
         no_pwr1.energy_mj = None;
-        let err = compute_energy_window_with_source(
-            &[no_pwr0, no_pwr1],
-            1.0,
-            None,
-            "amdgpu_sysfs",
-            false,
-        );
+        let err = compute_energy_window_with_source(&[no_pwr0, no_pwr1], 1.0, None, "amdgpu_sysfs");
         assert!(err.is_err());
     }
 
     #[cfg(feature = "nvml")]
     #[test]
-    fn nvml_live_device_metadata_and_bounds_check() {
+    fn nvml_live_device_metadata_pci_match_and_bounds_check() {
         let count = match NvmlMonitor::device_count() {
             Ok(c) if c >= 1 => c,
             Ok(_) | Err(_) if !cfg!(feature = "live-gpu-tests") => return,
@@ -1368,20 +1899,28 @@ mod tests {
         let mem = mon.memory_total_bytes().expect("memory_total_bytes available");
         assert!(mem > 1024 * 1024 * 1024, "expected > 1 GiB VRAM, got {mem}");
 
+        // PCI bus ID matching works across 4-digit and 8-digit domain formats, and rejects bogus PCI.
+        let matched = NvmlMonitor::open_matching_pci(&pci, 0).expect("open_matching_pci exact");
+        assert_eq!(matched.device_index(), 0);
+        assert!(NvmlMonitor::open_matching_pci("0000:ff:1f.7", 0).is_err());
+
+        let snap = mon.snapshot().expect("live NVML snapshot");
+        assert!(snap.power_w.is_some());
+        assert!(snap.temp_c.is_some());
+        assert!(snap.power_limit_w.is_some());
+        assert!(snap.soh_score().is_some());
+
         // Invalid power limits must be rejected cleanly before FFI call.
         assert!(mon.set_power_limit_w(f64::NAN).is_err());
         assert!(mon.set_power_limit_w(-10.0).is_err());
-        if let Some((min_w, max_w)) = mon.power_limit_bounds_w() {
+        if let Some((min_w, max_w)) = mon.power_limit_bounds_w().expect("power_limit_bounds_w") {
             assert!(min_w > 0.0 && max_w >= min_w);
             assert!(mon.set_power_limit_w(max_w + 500.0).is_err());
-            // Read the configured management limit (not enforced limit) so the FFI check is a no-op
-            // and Drop restores any recorded limit cleanly.
             if let Some(cur_mgmt_w) = mon.power_management_limit_w() {
                 if cur_mgmt_w >= min_w && cur_mgmt_w <= max_w {
-                    let applied = mon
+                    let _ = mon
                         .set_power_limit_w(cur_mgmt_w)
                         .expect("safe no-op power cap call");
-                    let _ = applied;
                 }
             }
         }

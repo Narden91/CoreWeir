@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::Parser;
@@ -15,13 +16,17 @@ use serde::Serialize;
 
 use coreweir::controller::{GreenContextPool, GreenGraphPool};
 use coreweir::silicon::{
-    query_device_meta, CudaBuffer, CudaGraphExec, CudaStream, SiliconController, StreamRef,
+    query_device_meta, CudaBuffer, CudaEvent, CudaGraphExec, CudaStream, SiliconController,
+    StreamRef,
 };
 
 #[derive(Debug, Parser)]
 #[command(
     name = "graph_spike",
-    about = "Bet #4 CUDA Graph-on-Green-Context SM-mask compliance and launch-latency spike"
+    version,
+    about = "Bet #4 CUDA Graph-on-Green-Context SM-mask compliance and launch-latency spike",
+    long_about = "Empirical Bet #4 spike verifying whether CUDA Graphs captured on one Green\nContext SM partition dynamically inherit the target stream's SM mask on replay\nor require shadow-cloning via GreenGraphPool (runs under default zero-nvcc driver or `--features full`).",
+    after_help = "Examples:\n  cargo run --release --bin graph_spike\n  cargo run --release --features full --bin graph_spike -- --device 0 --launches 50 --n-blocks 256"
 )]
 struct Args {
     /// CUDA device ordinal (default: 0).
@@ -64,13 +69,14 @@ struct SpikeTrial {
     observed_smids_subset_of_target: bool,
     matches_target_mask_cardinality: bool,
     mask_compliant: bool,
-    mean_launch_us: Option<f64>,
-    p99_launch_us: Option<f64>,
+    mean_host_enqueue_us: Option<f64>,
+    p99_host_enqueue_us: Option<f64>,
+    mean_gpu_exec_ms: Option<f64>,
+    p99_gpu_exec_ms: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
 struct SpikeReport {
-    is_simulated: bool,
     device_name: String,
     compute_capability: String,
     total_sms: i32,
@@ -120,6 +126,70 @@ fn read_probe_smids(buf: &CudaBuffer, n_blocks: i32) -> Result<BTreeSet<i32>, St
     Ok(smids)
 }
 
+fn record_timed_launches<F>(
+    ctrl: &SiliconController,
+    stream: StreamRef<'_>,
+    timed_launches: usize,
+    mut launch_fn: F,
+) -> Result<(f64, f64, f64, f64), String>
+where
+    F: FnMut() -> coreweir::error::Result<()>,
+{
+    let batch_cap = timed_launches.clamp(1, 128);
+    let mut ev_starts = Vec::with_capacity(batch_cap);
+    let mut ev_ends = Vec::with_capacity(batch_cap);
+    for _ in 0..batch_cap {
+        ev_starts.push(CudaEvent::new(true).map_err(|e| format!("event create failed: {e}"))?);
+        ev_ends.push(CudaEvent::new(true).map_err(|e| format!("event create failed: {e}"))?);
+    }
+
+    let mut host_us = Vec::with_capacity(timed_launches);
+    let mut gpu_ms = Vec::with_capacity(timed_launches);
+    let mut remaining = timed_launches;
+    while remaining > 0 {
+        let chunk = remaining.min(batch_cap);
+        for i in 0..chunk {
+            ev_starts[i]
+                .record(stream)
+                .map_err(|e| format!("start event record failed: {e}"))?;
+            let t0 = Instant::now();
+            launch_fn().map_err(|e| format!("timed launch failed: {e}"))?;
+            host_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+            ev_ends[i]
+                .record(stream)
+                .map_err(|e| format!("end event record failed: {e}"))?;
+        }
+        ctrl.stream_synchronize(stream)
+            .map_err(|e| format!("post-batch stream_synchronize failed: {e}"))?;
+        for i in 0..chunk {
+            gpu_ms.push(f64::from(
+                ev_starts[i]
+                    .elapsed_ms(&ev_ends[i])
+                    .map_err(|e| format!("event elapsed_ms failed: {e}"))?,
+            ));
+        }
+        remaining -= chunk;
+    }
+
+    let mean_host = if host_us.is_empty() {
+        0.0
+    } else {
+        host_us.iter().sum::<f64>() / (host_us.len() as f64)
+    };
+    host_us.sort_by(|a, b| a.total_cmp(b));
+    let p99_host = percentile_sorted(&host_us, 0.99);
+
+    let mean_gpu = if gpu_ms.is_empty() {
+        0.0
+    } else {
+        gpu_ms.iter().sum::<f64>() / (gpu_ms.len() as f64)
+    };
+    gpu_ms.sort_by(|a, b| a.total_cmp(b));
+    let p99_gpu = percentile_sorted(&gpu_ms, 0.99);
+
+    Ok((mean_host, p99_host, mean_gpu, p99_gpu))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_trial(
     ctrl: &SiliconController,
@@ -133,120 +203,50 @@ fn run_trial(
     n_blocks: i32,
     timed_launches: usize,
 ) -> SpikeTrial {
+    let err_trial = |msg: String, obs: Option<&BTreeSet<i32>>, subset: bool, cards: bool| SpikeTrial {
+        capture_source: capture_source.to_string(),
+        target_stream: target_label.to_string(),
+        driver_error: Some(msg),
+        expected_sm_cap,
+        observed_smid_count: obs.map_or(0, BTreeSet::len),
+        observed_smids: obs.map_or_else(Vec::new, |s| s.iter().copied().collect()),
+        observed_smids_subset_of_target: subset,
+        matches_target_mask_cardinality: cards,
+        mask_compliant: false,
+        mean_host_enqueue_us: None,
+        p99_host_enqueue_us: None,
+        mean_gpu_exec_ms: None,
+        p99_gpu_exec_ms: None,
+    };
+
     if let Err(e) = d_smids.memset_i32(-1, n_blocks) {
-        return SpikeTrial {
-            capture_source: capture_source.to_string(),
-            target_stream: target_label.to_string(),
-            driver_error: Some(format!("memset_i32 failed: {e}")),
-            expected_sm_cap,
-            observed_smid_count: 0,
-            observed_smids: Vec::new(),
-            observed_smids_subset_of_target: false,
-            matches_target_mask_cardinality: false,
-            mask_compliant: false,
-            mean_launch_us: None,
-            p99_launch_us: None,
-        };
+        return err_trial(format!("memset_i32 failed: {e}"), None, false, false);
     }
 
     if let Err(e) = graph.launch(target_stream) {
-        return SpikeTrial {
-            capture_source: capture_source.to_string(),
-            target_stream: target_label.to_string(),
-            driver_error: Some(e.to_string()),
-            expected_sm_cap,
-            observed_smid_count: 0,
-            observed_smids: Vec::new(),
-            observed_smids_subset_of_target: false,
-            matches_target_mask_cardinality: false,
-            mask_compliant: false,
-            mean_launch_us: None,
-            p99_launch_us: None,
-        };
+        return err_trial(e.to_string(), None, false, false);
     }
 
     if let Err(e) = ctrl.stream_synchronize(target_stream) {
-        return SpikeTrial {
-            capture_source: capture_source.to_string(),
-            target_stream: target_label.to_string(),
-            driver_error: Some(format!("stream_synchronize failed: {e}")),
-            expected_sm_cap,
-            observed_smid_count: 0,
-            observed_smids: Vec::new(),
-            observed_smids_subset_of_target: false,
-            matches_target_mask_cardinality: false,
-            mask_compliant: false,
-            mean_launch_us: None,
-            p99_launch_us: None,
-        };
+        return err_trial(format!("stream_synchronize failed: {e}"), None, false, false);
     }
 
     let observed = match read_probe_smids(d_smids, n_blocks) {
         Ok(set) => set,
-        Err(msg) => {
-            return SpikeTrial {
-                capture_source: capture_source.to_string(),
-                target_stream: target_label.to_string(),
-                driver_error: Some(msg),
-                expected_sm_cap,
-                observed_smid_count: 0,
-                observed_smids: Vec::new(),
-                observed_smids_subset_of_target: false,
-                matches_target_mask_cardinality: false,
-                mask_compliant: false,
-                mean_launch_us: None,
-                p99_launch_us: None,
-            };
-        }
+        Err(msg) => return err_trial(msg, None, false, false),
     };
 
     let subset = observed.is_subset(target_mask);
     let matches_card = observed.len() == target_mask.len();
     let mask_compliant = subset && matches_card;
 
-    let mut samples_us = Vec::with_capacity(timed_launches);
-    for _ in 0..timed_launches {
-        let t0 = Instant::now();
-        if let Err(e) = graph.launch(target_stream) {
-            return SpikeTrial {
-                capture_source: capture_source.to_string(),
-                target_stream: target_label.to_string(),
-                driver_error: Some(format!("timed launch failed: {e}")),
-                expected_sm_cap,
-                observed_smid_count: observed.len(),
-                observed_smids: observed.iter().copied().collect(),
-                observed_smids_subset_of_target: subset,
-                matches_target_mask_cardinality: matches_card,
-                mask_compliant: false,
-                mean_launch_us: None,
-                p99_launch_us: None,
-            };
-        }
-        samples_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
-    }
-    if let Err(e) = ctrl.stream_synchronize(target_stream) {
-        return SpikeTrial {
-            capture_source: capture_source.to_string(),
-            target_stream: target_label.to_string(),
-            driver_error: Some(format!("post-batch stream_synchronize failed: {e}")),
-            expected_sm_cap,
-            observed_smid_count: observed.len(),
-            observed_smids: observed.iter().copied().collect(),
-            observed_smids_subset_of_target: subset,
-            matches_target_mask_cardinality: matches_card,
-            mask_compliant: false,
-            mean_launch_us: None,
-            p99_launch_us: None,
+    let (mean_host, p99_host, mean_gpu, p99_gpu) =
+        match record_timed_launches(ctrl, target_stream, timed_launches, || {
+            graph.launch(target_stream)
+        }) {
+            Ok(stats) => stats,
+            Err(msg) => return err_trial(msg, Some(&observed), subset, matches_card),
         };
-    }
-
-    let mean_us = if samples_us.is_empty() {
-        0.0
-    } else {
-        samples_us.iter().sum::<f64>() / (samples_us.len() as f64)
-    };
-    samples_us.sort_by(|a, b| a.total_cmp(b));
-    let p99_us = percentile_sorted(&samples_us, 0.99);
 
     SpikeTrial {
         capture_source: capture_source.to_string(),
@@ -258,13 +258,42 @@ fn run_trial(
         observed_smids_subset_of_target: subset,
         matches_target_mask_cardinality: matches_card,
         mask_compliant,
-        mean_launch_us: Some(mean_us),
-        p99_launch_us: Some(p99_us),
+        mean_host_enqueue_us: Some(mean_host),
+        p99_host_enqueue_us: Some(p99_host),
+        mean_gpu_exec_ms: Some(mean_gpu),
+        p99_gpu_exec_ms: Some(p99_gpu),
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn validate_args(args: &Args) -> Result<(), String> {
+    if args.device < 0 {
+        return Err(format!("--device must be >= 0 (got {})", args.device));
+    }
+    if args.launches == 0 {
+        return Err("--launches must be >= 1 (got 0)".to_string());
+    }
+    if args.n_blocks <= 0 {
+        return Err(format!("--n-blocks must be > 0 (got {})", args.n_blocks));
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
     let args = Args::parse();
+    if let Err(msg) = validate_args(&args) {
+        eprintln!("Argument error: {msg}");
+        return ExitCode::from(2);
+    }
+    match run_spike(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("graph_spike failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_spike(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let meta = query_device_meta(args.device)?;
     if !meta.supports_green_ctx {
         return Err("CUDA Green Contexts are not supported on this device/driver".into());
@@ -398,16 +427,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let matches_card = observed.len() == target_mask.len();
             let mask_compliant = subset && matches_card;
 
-            let mut samples_us = Vec::with_capacity(args.launches);
-            for _ in 0..args.launches {
-                let t0 = Instant::now();
-                gpool.launch_urgent(&pool, "probe_smids", idx)?;
-                samples_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
-            }
-            ctrl.stream_synchronize(pool.urgent_stream_ref(idx)?)?;
-            let mean_us = samples_us.iter().sum::<f64>() / (samples_us.len().max(1) as f64);
-            samples_us.sort_by(|a, b| a.total_cmp(b));
-            let p99_us = percentile_sorted(&samples_us, 0.99);
+            let u_stream = pool.urgent_stream_ref(idx)?;
+            let (mean_host, p99_host, mean_gpu, p99_gpu) =
+                record_timed_launches(&ctrl, u_stream, args.launches, || {
+                    gpool.launch_urgent(&pool, "probe_smids", idx)
+                })
+                .map_err(std::io::Error::other)?;
 
             shadow_cloner_trials.push(SpikeTrial {
                 capture_source: format!("pool[{idx}]:{label}"),
@@ -419,8 +444,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 observed_smids_subset_of_target: subset,
                 matches_target_mask_cardinality: matches_card,
                 mask_compliant,
-                mean_launch_us: Some(mean_us),
-                p99_launch_us: Some(p99_us),
+                mean_host_enqueue_us: Some(mean_host),
+                p99_host_enqueue_us: Some(p99_host),
+                mean_gpu_exec_ms: Some(mean_gpu),
+                p99_gpu_exec_ms: Some(p99_gpu),
             });
         }
         shadow_cloner_verified = shadow_cloner_trials
@@ -432,7 +459,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let report = SpikeReport {
-        is_simulated: false,
         device_name: meta.sm_info.device_name,
         compute_capability: meta.sm_info.compute_capability,
         total_sms: meta.sm_info.total_sms,
@@ -460,27 +486,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     println!(
-        "\n{:<11} {:<11} {:>4} {:>4} {:<6} {:<9} {:>9} {:>9} {}",
-        "capture", "target", "cap", "obs", "subset", "compliant", "mean_us", "p99_us", "error"
+        "\n{:<11} {:<11} {:>4} {:>4} {:<6} {:<9} {:>9} {:>9} {:>9} {:>9} {}",
+        "capture",
+        "target",
+        "cap",
+        "obs",
+        "subset",
+        "compliant",
+        "enq_mean",
+        "enq_p99",
+        "gpu_mean",
+        "gpu_p99",
+        "error"
     );
     for t in &report.trials {
-        let mean_s = t
-            .mean_launch_us
-            .map_or_else(|| "N/A".to_string(), |v| format!("{v:.2}"));
-        let p99_s = t
-            .p99_launch_us
-            .map_or_else(|| "N/A".to_string(), |v| format!("{v:.2}"));
+        let enq_mean_s = t
+            .mean_host_enqueue_us
+            .map_or_else(|| "N/A".to_string(), |v| format!("{v:.2}us"));
+        let enq_p99_s = t
+            .p99_host_enqueue_us
+            .map_or_else(|| "N/A".to_string(), |v| format!("{v:.2}us"));
+        let gpu_mean_s = t
+            .mean_gpu_exec_ms
+            .map_or_else(|| "N/A".to_string(), |v| format!("{v:.3}ms"));
+        let gpu_p99_s = t
+            .p99_gpu_exec_ms
+            .map_or_else(|| "N/A".to_string(), |v| format!("{v:.3}ms"));
         let err_s = t.driver_error.as_deref().unwrap_or("-");
         println!(
-            "{:<11} {:<11} {:>4} {:>4} {:<6} {:<9} {:>9} {:>9} {}",
+            "{:<11} {:<11} {:>4} {:>4} {:<6} {:<9} {:>9} {:>9} {:>9} {:>9} {}",
             t.capture_source,
             t.target_stream,
             t.expected_sm_cap,
             t.observed_smid_count,
             t.observed_smids_subset_of_target,
             t.mask_compliant,
-            mean_s,
-            p99_s,
+            enq_mean_s,
+            enq_p99_s,
+            gpu_mean_s,
+            gpu_p99_s,
             err_s
         );
     }
@@ -490,26 +534,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     if !report.shadow_cloner_trials.is_empty() {
         println!(
-            "\nGreenGraphPool verification:\n{:<22} {:<15} {:>4} {:>4} {:<6} {:<9} {:>9} {:>9}",
-            "clone", "target", "cap", "obs", "subset", "compliant", "mean_us", "p99_us"
+            "\nGreenGraphPool verification:\n{:<22} {:<15} {:>4} {:>4} {:<6} {:<9} {:>9} {:>9} {:>9} {:>9}",
+            "clone",
+            "target",
+            "cap",
+            "obs",
+            "subset",
+            "compliant",
+            "enq_mean",
+            "enq_p99",
+            "gpu_mean",
+            "gpu_p99"
         );
         for t in &report.shadow_cloner_trials {
-            let mean_s = t
-                .mean_launch_us
-                .map_or_else(|| "N/A".to_string(), |v| format!("{v:.2}"));
-            let p99_s = t
-                .p99_launch_us
-                .map_or_else(|| "N/A".to_string(), |v| format!("{v:.2}"));
+            let enq_mean_s = t
+                .mean_host_enqueue_us
+                .map_or_else(|| "N/A".to_string(), |v| format!("{v:.2}us"));
+            let enq_p99_s = t
+                .p99_host_enqueue_us
+                .map_or_else(|| "N/A".to_string(), |v| format!("{v:.2}us"));
+            let gpu_mean_s = t
+                .mean_gpu_exec_ms
+                .map_or_else(|| "N/A".to_string(), |v| format!("{v:.3}ms"));
+            let gpu_p99_s = t
+                .p99_gpu_exec_ms
+                .map_or_else(|| "N/A".to_string(), |v| format!("{v:.3}ms"));
             println!(
-                "{:<22} {:<15} {:>4} {:>4} {:<6} {:<9} {:>9} {:>9}",
+                "{:<22} {:<15} {:>4} {:>4} {:<6} {:<9} {:>9} {:>9} {:>9} {:>9}",
                 t.capture_source,
                 t.target_stream,
                 t.expected_sm_cap,
                 t.observed_smid_count,
                 t.observed_smids_subset_of_target,
                 t.mask_compliant,
-                mean_s,
-                p99_s
+                enq_mean_s,
+                enq_p99_s,
+                gpu_mean_s,
+                gpu_p99_s
             );
         }
     }
@@ -523,4 +584,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Saved JSON report to: {}", args.json.display());
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_and_validate_defaults() {
+        let args = Args::try_parse_from(["graph_spike"]).unwrap();
+        assert_eq!(args.device, 0);
+        assert_eq!(args.launches, 50);
+        assert_eq!(args.n_blocks, 256);
+        assert!(validate_args(&args).is_ok());
+
+        let bad_dev = Args::try_parse_from(["graph_spike", "--device=-1"]).unwrap();
+        assert!(validate_args(&bad_dev).is_err());
+
+        let bad_launches = Args::try_parse_from(["graph_spike", "--launches", "0"]).unwrap();
+        assert!(validate_args(&bad_launches).is_err());
+
+        let bad_blocks = Args::try_parse_from(["graph_spike", "--n-blocks=-4"]).unwrap();
+        assert!(validate_args(&bad_blocks).is_err());
+
+        let zero_blocks = Args::try_parse_from(["graph_spike", "--n-blocks", "0"]).unwrap();
+        assert!(validate_args(&zero_blocks).is_err());
+    }
 }
