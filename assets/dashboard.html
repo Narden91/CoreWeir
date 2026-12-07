@@ -10,10 +10,10 @@
   <style>
     :root {
       color-scheme: dark;
-      --bg-canvas: #0b0c0e;
-      --bg-surface: #121417;
-      --bg-elevated: #191c21;
-      --bg-inset: #0e1013;
+      --bg-canvas: #090a0d;
+      --bg-surface: #111318;
+      --bg-elevated: #181b22;
+      --bg-inset: #0d0f13;
       --border-subtle: rgba(255, 255, 255, 0.08);
       --border-hover: rgba(255, 255, 255, 0.16);
       --border-strong: rgba(255, 255, 255, 0.24);
@@ -36,6 +36,7 @@
       --radius-lg: 8px;
       --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
       --z-sticky: 30;
+      --z-modal: 45;
       --z-skip: 50;
     }
 
@@ -96,10 +97,10 @@
     }
 
     .topbar-inner {
-      max-width: 1320px;
+      width: 100%;
       margin: 0 auto;
       padding: 0 24px;
-      min-height: 56px;
+      min-height: 54px;
       display: grid;
       grid-template-columns: 1fr auto 1fr;
       align-items: center;
@@ -325,11 +326,11 @@
       50% { opacity: 0.9; }
     }
 
-    /* Main Layout */
+    /* Main Layout (Full-Viewport Fluid Width) */
     main {
-      max-width: 1320px;
+      width: 100%;
       margin: 0 auto;
-      padding: 20px 24px 32px;
+      padding: 18px 24px 28px;
     }
     main:focus { outline: none; }
 
@@ -422,10 +423,20 @@
 
     .grid-main {
       display: grid;
-      grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr);
+      grid-template-columns: minmax(0, 1.9fr) minmax(360px, 1fr);
       gap: 16px;
       align-items: stretch;
     }
+    .live-col {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-width: 0;
+    }
+    .live-col > .card.grow { flex: 1; }
+    .live-col > .card.fit { flex: 0 0 auto; }
+    .live-col > .card.fit .kv-list { flex: 0 0 auto; }
+    .live-col > .card.grow .event-feed { max-height: 440px; }
 
     .grid-bench {
       display: grid;
@@ -580,7 +591,7 @@
     }
     .chart-svg {
       width: 100%;
-      height: 248px;
+      height: 290px;
       display: block;
       background: var(--bg-inset);
       border: 1px solid var(--border-subtle);
@@ -674,8 +685,8 @@
       align-items: flex-end;
       gap: 4px;
       width: 100%;
-      max-width: 220px;
     }
+    .vram-inline > span { white-space: nowrap; }
     .vram-track {
       width: 100%;
       height: 4px;
@@ -693,39 +704,196 @@
       transition: transform 160ms var(--ease-out);
     }
 
-    /* Live Hardware Controllers Strip */
-    .ctrl-strip {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 16px;
-      margin-bottom: 16px;
+    /* Guide & Glossary Modal Popup */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: var(--z-modal);
+      background: rgba(5, 6, 8, 0.72);
+      backdrop-filter: blur(6px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
     }
-    .ctrl-box {
+    .modal-backdrop.open { display: flex; }
+    .modal-dialog {
+      width: 100%;
+      max-width: 860px;
+      max-height: calc(100dvh - 48px);
+      overflow-y: auto;
       background: var(--bg-surface);
-      border: 1px solid var(--border-subtle);
+      border: 1px solid var(--border-hover);
+      border-top: 2px solid var(--accent-primary);
       border-radius: var(--radius-lg);
-      padding: 12px 16px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
       display: flex;
       flex-direction: column;
-      gap: 8px;
-      box-shadow: var(--refract-top);
     }
-    .ctrl-head {
+    .modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border-subtle);
+      position: sticky;
+      top: 0;
+      background: var(--bg-surface);
+      z-index: 2;
+    }
+    .modal-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .modal-title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      color: var(--text-primary);
+    }
+    .modal-body {
+      padding: 18px 20px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .modal-sec-label {
+      margin: 0 0 8px;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+    }
+    .guide-lead {
+      margin: 0;
+      font-size: 13.5px;
+      color: var(--text-secondary);
+      line-height: 1.55;
+    }
+    .guide-lead strong { color: var(--text-primary); font-weight: 600; }
+    .guide-caveat {
+      margin: 8px 0 0;
+      padding: 8px 10px;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+    .guide-steps {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .guide-step {
+      appearance: none;
+      text-align: left;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 10px 12px;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      color: inherit;
+      font-family: var(--font-sans);
+      transition: border-color 140ms var(--ease-out), background-color 140ms var(--ease-out);
+    }
+    .guide-step:hover { border-color: var(--accent-primary); background: var(--bg-elevated); }
+    .guide-step:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
+    .guide-step-k {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-primary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .guide-step-d {
+      font-size: 12px;
+      color: var(--text-secondary);
+      line-height: 1.45;
+    }
+    .guide-glossary {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .gloss-item {
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 9px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      min-width: 0;
+    }
+    .gloss-term {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--accent-primary);
+    }
+    .gloss-def {
+      font-size: 12px;
+      color: var(--text-secondary);
+      line-height: 1.45;
+    }
+
+    /* Inline SM & Power Controls */
+    .sm-ctrl-bar {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 10px;
       flex-wrap: wrap;
+      padding: 10px 12px;
+      margin-bottom: 12px;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+    }
+    .sm-ctrl-slider-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex: 1;
+      min-width: 210px;
+    }
+    .power-inline {
+      margin-top: 12px;
+      padding: 10px 12px;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .power-inline.readonly .ctrl-row { opacity: 0.72; }
+    .ctrl-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
     }
     .ctrl-title {
-      font-size: 13px;
+      font-size: 12px;
       font-weight: 600;
       color: var(--text-primary);
     }
     .ctrl-row {
       display: flex;
       align-items: center;
-      gap: 10px;
+      gap: 8px;
     }
     input[type="range"].ctrl-slider {
       flex: 1;
@@ -743,9 +911,9 @@
       cursor: not-allowed;
     }
     .ctrl-readout {
-      min-width: 78px;
+      min-width: 58px;
       text-align: right;
-      font-size: 13px;
+      font-size: 12px;
       font-weight: 600;
       color: var(--text-primary);
     }
@@ -878,7 +1046,8 @@
       margin: 0;
     }
     @media (max-width: 1020px) {
-      .ctrl-strip { grid-template-columns: 1fr; }
+      .guide-steps { grid-template-columns: 1fr; }
+      .guide-glossary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .cam-bar, .cam-bar.cam-bar-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
 
@@ -886,8 +1055,8 @@
     .sm-grid-wrap {
       display: grid;
       grid-template-columns: repeat(12, minmax(0, 1fr));
-      gap: 4px;
-      padding: 12px;
+      gap: 5px;
+      padding: 14px;
       background: var(--bg-inset);
       border: 1px solid var(--border-subtle);
       border-radius: var(--radius-md);
@@ -895,14 +1064,15 @@
       align-content: center;
     }
     .sm-tile {
-      height: 24px;
-      border-radius: 2px;
+      height: 30px;
+      border-radius: 3px;
       border: 1px solid var(--border-subtle);
       background: var(--bg-elevated);
       display: flex;
       align-items: center;
       justify-content: center;
-      font-size: 10px;
+      font-size: 11px;
+      font-weight: 500;
       color: var(--text-muted);
       user-select: none;
       cursor: default;
@@ -1088,7 +1258,7 @@
     /* Pareto Plot & Bars */
     .pareto-svg {
       width: 100%;
-      height: 248px;
+      height: 300px;
       display: block;
       background: var(--bg-inset);
       border: 1px solid var(--border-subtle);
@@ -1259,8 +1429,8 @@
     .note-text { font-size: 12px; color: var(--text-secondary); margin: 0; max-width: 72ch; }
 
     footer.shortcut-bar {
-      max-width: 1320px;
-      margin: 0 auto 24px;
+      width: 100%;
+      margin: 0 auto 20px;
       padding: 12px 24px 0;
       border-top: 1px solid var(--border-subtle);
       display: flex;
@@ -1272,16 +1442,20 @@
       color: var(--text-muted);
     }
 
+    @media (min-width: 1600px) {
+      .grid-main { grid-template-columns: minmax(0, 2.15fr) minmax(400px, 1fr); }
+    }
     @media (max-width: 1020px) {
       .topbar-inner { grid-template-columns: 1fr auto; padding-top: 8px; padding-bottom: 8px; }
       nav.tabs { grid-column: 1 / -1; justify-self: start; }
       .kpi-grid, .tier-flow, .host-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .grid-main, .grid-bench, .grid-even { grid-template-columns: 1fr; }
+      .guide-steps, .guide-glossary { grid-template-columns: 1fr; }
     }
     @media (max-width: 620px) {
       main { padding: 16px; }
       .topbar-inner { padding: 8px 16px; }
-      .kpi-grid, .tier-flow, .host-strip { grid-template-columns: 1fr; }
+      .kpi-grid, .tier-flow, .host-strip, .guide-glossary { grid-template-columns: 1fr; }
       .sm-grid-wrap { grid-template-columns: repeat(10, minmax(0, 1fr)); }
       .fabric-row { grid-template-columns: 128px minmax(0, 1fr) 88px; }
       .bar-row { grid-template-columns: 116px minmax(0, 1fr) 76px; }
@@ -1332,6 +1506,11 @@
       </nav>
 
       <div class="top-actions">
+        <button class="btn btn-sm" id="btn-guide-toggle" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="guide-modal" title="Open CoreWeir Guide & Glossary (?)">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+          <span>Guide &amp; Glossary</span>
+          <span class="kbd">?</span>
+        </button>
         <button class="btn btn-sm" id="btn-pause" type="button" aria-pressed="false" title="Pause or resume live stream display (Space)">
           <svg id="pause-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
           <span>Pause</span>
@@ -1367,11 +1546,11 @@
           <div class="kpi-label"><span>Temperature</span><span class="mono" id="kpi-headroom">-</span></div>
           <div class="kpi-value mono" id="kpi-temp"><span class="skel skel-lg" aria-hidden="true"></span></div>
           <div class="kpi-meter"><div class="kpi-meter-fill" id="meter-temp"></div><div class="kpi-meter-tick" id="tick-temp-slow" style="left:87%" title="Thermal slowdown"></div></div>
-          <div class="kpi-sub mono"><span id="kpi-temp-sub">Slowdown: -</span><span id="kpi-temp-shut">Scale 0–100 °C</span></div>
+          <div class="kpi-sub mono"><span id="kpi-temp-sub">Slowdown: -</span><span id="kpi-temp-shut"></span></div>
         </div>
         <div class="card">
           <div class="kpi-label">
-            <span>Clock &amp; load</span>
+            <span>SM clock &amp; load</span>
             <span class="kpi-tags">
               <span class="tag tag-neutral" id="kpi-pstate" style="display:none" title="Current NVML performance state">P-</span>
               <span class="tag tag-neutral" id="kpi-regime">Idle</span>
@@ -1382,190 +1561,188 @@
           <div class="kpi-sub mono"><span id="kpi-memclock">Mem: -</span><span id="kpi-util">GPU -% · Mem -%</span></div>
         </div>
         <div class="card">
-          <div class="kpi-label"><span title="State-of-Health score (0–100) reflecting thermal headroom and throttle flags">Health score (SoH)</span><span class="mono" id="kpi-soh-status">-</span></div>
+          <div class="kpi-label"><span title="State-of-Health score (0–100) from thermal margin, throttle flags, and errors">Health (SoH)</span><span class="mono" id="kpi-soh-status">-</span></div>
           <div class="kpi-value mono" id="kpi-soh"><span class="skel skel-lg" aria-hidden="true"></span></div>
           <div class="kpi-meter"><div class="kpi-meter-fill" id="meter-soh"></div><div class="kpi-meter-tick" style="left:85%" title="85 minimum health floor"></div></div>
-          <div class="kpi-sub mono"><span id="kpi-throttle">No throttling</span><span id="kpi-soh-floor">Floor: 85</span></div>
+          <div class="kpi-sub mono"><span id="kpi-throttle">No throttling</span><span id="kpi-soh-floor"></span></div>
         </div>
       </div>
 
-      <div class="ctrl-strip" aria-label="Live hardware GPU controllers">
-        <div class="ctrl-box" id="ctrl-slice-card">
-          <div class="ctrl-head">
-            <span class="ctrl-title">Green Context SM Slice Controller</span>
-            <span class="tag tag-neutral" id="ctrl-sm-status">UNPARTITIONED (shared)</span>
-          </div>
-          <div class="ctrl-row" style="flex-wrap:wrap;">
-            <button class="btn btn-sm btn-toggle" id="btn-slice-toggle" type="button" aria-pressed="false">Enable SM Slicing</button>
-            <div class="seg-group" role="group" aria-label="Urgent SM slice presets">
-              <button class="seg-btn mono" type="button" data-split="8" aria-pressed="false">8 SMs</button>
-              <button class="seg-btn mono" type="button" data-split="16" aria-pressed="true">16 SMs</button>
-              <button class="seg-btn mono" type="button" data-split="24" aria-pressed="false">24 SMs</button>
-            </div>
-          </div>
-          <div class="ctrl-row">
-            <input type="range" class="ctrl-slider" id="ctrl-sm-slider" min="8" max="52" step="8" value="16" aria-label="Target urgent SM slice count" />
-            <span class="ctrl-readout mono" id="ctrl-sm-val">16 SMs</span>
-            <button class="btn btn-primary btn-sm" id="btn-apply-sm" type="button">Apply Split</button>
-          </div>
-          <div class="ctrl-foot mono">
-            <span id="ctrl-sm-bounds">Range: 8–52 SMs (step 8)</span>
-            <span id="ctrl-sm-note">Live POST /api/slice</span>
-          </div>
-        </div>
-
-        <div class="ctrl-box" id="ctrl-power-card">
-          <div class="ctrl-head">
-            <span class="ctrl-title">Live NVML Power Cap Controller</span>
-            <span class="tag tag-neutral" id="ctrl-power-status">STANDBY</span>
-          </div>
-          <div class="ctrl-row">
-            <input type="range" class="ctrl-slider" id="ctrl-power-slider" min="15" max="130" step="1" value="55" aria-label="Target GPU board power cap in Watts" />
-            <span class="ctrl-readout mono" id="ctrl-power-val">55 W</span>
-            <button class="btn btn-sm" id="btn-apply-power" type="button">Apply Cap</button>
-            <button class="btn btn-sm btn-ghost" id="btn-reset-power" type="button" disabled>Reset</button>
-          </div>
-          <div class="ctrl-foot mono">
-            <span id="ctrl-power-bounds">Hardware bounds: awaiting NVML…</span>
-            <span>Auto-restored on exit</span>
-          </div>
-        </div>
-      </div>
-
+      <!-- TWO-COLUMN FLUID WORKSPACE: VISUAL CANVASES LEFT, HARDWARE + LOG RIGHT -->
       <div class="grid-main">
-        <div class="card">
-          <div class="panel-head">
-            <div>
-              <h2 class="panel-title">Live sensor timeline</h2>
-              <span class="panel-sub mono" id="chart-meta">Waiting for samples…</span>
-            </div>
-            <div class="seg-group" role="group" aria-label="Time window in ticks">
-              <button class="seg-btn mono" type="button" data-win="30" aria-pressed="false">30 ticks</button>
-              <button class="seg-btn mono" type="button" data-win="60" aria-pressed="true">60 ticks</button>
-              <button class="seg-btn mono" type="button" data-win="180" aria-pressed="false">180 ticks</button>
-            </div>
-          </div>
-          <div class="card-body">
-            <div class="chart-wrap">
-              <svg class="chart-svg" id="telemetry-svg" tabindex="0" viewBox="0 0 760 248" preserveAspectRatio="none" role="img" aria-label="Live GPU sensor timeline; use left and right arrows to inspect individual ticks"></svg>
-              <div class="chart-tooltip mono" id="chart-tooltip"></div>
-            </div>
-          </div>
-          <div class="card-foot">
-            <div class="legend-bar" role="group" aria-label="Toggle sensor lines">
-              <button class="series-btn" type="button" data-series="power" aria-pressed="true"><span class="swatch" style="background:#10b981"></span>Power (% cap)</button>
-              <button class="series-btn" type="button" data-series="temp" aria-pressed="true"><span class="swatch" style="background:#f59e0b"></span>Temp (°C)</button>
-              <button class="series-btn" type="button" data-series="gpu" aria-pressed="true"><span class="swatch" style="background:#38bdf8"></span>GPU (%)</button>
-              <button class="series-btn" type="button" data-series="mem" aria-pressed="true"><span class="swatch" style="background:#ef4444"></span>Memory (%)</button>
-            </div>
-            <span class="mono" id="chart-readout">Hover or focus chart (←/→)</span>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="panel-head">
-            <h2 class="panel-title">Hardware profile</h2>
-            <span class="panel-sub mono" id="dev-vendor">-</span>
-          </div>
-          <div class="card-body">
-            <ul class="kv-list" id="device-kv">
-              <li class="kv-row"><span class="skel skel-row" aria-hidden="true"></span></li>
-              <li class="kv-row"><span class="skel skel-row" aria-hidden="true"></span></li>
-              <li class="kv-row"><span class="skel skel-row" aria-hidden="true"></span></li>
-              <li class="kv-row"><span class="skel skel-row" aria-hidden="true"></span></li>
-            </ul>
-          </div>
-          <div class="card-foot mono">
-            <span id="dev-sample-rate">Polling: -</span>
-            <span id="dev-hw-energy">Energy counter: -</span>
-          </div>
-        </div>
-      </div>
-
-      <div class="grid-main row-gap">
-        <div class="card">
-          <div class="panel-head">
-            <div>
-              <h2 class="panel-title">Live hardware SM die map (<span class="mono" translate="no">%smid</span>)</h2>
-              <span class="panel-sub mono" id="sm-map-meta">Connecting to /api/smid…</span>
-            </div>
-            <div class="toolbar-group">
-              <span class="tag tag-neutral" id="smid-status-pill" aria-live="polite">PENDING</span>
-              <div class="seg-group" role="group" aria-label="SM die map view mode">
-                <button class="seg-btn" type="button" id="btn-die-mode-3d" aria-pressed="true">3D Die</button>
-                <button class="seg-btn" type="button" id="btn-die-mode-2d" aria-pressed="false">2D Grid</button>
+        <div class="live-col">
+          <div class="card" id="ctrl-slice-card">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">Live SM isolation (<span class="mono" translate="no">%smid</span>)</h2>
+                <span class="panel-sub mono" id="sm-map-meta">Connecting…</span>
               </div>
-            </div>
-          </div>
-          <div class="card-body">
-            <p class="note-text" id="sm-device-note" style="margin-bottom:10px;"><strong>Enable SM Slicing</strong> assigns disjoint Green Context SMs to urgent vs background streams; when disabled, all SMs are shared.</p>
-            <div class="canvas-3d-wrap" id="sm-die-3d-wrap">
-              <div class="canvas-toolbar" role="toolbar" aria-label="3D Die camera presets">
-                <button class="btn btn-sm" id="btn-die-iso" type="button" title="Isometric view">Iso</button>
-                <button class="btn btn-sm" id="btn-die-top" type="button" title="Top-down die view">Top</button>
-                <button class="btn btn-sm" id="btn-die-front" type="button" title="Front elevation">Front</button>
-                <button class="btn btn-sm" id="btn-die-side" type="button" title="Side elevation">Side</button>
-                <button class="btn btn-sm btn-toggle" id="btn-die-orbit" type="button" aria-pressed="false" title="Toggle slow turntable orbit">Orbit</button>
-                <button class="btn btn-sm btn-toggle" id="btn-die-expand" type="button" aria-pressed="false" title="Expand viewport height">Expand</button>
-                <button class="btn btn-sm" id="btn-die-reset" type="button" title="Reset camera (or double-click canvas)">Reset</button>
-              </div>
-              <div class="canvas-3d-stage">
-                <canvas class="canvas-3d" id="die-3d-canvas" tabindex="0" aria-label="Interactive 3D GPU SM silicon die map; left-drag to orbit, right-drag or Shift-drag to pan, scroll to zoom, hover pillars to inspect SMs"></canvas>
-                <span class="canvas-3d-hint mono">Left-drag orbit · Right/Shift-drag pan · Scroll zoom · Double-click reset</span>
-              </div>
-              <details class="cam-details" id="die-cam-details">
-                <summary id="die-cam-summary">Camera fine-tuning</summary>
-                <div class="cam-bar mono" aria-label="3D Die camera controls">
-                  <label class="cam-ctl">
-                    <span class="cam-ctl-head"><span>Yaw</span><span class="cam-ctl-val" id="die-yaw-val">36°</span></span>
-                    <input type="range" id="die-yaw-slider" min="-180" max="180" step="1" value="36" />
-                  </label>
-                  <label class="cam-ctl">
-                    <span class="cam-ctl-head"><span>Elevation</span><span class="cam-ctl-val" id="die-pitch-val">34°</span></span>
-                    <input type="range" id="die-pitch-slider" min="5" max="88" step="1" value="34" />
-                  </label>
-                  <label class="cam-ctl">
-                    <span class="cam-ctl-head"><span>Zoom</span><span class="cam-ctl-val" id="die-zoom-val">1.00×</span></span>
-                    <input type="range" id="die-zoom-slider" min="50" max="240" step="5" value="100" />
-                  </label>
-                  <label class="cam-ctl">
-                    <span class="cam-ctl-head"><span>Pillar height</span><span class="cam-ctl-val" id="die-hscale-val">1.00×</span></span>
-                    <input type="range" id="die-hscale-slider" min="30" max="200" step="5" value="100" />
-                  </label>
+              <div class="toolbar-group">
+                <span class="tag tag-neutral" id="ctrl-sm-status">SHARED</span>
+                <span class="tag tag-neutral" id="smid-status-pill" aria-live="polite">PENDING</span>
+                <div class="seg-group" role="group" aria-label="SM die map view mode">
+                  <button class="seg-btn" type="button" id="btn-die-mode-2d" aria-pressed="true">2D Grid</button>
+                  <button class="seg-btn" type="button" id="btn-die-mode-3d" aria-pressed="false">3D Die</button>
                 </div>
-              </details>
+              </div>
             </div>
-            <div class="sm-grid-wrap mono" id="sm-die-grid" style="display:none;" aria-label="Streaming multiprocessor allocation grid"></div>
-            <div class="sm-inspector mono" id="sm-tile-inspector">
-              <span id="sm-hover-detail">Hover or focus any SM pillar/tile to inspect assignment</span>
-              <span id="sm-geometry-note">-</span>
+
+            <div class="card-body">
+              <div class="sm-ctrl-bar" aria-label="Green Context SM slice controls">
+                <div class="toolbar-group">
+                  <button class="btn btn-sm btn-toggle" id="btn-slice-toggle" type="button" aria-pressed="false">Enable SM Slicing</button>
+                  <div class="seg-group" role="group" aria-label="Urgent SM slice presets">
+                    <button class="seg-btn mono" type="button" data-split="8" aria-pressed="false">8</button>
+                    <button class="seg-btn mono" type="button" data-split="16" aria-pressed="true">16</button>
+                    <button class="seg-btn mono" type="button" data-split="24" aria-pressed="false">24</button>
+                  </div>
+                </div>
+                <div class="sm-ctrl-slider-wrap">
+                  <input type="range" class="ctrl-slider" id="ctrl-sm-slider" min="8" max="52" step="8" value="16" aria-label="Target urgent SM slice count" />
+                  <span class="ctrl-readout mono" id="ctrl-sm-val">16 SMs</span>
+                  <button class="btn btn-primary btn-sm" id="btn-apply-sm" type="button">Apply Split</button>
+                </div>
+              </div>
+
+              <p class="note-text" id="sm-device-note" style="display:none;margin-bottom:8px;"></p>
+
+              <div class="sm-grid-wrap mono" id="sm-die-grid" aria-label="Streaming multiprocessor allocation grid"></div>
+
+              <div class="canvas-3d-wrap" id="sm-die-3d-wrap" style="display:none;">
+                <div class="canvas-toolbar" role="toolbar" aria-label="3D Die camera presets">
+                  <button class="btn btn-sm" id="btn-die-iso" type="button" title="Isometric view">Iso</button>
+                  <button class="btn btn-sm" id="btn-die-top" type="button" title="Top-down die view">Top</button>
+                  <button class="btn btn-sm btn-toggle" id="btn-die-orbit" type="button" aria-pressed="false" title="Toggle turntable orbit">Orbit</button>
+                  <button class="btn btn-sm btn-toggle" id="btn-die-expand" type="button" aria-pressed="false" title="Expand viewport height">Expand</button>
+                  <button class="btn btn-sm" id="btn-die-reset" type="button" title="Reset camera">Reset</button>
+                </div>
+                <div class="canvas-3d-stage">
+                  <canvas class="canvas-3d" id="die-3d-canvas" tabindex="0" aria-label="Interactive 3D GPU SM silicon die map"></canvas>
+                  <span class="canvas-3d-hint mono">Drag orbit · Shift-drag pan · Scroll zoom</span>
+                </div>
+                <details class="cam-details" id="die-cam-details">
+                  <summary id="die-cam-summary">Camera fine-tuning</summary>
+                  <div class="toolbar-group" style="margin-bottom:8px;">
+                    <button class="btn btn-sm" id="btn-die-front" type="button">Front</button>
+                    <button class="btn btn-sm" id="btn-die-side" type="button">Side</button>
+                  </div>
+                  <div class="cam-bar mono" aria-label="3D Die camera controls">
+                    <label class="cam-ctl">
+                      <span class="cam-ctl-head"><span>Yaw</span><span class="cam-ctl-val" id="die-yaw-val">36°</span></span>
+                      <input type="range" id="die-yaw-slider" min="-180" max="180" step="1" value="36" />
+                    </label>
+                    <label class="cam-ctl">
+                      <span class="cam-ctl-head"><span>Elevation</span><span class="cam-ctl-val" id="die-pitch-val">34°</span></span>
+                      <input type="range" id="die-pitch-slider" min="5" max="88" step="1" value="34" />
+                    </label>
+                    <label class="cam-ctl">
+                      <span class="cam-ctl-head"><span>Zoom</span><span class="cam-ctl-val" id="die-zoom-val">1.00×</span></span>
+                      <input type="range" id="die-zoom-slider" min="50" max="240" step="5" value="100" />
+                    </label>
+                    <label class="cam-ctl">
+                      <span class="cam-ctl-head"><span>Pillar height</span><span class="cam-ctl-val" id="die-hscale-val">1.00×</span></span>
+                      <input type="range" id="die-hscale-slider" min="30" max="200" step="5" value="100" />
+                    </label>
+                  </div>
+                </details>
+              </div>
+
+              <div class="sm-inspector mono" id="sm-tile-inspector">
+                <span id="sm-hover-detail">Hover any SM to inspect</span>
+                <span id="sm-geometry-note">-</span>
+              </div>
+            </div>
+
+            <div class="card-foot">
+              <div class="legend-bar">
+                <span><span class="swatch" style="background:#10b981"></span> Urgent</span>
+                <span><span class="swatch" style="background:#38bdf8"></span> Background</span>
+                <span><span class="swatch" style="background:#ef4444"></span> Collision</span>
+              </div>
+              <span class="mono" id="ctrl-sm-bounds">-</span>
             </div>
           </div>
-          <div class="card-foot">
-            <div class="legend-bar">
-              <span><span class="swatch" style="background:#10b981"></span> Urgent slice</span>
-              <span><span class="swatch" style="background:#38bdf8"></span> Background remainder</span>
-              <span><span class="swatch" style="background:#ef4444"></span> SM collision</span>
+
+          <div class="card grow">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">Live sensor timeline</h2>
+                <span class="panel-sub mono" id="chart-meta">Waiting for samples…</span>
+              </div>
+              <div class="seg-group" role="group" aria-label="Time window in ticks">
+                <button class="seg-btn mono" type="button" data-win="30" aria-pressed="false">30</button>
+                <button class="seg-btn mono" type="button" data-win="60" aria-pressed="true">60</button>
+                <button class="seg-btn mono" type="button" data-win="180" aria-pressed="false">180</button>
+              </div>
             </div>
-            <span class="mono" id="sm-align-note">-</span>
+            <div class="card-body">
+              <div class="chart-wrap">
+                <svg class="chart-svg" id="telemetry-svg" tabindex="0" viewBox="0 0 960 290" role="img" aria-label="Live GPU sensor timeline; use left and right arrows to inspect individual ticks"></svg>
+                <div class="chart-tooltip mono" id="chart-tooltip"></div>
+              </div>
+            </div>
+            <div class="card-foot">
+              <div class="legend-bar" role="group" aria-label="Toggle sensor lines">
+                <button class="series-btn" type="button" data-series="power" aria-pressed="true"><span class="swatch" style="background:#10b981"></span>Power (%)</button>
+                <button class="series-btn" type="button" data-series="temp" aria-pressed="true"><span class="swatch" style="background:#f59e0b"></span>Temp (°C)</button>
+                <button class="series-btn" type="button" data-series="gpu" aria-pressed="true"><span class="swatch" style="background:#38bdf8"></span>GPU (%)</button>
+                <button class="series-btn" type="button" data-series="mem" aria-pressed="true"><span class="swatch" style="background:#ef4444"></span>Mem (%)</button>
+              </div>
+              <span class="mono" id="chart-readout">Hover or ←/→ to inspect</span>
+            </div>
           </div>
         </div>
 
-        <div class="card">
-          <div class="panel-head">
-            <h2 class="panel-title">Activity log</h2>
-            <div class="toolbar-group">
-              <span class="panel-sub mono" id="event-count">0 events</span>
-              <button class="btn btn-sm btn-ghost" id="btn-clear-events" type="button">Clear</button>
+        <div class="live-col">
+          <div class="card fit">
+            <div class="panel-head">
+              <h2 class="panel-title">Hardware &amp; power</h2>
+              <span class="panel-sub mono" id="dev-vendor">-</span>
+            </div>
+            <div class="card-body">
+              <ul class="kv-list" id="device-kv">
+                <li class="kv-row"><span class="skel skel-row" aria-hidden="true"></span></li>
+                <li class="kv-row"><span class="skel skel-row" aria-hidden="true"></span></li>
+                <li class="kv-row"><span class="skel skel-row" aria-hidden="true"></span></li>
+                <li class="kv-row"><span class="skel skel-row" aria-hidden="true"></span></li>
+              </ul>
+
+              <div class="power-inline" id="ctrl-power-card" aria-label="NVML power cap control">
+                <div class="ctrl-head">
+                  <span class="ctrl-title">Board power cap</span>
+                  <span class="tag tag-neutral" id="ctrl-power-status">STANDBY</span>
+                </div>
+                <div class="ctrl-row">
+                  <input type="range" class="ctrl-slider" id="ctrl-power-slider" min="15" max="130" step="1" value="55" aria-label="Target GPU board power cap in Watts" />
+                  <span class="ctrl-readout mono" id="ctrl-power-val">55 W</span>
+                  <button class="btn btn-sm" id="btn-apply-power" type="button">Apply</button>
+                  <button class="btn btn-sm btn-ghost" id="btn-reset-power" type="button" disabled>Reset</button>
+                </div>
+                <div class="ctrl-foot mono">
+                  <span id="ctrl-power-bounds">Awaiting NVML bounds…</span>
+                  <span id="ctrl-power-restore">Auto-restored on exit</span>
+                </div>
+              </div>
+            </div>
+            <div class="card-foot mono">
+              <span id="dev-sample-rate">Poll: -</span>
+              <span id="dev-hw-energy">Energy: -</span>
             </div>
           </div>
-          <div class="card-body">
-            <ul class="event-feed mono" id="event-feed">
-              <li class="ev-empty">Waiting for live hardware events…</li>
-            </ul>
-          </div>
-          <div class="card-foot">
-            <span>Tracks stream state, SM slice switches, regime shifts, and throttle flags.</span>
+
+          <div class="card grow">
+            <div class="panel-head">
+              <h2 class="panel-title">Activity log</h2>
+              <div class="toolbar-group">
+                <span class="panel-sub mono" id="event-count">0</span>
+                <button class="btn btn-sm btn-ghost" id="btn-clear-events" type="button">Clear</button>
+              </div>
+            </div>
+            <div class="card-body">
+              <ul class="event-feed mono" id="event-feed">
+                <li class="ev-empty">Waiting for hardware events…</li>
+              </ul>
+            </div>
           </div>
         </div>
       </div>
@@ -1579,13 +1756,13 @@
         <div class="seg-group" id="bench-regime-group" role="group" aria-label="Measured workload"></div>
         <div class="toolbar-group">
           <span class="panel-sub mono" id="bench-meta">Not loaded</span>
-          <button class="btn btn-sm" id="btn-reload-bench" type="button">Reload Data</button>
+          <button class="btn btn-sm" id="btn-reload-bench" type="button">Reload</button>
         </div>
       </div>
 
       <div class="card" id="bench-empty" style="display:none;">
         <h2 class="panel-title">No benchmark report found</h2>
-        <p class="note-text" style="margin-top:8px;">Generate <code class="mono" translate="no">outputs/rtx5080_silicon_bench.json</code> on an NVIDIA GPU host (or start the monitor with <code class="mono" translate="no">--bench-json &lt;path&gt;</code>), then click Reload Data.</p>
+        <p class="note-text" style="margin-top:8px;">Run <code class="mono" translate="no">coreweir bench</code> to generate <code class="mono" translate="no">outputs/rtx5080_silicon_bench.json</code> (or pass <code class="mono" translate="no">--bench-json &lt;path&gt;</code>), then click Reload.</p>
         <div class="cmd-box">
           <code class="mono" id="bench-cmd-text" translate="no">cargo run --release -- bench --rounds 4 --window-s 1.6</code>
           <button class="btn btn-sm copy-cmd" type="button" data-copy-target="bench-cmd-text">Copy Command</button>
@@ -1604,32 +1781,35 @@
           <div class="card">
             <div class="panel-head">
               <div>
-                <h2 class="panel-title">SLA vs background tradeoff</h2>
-                <span class="panel-sub">3D Pareto cube: BG Retained (X) × Goodput/J (Y) × Urgent SLA (Z)</span>
+                <h2 class="panel-title">SLA vs. background tradeoff</h2>
+                <span class="panel-sub" id="pareto-sub">Urgent SLA met vs. background throughput retained</span>
               </div>
               <div class="toolbar-group">
                 <span class="panel-sub mono" id="bench-sla-meta">-</span>
-                <div class="seg-group" role="group" aria-label="Pareto plot dimensionality">
-                  <button class="seg-btn" type="button" id="btn-pareto-3d" aria-pressed="true">3D Space</button>
-                  <button class="seg-btn" type="button" id="btn-pareto-2d" aria-pressed="false">2D Plot</button>
+                <div class="seg-group" role="group" aria-label="Pareto plot view">
+                  <button class="seg-btn" type="button" id="btn-pareto-2d" aria-pressed="true">2D Plot</button>
+                  <button class="seg-btn" type="button" id="btn-pareto-3d" aria-pressed="false">3D Space</button>
                 </div>
               </div>
             </div>
             <div class="card-body">
-              <div class="canvas-3d-wrap" id="pareto-3d-wrap">
+              <svg class="pareto-svg" id="pareto-svg" viewBox="0 0 640 248" role="img" aria-label="Pareto plot of urgent SLA met versus background throughput retained"></svg>
+              <div class="canvas-3d-wrap" id="pareto-3d-wrap" style="display:none;">
                 <div class="canvas-toolbar" role="toolbar" aria-label="3D Pareto camera presets">
                   <button class="btn btn-sm" id="btn-pareto-iso" type="button">Iso</button>
                   <button class="btn btn-sm" id="btn-pareto-top" type="button">Top</button>
-                  <button class="btn btn-sm" id="btn-pareto-front" type="button">Front</button>
                   <button class="btn btn-sm btn-toggle" id="btn-pareto-expand" type="button" aria-pressed="false">Expand</button>
                   <button class="btn btn-sm" id="btn-pareto-reset" type="button">Reset</button>
                 </div>
                 <div class="canvas-3d-stage">
                   <canvas class="canvas-3d" id="pareto-3d-canvas" tabindex="0" aria-label="Interactive 3D Pareto plot of background retained, urgent SLA met, and goodput per Joule"></canvas>
-                  <span class="canvas-3d-hint mono">Left-drag rotate · Right/Shift-drag pan · Scroll zoom · Click sphere to pin</span>
+                  <span class="canvas-3d-hint mono">Drag rotate · Shift-drag pan · Scroll zoom · Click sphere to pin</span>
                 </div>
                 <details class="cam-details" id="pareto-cam-details">
                   <summary id="pareto-cam-summary">Camera fine-tuning</summary>
+                  <div class="toolbar-group" style="margin-bottom:8px;">
+                    <button class="btn btn-sm" id="btn-pareto-front" type="button">Front</button>
+                  </div>
                   <div class="cam-bar cam-bar-3 mono" aria-label="3D Pareto camera controls">
                     <label class="cam-ctl">
                       <span class="cam-ctl-head"><span>Yaw</span><span class="cam-ctl-val" id="pareto-yaw-val">40°</span></span>
@@ -1646,11 +1826,10 @@
                   </div>
                 </details>
               </div>
-              <svg class="pareto-svg" id="pareto-svg" style="display:none;" viewBox="0 0 640 248" role="img" aria-label="Pareto plot of urgent SLA met versus background throughput retained"></svg>
             </div>
             <div class="card-foot">
-              <span>Hover to preview; click any point, bar, or row to pin comparison.</span>
-              <span class="mono">Shaded zone: SLA ≥ 80%, BG ≥ 80%</span>
+              <span>Click any point, bar, or row to pin comparison.</span>
+              <span class="mono">Target zone: SLA ≥ 80%, BG ≥ 80%</span>
             </div>
           </div>
 
@@ -1666,7 +1845,7 @@
               <div class="bar-list" id="bench-metric-bars"></div>
             </div>
             <div class="card-foot">
-              <span id="bench-metric-hint">Lower is better. Whiskers show 95% block-bootstrap CIs.</span>
+              <span id="bench-metric-hint">Lower is better. Whiskers show 95% bootstrap CIs.</span>
             </div>
           </div>
         </div>
@@ -1674,7 +1853,7 @@
         <div class="card row-gap" id="subregime-card" style="display:none;">
           <div class="panel-head">
             <h2 class="panel-title">Sub-workload breakdown (Dynamic Phase Shift)</h2>
-            <span class="panel-sub">Each sample is scored against its own sub-workload solo SLA</span>
+            <span class="panel-sub">Scored against each sub-workload's solo SLA</span>
           </div>
           <div class="table-wrap">
             <table>
@@ -1709,7 +1888,7 @@
                   <th class="num">p99 (ms)</th>
                   <th class="num">Completed</th>
                   <th class="num">SLA Met</th>
-                  <th class="num">Background Rate</th>
+                  <th class="num">BG Rate</th>
                   <th class="num">BG Retained</th>
                   <th class="num">Power (W)</th>
                   <th class="num" title="eta_CW: SLA-compliant urgent completions per Joule">Goodput / J [95% CI]</th>
@@ -1732,15 +1911,15 @@
       <div class="banner banner-warn" id="sim-unavailable-banner" role="status">
         <div class="banner-left">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="12" x2="12" y2="8"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-          <span id="sim-unavailable-text">Cluster &amp; fabric control is hosted in <code class="mono" translate="no">coreweir-cluster</code>. Run <code class="mono" id="cluster-cmd-text" translate="no">cargo run -p coreweir-cluster -- monitor</code> to enable Tab 3 controls.</span>
+          <span id="sim-unavailable-text">Cluster controls live in <code class="mono" translate="no">coreweir-cluster</code>. Run <code class="mono" id="cluster-cmd-text" translate="no">cargo run -p coreweir-cluster -- monitor</code> to enable this tab.</span>
         </div>
         <button class="btn btn-sm copy-cmd" type="button" data-copy-text="cargo run -p coreweir-cluster -- monitor">Copy Command</button>
       </div>
 
       <!-- SUB-SECTION A: SAFETY TWIN & FABRIC ROUTING -->
       <div class="section-heading">
-        <h2>1. Safety twin &amp; fabric routing (L2 / L3)</h2>
-        <span>Compare static OSPF + first-fit against CoreWeir LP routing and health-aware placement</span>
+        <h2>1. Safety-Twin &amp; fabric routing (L2 / L3)</h2>
+        <span>Checks LP routing (&lt;80% RoCEv2 PFC limit) and SoH placement against static OSPF before execution</span>
       </div>
 
       <div class="toolbar">
@@ -1765,7 +1944,7 @@
         <div class="card">
           <div class="panel-head">
             <h2 class="panel-title">Candidate plan verification</h2>
-            <span class="panel-sub mono" id="plan-meta">Idle — click 'Run Safety Check'</span>
+            <span class="panel-sub mono" id="plan-meta">Ready</span>
           </div>
           <div class="card-body">
             <div class="table-wrap">
@@ -1778,11 +1957,11 @@
                     <th class="num">Latency</th>
                     <th class="num">Min SoH</th>
                     <th class="num">Eff. loss</th>
-                    <th>Check details</th>
+                    <th>Notes</th>
                   </tr>
                 </thead>
                 <tbody id="plan-tbody" class="mono">
-                  <tr><td colspan="7" class="val-muted">Idle — click 'Run Safety Check' to evaluate Safety Twin &amp; fabric plans.</td></tr>
+                  <tr><td colspan="7" class="val-muted">Run Safety Check to evaluate candidate routing and placement plans.</td></tr>
                 </tbody>
               </table>
             </div>
@@ -1794,18 +1973,18 @@
 
         <div class="card">
           <div class="panel-head">
-            <h2 class="panel-title" title="80% RoCEv2 Priority Flow Control (PFC) congestion limit; exceeding it risks pause-frame backpressure">Fabric link load vs 80% PFC limit</h2>
-            <span class="panel-sub">Top: Static OSPF · Bottom: Selected plan</span>
+            <h2 class="panel-title" title="80% RoCEv2 Priority Flow Control (PFC) congestion limit; exceeding it risks pause-frame backpressure">Fabric link load vs. 80% PFC limit</h2>
+            <span class="panel-sub">Top: OSPF · Bottom: Selected</span>
           </div>
           <div class="card-body">
             <div class="fabric-list" id="fabric-bars">
-              <p class="note-text">Idle — run a safety check to measure fabric link load.</p>
+              <p class="note-text">Link utilization appears after running a safety check.</p>
             </div>
           </div>
           <div class="card-foot">
             <div class="legend-bar">
-              <span title="80% RoCEv2 Priority Flow Control (PFC) congestion limit"><span class="swatch" style="background:#ef4444"></span> Over 80% PFC limit</span>
-              <span><span class="swatch" style="background:#10b981"></span> Within safe limit</span>
+              <span title="80% RoCEv2 Priority Flow Control (PFC) congestion limit"><span class="swatch" style="background:#ef4444"></span> Over 80% PFC</span>
+              <span><span class="swatch" style="background:#10b981"></span> Safe</span>
             </div>
             <span class="mono" id="fabric-link-count">-</span>
           </div>
@@ -1816,37 +1995,7 @@
       <div class="section-block">
         <div class="section-heading">
           <h2>2. Four-tier closed-loop ablation (L3 → L0)</h2>
-          <span>Live hardware paired comparison across GPU / Green Context workers</span>
-        </div>
-
-        <div class="host-strip" id="hier-host-strip" aria-label="Measured host OS and loopback fabric telemetry">
-          <div class="host-cell"><span class="host-cell-k">Host CPU</span><span class="host-cell-v mono" id="host-cpu">-</span></div>
-          <div class="host-cell"><span class="host-cell-k">Host RAM</span><span class="host-cell-v mono" id="host-ram">-</span></div>
-          <div class="host-cell"><span class="host-cell-k">Active NICs</span><span class="host-cell-v mono" id="host-nics">-</span></div>
-          <div class="host-cell"><span class="host-cell-k">Loopback Fabric</span><span class="host-cell-v mono" id="host-loopback">-</span></div>
-        </div>
-
-        <div class="tier-flow">
-          <div class="tier-node">
-            <div class="tier-head"><span>L3 Site budget</span><span class="mono">minutes+</span></div>
-            <div class="tier-stat mono" id="tier-l3-stat">—</div>
-            <div class="tier-sub mono" id="tier-l3-sub">Site power &amp; batch shift</div>
-          </div>
-          <div class="tier-node">
-            <div class="tier-head"><span>L2 Cluster safety</span><span class="mono">1–60 s</span></div>
-            <div class="tier-stat mono" id="tier-l2-stat">—</div>
-            <div class="tier-sub mono" id="tier-l2-sub">Safety Twin checked plans</div>
-          </div>
-          <div class="tier-node">
-            <div class="tier-head"><span>L1 Node failover</span><span class="mono">0.1–1 s</span></div>
-            <div class="tier-stat mono" id="tier-l1-stat">—</div>
-            <div class="tier-sub mono" id="tier-l1-sub">Thermal shedding &amp; migration</div>
-          </div>
-          <div class="tier-node">
-            <div class="tier-head"><span>L0 SM switching</span><span class="mono">&lt;100 ms</span></div>
-            <div class="tier-stat mono" id="tier-l0-stat">—</div>
-            <div class="tier-sub mono" id="tier-l0-sub">Roofline partition + DVFS</div>
-          </div>
+          <span>Paired live hardware test comparing Baseline, Static Split, Health-Only, and full 4-tier CoreWeir</span>
         </div>
 
         <div class="toolbar">
@@ -1865,15 +2014,45 @@
           <div class="field-error" id="hier-error" role="alert"></div>
         </div>
 
+        <div class="host-strip" id="hier-host-strip" aria-label="Measured host OS and loopback fabric telemetry">
+          <div class="host-cell"><span class="host-cell-k">Host CPU</span><span class="host-cell-v mono" id="host-cpu">-</span></div>
+          <div class="host-cell"><span class="host-cell-k">Host RAM</span><span class="host-cell-v mono" id="host-ram">-</span></div>
+          <div class="host-cell"><span class="host-cell-k">Active NICs</span><span class="host-cell-v mono" id="host-nics">-</span></div>
+          <div class="host-cell"><span class="host-cell-k">Loopback Fabric</span><span class="host-cell-v mono" id="host-loopback">-</span></div>
+        </div>
+
+        <div class="tier-flow">
+          <div class="tier-node">
+            <div class="tier-head"><span>L3 Site budget</span><span class="mono">minutes+</span></div>
+            <div class="tier-stat mono" id="tier-l3-stat">—</div>
+            <div class="tier-sub mono" id="tier-l3-sub">Site power &amp; batch shift</div>
+          </div>
+          <div class="tier-node">
+            <div class="tier-head"><span>L2 Cluster safety</span><span class="mono">1–60 s</span></div>
+            <div class="tier-stat mono" id="tier-l2-stat">—</div>
+            <div class="tier-sub mono" id="tier-l2-sub">Safety-Twin checked plans</div>
+          </div>
+          <div class="tier-node">
+            <div class="tier-head"><span>L1 Node failover</span><span class="mono">0.1–1 s</span></div>
+            <div class="tier-stat mono" id="tier-l1-stat">—</div>
+            <div class="tier-sub mono" id="tier-l1-sub">Thermal shedding &amp; migration</div>
+          </div>
+          <div class="tier-node">
+            <div class="tier-head"><span>L0 SM switching</span><span class="mono">&lt;100 ms</span></div>
+            <div class="tier-stat mono" id="tier-l0-stat">—</div>
+            <div class="tier-sub mono" id="tier-l0-sub">Roofline partition + DVFS</div>
+          </div>
+        </div>
+
         <div class="grid-even">
           <div class="card">
             <div class="panel-head">
               <h2 class="panel-title">Goodput per Joule (higher is better)</h2>
-              <span class="panel-sub mono" id="hier-meta">Idle — click 'Run Live 4-Tier Ablation'</span>
+              <span class="panel-sub mono" id="hier-meta">Ready</span>
             </div>
             <div class="card-body">
               <div class="bar-list" id="hier-bars-eta">
-                <p class="note-text">Idle — click 'Run Live 4-Tier Ablation' to measure goodput/J across 4 control arms.</p>
+                <p class="note-text">Run the ablation above to compare all four control arms on live hardware.</p>
               </div>
             </div>
           </div>
@@ -1885,7 +2064,7 @@
             </div>
             <div class="card-body">
               <div class="bar-list" id="hier-bars-bg">
-                <p class="note-text">Idle — waiting for ablation run.</p>
+                <p class="note-text">Results appear after running the ablation.</p>
               </div>
             </div>
           </div>
@@ -1893,8 +2072,8 @@
 
         <div class="card row-gap">
           <div class="panel-head">
-            <h2 class="panel-title">Four-arm ablation table (mean &amp; Student-t 95% CI)</h2>
-            <span class="tag tag-pass">LIVE MEASURED HOST &amp; FABRIC</span>
+            <h2 class="panel-title">Four-arm ablation summary (mean &amp; Student-t 95% CI)</h2>
+            <span class="tag tag-neutral" id="hier-live-badge">AWAITING RUN</span>
           </div>
           <div class="table-wrap">
             <table>
@@ -1911,7 +2090,7 @@
                 </tr>
               </thead>
               <tbody id="hier-tbody" class="mono">
-                <tr><td colspan="8" class="val-muted">Idle — click 'Run Live 4-Tier Ablation' to run paired hardware comparison.</td></tr>
+                <tr><td colspan="8" class="val-muted">No ablation run yet.</td></tr>
               </tbody>
             </table>
           </div>
@@ -1924,9 +2103,95 @@
   </main>
 
   <footer class="shortcut-bar mono">
-    <span>Shortcuts: 1 GPU Live · 2 Benchmarks · 3 Cluster &amp; Fabric Control · Space Pause · ←/→ Scrub timeline · Esc Clear</span>
+    <span>Shortcuts: 1 GPU Live · 2 Benchmarks · 3 Cluster &amp; Fabric Control · ? Guide · Space Pause · ←/→ Scrub timeline · Esc Close/Clear</span>
     <span translate="no">CoreWeir local monitor · 127.0.0.1 loopback</span>
   </footer>
+
+  <!-- Guide & Glossary Modal Popup -->
+  <div class="modal-backdrop" id="guide-modal" role="dialog" aria-modal="true" aria-labelledby="guide-modal-title" aria-hidden="true">
+    <div class="modal-dialog">
+      <div class="modal-head">
+        <div class="modal-title-wrap">
+          <svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <rect x="2" y="2" width="16" height="16" rx="2.5" stroke="#10b981" stroke-width="1.6"/>
+            <path d="M6 14V6M10 14V9M14 14V6" stroke="#e8eef4" stroke-width="1.6" stroke-linecap="square"/>
+          </svg>
+          <h2 class="modal-title" id="guide-modal-title">CoreWeir Guide &amp; Glossary</h2>
+          <span class="tag tag-neutral mono">L0–L3 Overview</span>
+        </div>
+        <button class="btn btn-sm" id="btn-close-guide" type="button" aria-label="Close guide">Close <span class="kbd">Esc</span></button>
+      </div>
+
+      <div class="modal-body">
+        <section>
+          <h3 class="modal-sec-label">What CoreWeir does &amp; why</h3>
+          <p class="guide-lead">
+            Sharing one GPU between latency-critical inference and background training causes batch waves to spike urgent tail latency (<strong>p99</strong>) and waste energy on missed deadlines.
+            CoreWeir isolates urgent kernels on dedicated GPU compute cores (<strong>SMs</strong>) using hardware <strong>CUDA Green Contexts</strong>, and coordinates routing and health checks across four layers under one shared objective: <strong>&eta;<sub>CW</sub> — SLA-compliant urgent completions per Joule</strong>.
+          </p>
+          <p class="guide-caveat">
+            <strong>Hardware scope:</strong> Green Contexts isolate compute SMs and balanced workqueues, not shared L2 cache or DRAM bandwidth. The <em>Memory Triad</em> workload in Benchmarks serves as the negative control showing this memory-channel limit.
+          </p>
+        </section>
+
+        <section>
+          <h3 class="modal-sec-label">Dashboard views</h3>
+          <div class="guide-steps">
+            <button class="guide-step" type="button" data-jump-tab="0">
+              <span class="guide-step-k"><span>1. GPU Live (L0 Silicon)</span><span class="kbd">1</span></span>
+              <span class="guide-step-d">Toggle <strong>Enable SM Slicing</strong> to watch colliding red SMs split into disjoint green (urgent) and blue (background) hardware partitions in real time.</span>
+            </button>
+            <button class="guide-step" type="button" data-jump-tab="1">
+              <span class="guide-step-k"><span>2. Benchmarks (L0 Proof)</span><span class="kbd">2</span></span>
+              <span class="guide-step-d">Compare measured ABBA urgent p99, SLA compliance, goodput per Joule, and retained background throughput across compute and memory workloads.</span>
+            </button>
+            <button class="guide-step" type="button" data-jump-tab="2">
+              <span class="guide-step-k"><span>3. Cluster &amp; Fabric (L1–L3)</span><span class="kbd">3</span></span>
+              <span class="guide-step-d">Run Safety-Twin pre-checks, LP network routing below the 80% PFC limit, SoH placement, and live 4-tier closed-loop ablation.</span>
+            </button>
+          </div>
+        </section>
+
+        <section>
+          <h3 class="modal-sec-label">Glossary of terms</h3>
+          <div class="guide-glossary">
+            <div class="gloss-item">
+              <span class="gloss-term mono">SM (Streaming Multiprocessor)</span>
+              <span class="gloss-def">An independent compute core cluster on an NVIDIA GPU (e.g., 60 SMs on RTX 5080). Assigning disjoint SMs gives urgent kernels dedicated silicon.</span>
+            </div>
+            <div class="gloss-item">
+              <span class="gloss-term mono">CUDA Green Context &amp; %smid</span>
+              <span class="gloss-def">Hardware CUDA partitions inside one process. <span class="mono">%smid</span> is the GPU hardware register read by live probe kernels to verify which physical SMs executed each stream.</span>
+            </div>
+            <div class="gloss-item">
+              <span class="gloss-term mono">&eta;<sub>CW</sub> (Goodput / J)</span>
+              <span class="gloss-def">Urgent completions meeting their SLA divided by total board energy in Joules. Rewards low tail latency without wasting power on late or rerun work.</span>
+            </div>
+            <div class="gloss-item">
+              <span class="gloss-term mono">SLA &amp; p99 Latency</span>
+              <span class="gloss-def">SLA is the latency deadline for an urgent arrival. p99 is the 99th-percentile latency (the slowest 1% of urgent requests).</span>
+            </div>
+            <div class="gloss-item">
+              <span class="gloss-term mono">SoH (State-of-Health)</span>
+              <span class="gloss-def">A 0–100 GPU health score computed from live NVML thermal margin, throttle flags, clock ratio, and error counters (floor: 85).</span>
+            </div>
+            <div class="gloss-item">
+              <span class="gloss-term mono">RoCEv2 PFC (80%) &amp; Safety-Twin</span>
+              <span class="gloss-def">Exceeding 80% link utilization triggers RoCEv2 Priority Flow Control pause frames. Safety-Twin verifies routing and placement plans before execution and rejects unsafe plans.</span>
+            </div>
+            <div class="gloss-item">
+              <span class="gloss-term mono">L0–L3 Control Tiers</span>
+              <span class="gloss-def">L0 (&lt;100 ms): SM slicing &amp; DVFS. L1 (0.1–1 s): thermal failover. L2 (1–60 s): LP routing, SoH placement &amp; Safety-Twin. L3 (minutes+): site power budget &amp; batch shift.</span>
+            </div>
+            <div class="gloss-item">
+              <span class="gloss-term mono">ABBA Protocol &amp; 95% CI</span>
+              <span class="gloss-def">Mirrored condition ordering (A→B→B→A) cancels thermal drift across runs. Whiskers and brackets report 95% bootstrap or Student-t confidence intervals.</span>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
 
   <script>
     (() => {
@@ -1991,8 +2256,8 @@
         lastPowerLimitW: null,
         smSliderTouched: false,
         powerSliderTouched: false,
-        dieViewMode: "3d",
-        paretoViewMode: "3d",
+        dieViewMode: "2d",
+        paretoViewMode: "2d",
         dieRafId: null,
       };
 
@@ -2038,15 +2303,47 @@
       });
 
       function renderEvents() {
-        $("event-count").textContent = `${state.events.length} event${state.events.length === 1 ? "" : "s"}`;
+        $("event-count").textContent = String(state.events.length);
         if (!state.events.length) {
-          $("event-feed").innerHTML = `<li class="ev-empty">No events recorded yet.</li>`;
+          $("event-feed").innerHTML = `<li class="ev-empty">No events yet.</li>`;
           return;
         }
         $("event-feed").innerHTML = state.events
           .map((e) => `<li><span class="ev-dot ${escHtml(e.level)}" aria-hidden="true"></span><span class="ev-time">${escHtml(e.ts)}</span><span>${escHtml(e.text)}</span></li>`)
           .join("");
       }
+
+      // Guide & Glossary Modal Popup
+      function isGuideOpen() {
+        const modal = $("guide-modal");
+        return Boolean(modal && modal.classList.contains("open"));
+      }
+      function setGuideModal(open) {
+        const modal = $("guide-modal");
+        const toggleBtn = $("btn-guide-toggle");
+        if (!modal || !toggleBtn) return;
+        modal.classList.toggle("open", open);
+        modal.setAttribute("aria-hidden", String(!open));
+        toggleBtn.setAttribute("aria-expanded", String(open));
+        toggleBtn.classList.toggle("btn-toggle", open);
+        if (open) {
+          $("btn-close-guide").focus();
+        } else {
+          toggleBtn.focus();
+        }
+      }
+      $("btn-guide-toggle").addEventListener("click", () => setGuideModal(!isGuideOpen()));
+      $("btn-close-guide").addEventListener("click", () => setGuideModal(false));
+      $("guide-modal").addEventListener("click", (e) => {
+        if (e.target === $("guide-modal")) setGuideModal(false);
+      });
+      document.querySelectorAll("[data-jump-tab]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const idx = Number(btn.dataset.jumpTab);
+          if (Number.isInteger(idx)) activateTab(idx);
+          setGuideModal(false);
+        });
+      });
 
       function pushEvent(text, level = "info") {
         const ts = timeFmt.format(new Date());
@@ -2165,10 +2462,14 @@
           url.searchParams.set("tab", t.key);
           history.replaceState(null, "", url.toString());
         } catch (_) {}
-        if (t.key === "live" && state.dieViewMode === "3d") requestDieRender();
+        if (t.key === "live") {
+          renderChart();
+          if (state.dieViewMode === "3d") requestDieRender();
+        }
         if (t.key === "bench") {
           if (!state.benchData) loadBench(false);
           else if (state.paretoViewMode === "3d") renderPareto3D();
+          else renderBench();
         }
         if (t.key === "cluster") initClusterTab();
       }
@@ -2218,6 +2519,17 @@
       document.addEventListener("keydown", (e) => {
         if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT" || e.target.isContentEditable)) return;
         if (e.metaKey || e.ctrlKey || e.altKey) return;
+        if (e.key === "Escape" && isGuideOpen()) {
+          e.preventDefault();
+          setGuideModal(false);
+          return;
+        }
+        if (e.key === "?") {
+          e.preventDefault();
+          setGuideModal(!isGuideOpen());
+          return;
+        }
+        if (isGuideOpen()) return;
         if (e.key === "1") activateTab(0);
         else if (e.key === "2") activateTab(1);
         else if (e.key === "3") activateTab(2);
@@ -2283,8 +2595,8 @@
         $("btn-slice-toggle").disabled = unsupported;
         $("ctrl-sm-slider").disabled = unsupported;
         $("btn-apply-sm").disabled = unsupported;
-        $("sm-align-note").textContent = state.minPart > 0
-          ? `Granularity: min ${state.minPart} SMs · step ${state.alignSms || state.minPart} SMs`
+        $("ctrl-sm-bounds").textContent = state.minPart > 0
+          ? `Step ${step} SMs · range ${minPart}–${maxU} of ${total}`
           : "-";
       }
 
@@ -2301,10 +2613,20 @@
         return `SM ${smIdx} · Idle / unobserved in last probe`;
       }
 
+      // Shared SM grid geometry so 2D Grid and 3D Die always display the exact same row/column positions
+      function smGridCols(total) {
+        if (total <= 16) return 4;
+        if (total <= 36) return 6;
+        if (total % 12 === 0 || total > 60) return 12;
+        return 10;
+      }
+
       function renderSmMap() {
         const frame = state.smidFrame;
         const total = Math.max(8, Math.min(144, (frame && frame.total_sms) || state.totalSms || 60));
+        const cols = smGridCols(total);
         const grid = $("sm-die-grid");
+        grid.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
 
         const uSet = new Set((frame && frame.urgent_smids) || []);
         const bSet = new Set((frame && frame.bg_smids) || []);
@@ -2343,7 +2665,7 @@
         if (!frame) {
           pill.className = "tag tag-neutral";
           pill.textContent = "PENDING";
-          $("sm-map-meta").textContent = `${total} total SMs · awaiting /api/smid…`;
+          $("sm-map-meta").textContent = `${total} SMs · awaiting probe…`;
           $("sm-geometry-note").textContent = "-";
         } else {
           if (frame.disjoint) {
@@ -2353,10 +2675,12 @@
             pill.className = "tag tag-fail";
             pill.textContent = "COLLIDING";
           }
-          $("sm-map-meta").textContent = `${total} total SMs · source: ${frame.probe_source} · target ${frame.urgent_sms_target} urgent SMs`;
+          $("sm-map-meta").textContent = frame.slice_enabled
+            ? `${total} SMs · Green Context active`
+            : `${total} SMs · unpartitioned shared streams`;
           $("sm-geometry-note").textContent = frame.disjoint
-            ? `Urgent ${frame.urgent_smids.length} SMs · BG ${frame.bg_smids.length} SMs · 0 collisions`
-            : `Collision across ${frame.collision_smids.length} SMs (urgent ${frame.urgent_smids.length} ∩ bg ${frame.bg_smids.length})`;
+            ? `${frame.urgent_smids.length} urgent · ${frame.bg_smids.length} bg · 0 collisions`
+            : `${frame.collision_smids.length} colliding SMs (urgent ${frame.urgent_smids.length} ∩ bg ${frame.bg_smids.length})`;
         }
 
         if (state.dieViewMode === "3d") requestDieRender();
@@ -2371,7 +2695,7 @@
         if (tile) $("sm-hover-detail").textContent = describeSmRole(Number(tile.dataset.sm));
       });
       $("sm-die-grid").addEventListener("mouseleave", () => {
-        $("sm-hover-detail").textContent = "Hover or focus any SM tile to inspect assignment";
+        $("sm-hover-detail").textContent = "Hover any SM to inspect";
       });
 
       async function postSlice(enabled, urgentSms) {
@@ -2507,10 +2831,7 @@
         const pPct = s.power_w != null && s.power_limit_w ? Math.min(100, (100 * s.power_w) / s.power_limit_w) : 0;
         $("kpi-power").textContent = fmtNum(s.power_w, 1, " W");
         $("kpi-power-pct").textContent = s.power_w != null && s.power_limit_w ? `${pPct.toFixed(0)}% of cap` : "-";
-        const boundsStr = Array.isArray(cap.power_bounds_w) && cap.power_bounds_w.length === 2
-          ? ` (${cap.power_bounds_w[0].toFixed(0)}–${cap.power_bounds_w[1].toFixed(0)} W)`
-          : "";
-        $("kpi-power-sub").textContent = `Cap: ${fmtNum(s.power_limit_w, 1, " W")}${boundsStr}`;
+        $("kpi-power-sub").textContent = `Cap: ${fmtNum(s.power_limit_w, 1, " W")}`;
         $("kpi-energy-sub").textContent = s.energy_mj != null ? `${(s.energy_mj / 1e6).toFixed(1)} kJ` : "";
         setMeterScale($("meter-power"), pPct);
         $("meter-power").style.background = pPct > 92 ? "#f59e0b" : "#10b981";
@@ -2523,8 +2844,8 @@
         tempEl.textContent = s.temp_c != null ? `${s.temp_c} °C` : "-";
         tempEl.className = "kpi-value mono " + (frame.is_thermal_throttled ? "val-danger" : (frame.thermal_headroom_c != null && frame.thermal_headroom_c < 10 ? "val-warn" : ""));
         $("kpi-headroom").textContent = frame.thermal_headroom_c != null ? `${frame.thermal_headroom_c.toFixed(0)} °C margin` : "-";
-        $("kpi-temp-sub").textContent = slowC != null ? `Slowdown: ${slowC} °C` : "Slowdown: --";
-        $("kpi-temp-shut").textContent = shutC != null ? `Shutdown: ${shutC} °C` : "Scale 0–100 °C";
+        $("kpi-temp-sub").textContent = slowC != null ? `Slowdown: ${slowC} °C` : "Slowdown: -";
+        $("kpi-temp-shut").textContent = shutC != null ? `Shutdown: ${shutC} °C` : "";
         setMeterScale($("meter-temp"), s.temp_c != null ? Math.min(100, temp) : 0);
         const nearSlow = slowC != null && s.temp_c != null && s.temp_c >= slowC - 10;
         $("meter-temp").style.background = frame.is_thermal_throttled ? "#ef4444" : (nearSlow ? "#f59e0b" : "#10b981");
@@ -2536,11 +2857,12 @@
           tickTempSlow.style.display = "none";
         }
 
-        // KPI 3: Clock & Load (+ live P-state)
+        // KPI 3: SM Clock & Load (+ live P-state)
         const maxClk = s.max_sm_clock_mhz;
-        const clkRatio = s.sm_clock_mhz != null && maxClk ? ` / ${maxClk}` : "";
-        $("kpi-clock").textContent = s.sm_clock_mhz != null ? `${s.sm_clock_mhz} MHz` : "-";
-        $("kpi-clock").title = maxClk ? `Current SM clock (${s.sm_clock_mhz ?? "-"} MHz) vs max (${maxClk} MHz)` : "";
+        $("kpi-clock").textContent = s.sm_clock_mhz != null
+          ? (maxClk ? `${s.sm_clock_mhz} / ${maxClk} MHz` : `${s.sm_clock_mhz} MHz`)
+          : "-";
+        $("kpi-clock").title = maxClk ? `Current SM clock (${s.sm_clock_mhz ?? "-"} MHz) vs. max SM clock (${maxClk} MHz)` : "";
         const pstateEl = $("kpi-pstate");
         if (s.pstate != null) {
           pstateEl.style.display = "";
@@ -2552,7 +2874,7 @@
         const regEl = $("kpi-regime");
         regEl.textContent = REGIME_HINT_LABELS[frame.regime_hint] || frame.regime_hint;
         regEl.className = "tag " + (frame.regime_hint === "memory_bw" ? "tag-warn" : (frame.regime_hint === "compute" ? "tag-pass" : "tag-neutral"));
-        $("kpi-memclock").textContent = `Mem: ${s.mem_clock_mhz != null ? s.mem_clock_mhz + " MHz" : "-"}${clkRatio ? " · Max " + maxClk : ""}`;
+        $("kpi-memclock").textContent = `Mem: ${s.mem_clock_mhz != null ? s.mem_clock_mhz + " MHz" : "-"}`;
         $("kpi-util").textContent = `GPU ${s.gpu_util_pct ?? "-"}% · Mem ${s.mem_util_pct ?? "-"}%`;
         setMeterScale($("meter-gpu"), s.gpu_util_pct ?? 0);
 
@@ -2567,7 +2889,7 @@
         sohStatusEl.className = "mono" + (hasSoh ? "" : " val-muted");
         $("kpi-throttle").textContent = s.throttle_labels.length ? `Active: ${s.throttle_labels.join(", ")}` : "No throttling";
         const eccUnc = s.ecc_uncorrected_total || 0;
-        $("kpi-soh-floor").textContent = eccUnc > 0 ? `ECC unc: ${eccUnc}` : "Floor: 85";
+        $("kpi-soh-floor").textContent = eccUnc > 0 ? `ECC unc: ${eccUnc}` : "";
         setMeterScale($("meter-soh"), hasSoh ? Math.min(100, soh) : 0);
         $("meter-soh").style.background = hasSoh ? (soh < 85 ? "#ef4444" : "#10b981") : "#6e7782";
 
@@ -2605,22 +2927,22 @@
 
         const rows = [
           ["Model", escHtml(cap.name), false],
-          ["Compute units", escHtml(cap.total_compute_units > 0 ? `${cap.total_compute_units} SMs` : "n/a"), false],
           ["VRAM & L2", vramHtml, true],
-          ["Hardware isolation", escHtml(isoLabel), false],
-          ["PCIe & link I/O", escHtml(pcieText), false],
-          ["PCI bus address", escHtml(cap.pci_bus_id || "n/a"), false],
-          ["Power control", escHtml(cap.supports_power_cap ? "Writable" : "Read-only" + (cap.power_default_limit_w ? ` (default ${cap.power_default_limit_w.toFixed(0)} W)` : "")), false],
+          ["Isolation", escHtml(isoLabel), false],
+          ["PCIe link", escHtml(pcieText), false],
+          ["PCI bus", escHtml(cap.pci_bus_id || "n/a"), false],
         ];
-        $("device-kv").innerHTML = rows.map(([k, v, isRaw]) =>
-          `<li class="kv-row"><span class="kv-key">${escHtml(k)}</span><span class="kv-val mono">${isRaw ? v : v}</span></li>`
+        $("device-kv").innerHTML = rows.map(([k, v]) =>
+          `<li class="kv-row"><span class="kv-key">${escHtml(k)}</span><span class="kv-val mono">${v}</span></li>`
         ).join("");
-        $("dev-hw-energy").textContent = `HW energy: ${cap.supports_hw_energy ? "active" : "trapezoid"}`;
+        $("dev-hw-energy").textContent = `Energy: ${cap.supports_hw_energy ? "HW counter" : "trapezoid"}`;
         const noteEl = $("sm-device-note");
         if (state.latestDevices && state.latestDevices.length > 1 && state.selectedGpu !== state.monitoredDeviceIndex) {
-          noteEl.innerHTML = `<strong>Note:</strong> Viewing telemetry for GPU ${escHtml(cap.device_index)}, while live <span class="mono">%smid</span> probing monitors GPU ${escHtml(state.monitoredDeviceIndex)}.`;
+          noteEl.style.display = "";
+          noteEl.innerHTML = `<strong>Note:</strong> Showing telemetry for GPU ${escHtml(cap.device_index)}; live <span class="mono">%smid</span> probing monitors GPU ${escHtml(state.monitoredDeviceIndex)}.`;
         } else {
-          noteEl.innerHTML = `<strong>Enable SM Slicing</strong> assigns disjoint Green Context SMs to urgent vs background streams; when disabled, all SMs are shared.`;
+          noteEl.style.display = "none";
+          noteEl.textContent = "";
         }
         syncHardwareControllers(cap, s);
         if (state.dieViewMode === "3d") requestDieRender();
@@ -2629,15 +2951,19 @@
       function renderChart() {
         const svg = $("telemetry-svg");
         const pts = (state.history.get(state.selectedGpu) || []).slice(-state.windowSize);
-        const W = 760, H = 248, padL = 38, padR = 54, padT = 16, padB = 22;
+        const rect = svg.getBoundingClientRect();
+        const W = Math.max(360, Math.round(rect.width) || 960);
+        const H = Math.max(220, Math.round(rect.height) || 290);
+        svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+        const padL = 42, padR = 58, padT = 18, padB = 24;
         const innerW = W - padL - padR, innerH = H - padT - padB;
-        $("chart-meta").textContent = `${pts.length} of ${state.windowSize} ticks · 0–100 scale (% cap / °C / %)`;
+        $("chart-meta").textContent = `${pts.length}/${state.windowSize} ticks · 0–100 (% / °C)`;
 
         let html = "";
         [0, 25, 50, 75, 100].forEach((v) => {
           const y = padT + innerH * (1 - v / 100);
-          html += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#1f2329" stroke-width="1"/>`;
-          html += `<text x="${padL - 6}" y="${y + 4}" text-anchor="end" fill="#6e7885" font-size="10" font-family="var(--font-mono)">${v}</text>`;
+          html += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="#1f2329" stroke-width="1"/>`;
+          html += `<text x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="#6e7885" font-size="11" font-family="var(--font-mono)">${v}</text>`;
         });
 
         const tooltip = $("chart-tooltip");
@@ -2650,7 +2976,7 @@
             { key: "gpu", field: "gpu", color: "#38bdf8", fill: "rgba(56,189,248,0.06)", suffix: "%" },
             { key: "mem", field: "mem", color: "#ef4444", fill: null, suffix: "%" },
           ];
-          const usedLabelY = [];
+          const endLabels = [];
           const baseY = (padT + innerH).toFixed(1);
           seriesDefs.forEach((sd) => {
             if (!state.visibleSeries[sd.key]) return;
@@ -2684,12 +3010,28 @@
             const lastPt = lastSeg[lastSeg.length - 1];
             const lx = xAt(lastPt.i);
             const ly = yAt(lastPt.v);
-            let labelY = ly + 3.5;
-            while (usedLabelY.some((prev) => Math.abs(prev - labelY) < 12)) labelY -= 12;
-            labelY = Math.max(padT + 8, Math.min(H - padB, labelY));
-            usedLabelY.push(labelY);
-            html += `<circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="3" fill="${sd.color}"/>`;
-            html += `<text x="${(W - padR + 7).toFixed(1)}" y="${labelY.toFixed(1)}" fill="${sd.color}" font-size="10" font-family="var(--font-mono)">${Math.round(lastPt.v)}${sd.suffix}</text>`;
+            html += `<circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="3.5" fill="${sd.color}"/>`;
+            endLabels.push({ y: ly + 4, color: sd.color, text: `${Math.round(lastPt.v)}${sd.suffix}` });
+          });
+
+          // Resolve overlapping right-edge labels cleanly without distortion
+          endLabels.sort((a, b) => a.y - b.y);
+          const minGap = 15;
+          for (let i = 1; i < endLabels.length; i++) {
+            if (endLabels[i].y - endLabels[i - 1].y < minGap) {
+              endLabels[i].y = endLabels[i - 1].y + minGap;
+            }
+          }
+          const maxY = H - padB + 4;
+          for (let i = endLabels.length - 1; i >= 0; i--) {
+            if (endLabels[i].y > maxY) endLabels[i].y = maxY;
+            if (i < endLabels.length - 1 && endLabels[i + 1].y - endLabels[i].y < minGap) {
+              endLabels[i].y = endLabels[i + 1].y - minGap;
+            }
+          }
+          endLabels.forEach((lb) => {
+            const clampedY = Math.max(padT + 8, Math.min(maxY, lb.y));
+            html += `<text x="${(W - padR + 8).toFixed(1)}" y="${clampedY.toFixed(1)}" fill="${lb.color}" font-size="11" font-family="var(--font-mono)">${lb.text}</text>`;
           });
 
           const activeIdx = state.hoverIdx != null ? Math.min(state.hoverIdx, pts.length - 1) : null;
@@ -2710,8 +3052,7 @@
             $("chart-readout").textContent = `Tick ${activeIdx + 1}/${pts.length} (t=${p.t.toFixed(1)}s)`;
           } else {
             tooltip.classList.remove("visible");
-            const last = pts[pts.length - 1];
-            $("chart-readout").textContent = `Latest t=${last.t.toFixed(1)}s · ${fmtNum(last.powerW, 1, "W")} · ${last.temp ?? "-"}°C`;
+            $("chart-readout").textContent = "Hover or ←/→ to inspect";
           }
         }
         svg.innerHTML = html;
@@ -2721,8 +3062,10 @@
         const pts = (state.history.get(state.selectedGpu) || []).slice(-state.windowSize);
         if (pts.length < 2) return;
         const rect = e.currentTarget.getBoundingClientRect();
-        const svgX = ((e.clientX - rect.left) / Math.max(rect.width, 1)) * 760;
-        const rel = Math.max(0, Math.min(1, (svgX - 38) / (760 - 38 - 54)));
+        const W = Math.max(360, Math.round(rect.width) || 960);
+        const padL = 42, padR = 58;
+        const svgX = e.clientX - rect.left;
+        const rel = Math.max(0, Math.min(1, (svgX - padL) / Math.max(1, W - padL - padR)));
         state.hoverIdx = Math.round(rel * (pts.length - 1));
         renderChart();
       });
@@ -2743,7 +3086,7 @@
 
       function onTick(payload) {
         $("app-version").textContent = `v${payload.version}`;
-        $("dev-sample-rate").textContent = `Polling: ${payload.interval_ms} ms`;
+        $("dev-sample-rate").textContent = `Poll: ${payload.interval_ms} ms`;
         state.latestDevices = payload.devices || [];
         state.hasBenchJson = Boolean(payload.has_bench_json);
         state.clusterEnabled = Boolean(payload.cluster_enabled);
@@ -2919,7 +3262,7 @@
           showToast(`Failed to load benchmark JSON: ${err}`, "danger");
         } finally {
           btn.disabled = false;
-          btn.textContent = "Reload Data";
+          btn.textContent = "Reload";
         }
       }
 
@@ -3003,14 +3346,19 @@
         const solo = (data.solos || {})[state.benchRegime];
         const probe = data.nway_split_probe;
         const devName = (data.device && data.device.device_name) || "GPU";
-        const roundsStr = data.rounds != null ? `${data.rounds} ABBA rounds` : "ABBA benchmark";
+        const roundsStr = data.rounds != null ? `${data.rounds} ABBA rounds` : "ABBA";
         $("bench-meta").textContent = `${devName} · ${roundsStr}`;
-        $("bench-method-left").textContent = `Measured on ${devName} · ${data.rounds ?? "-"} mirrored ABBA rounds · open-loop fixed arrivals · uncensored tails · Student-t 95% CIs`;
-        $("bench-probe-meta").textContent = probe && Array.isArray(probe.actual_sms) ? `3-way probe [${probe.actual_sms.join(",")}] disjoint=${probe.pairwise_disjoint}` : "";
+        const meterName = (data.energy_sources_observed || []).includes("nvml_hardware_counter")
+          ? "NVML HW energy"
+          : ((data.energy_sources_observed || []).join(", ") || "power meter");
+        $("bench-method-left").textContent = `Open-loop fixed arrivals · ${data.window_s ?? "-"} s windows · ${meterName} · 95% CIs`;
+        $("bench-probe-meta").textContent = probe && Array.isArray(probe.actual_sms)
+          ? `3-way SM probe [${probe.actual_sms.join("/")}] ${probe.pairwise_disjoint ? "disjoint" : "overlapping"}`
+          : "";
         const soloSlaStr = solo && Number.isFinite(solo.sla_ms) ? solo.sla_ms.toFixed(3) : "-";
         const soloClkStr = solo && Number.isFinite(solo.mean_sm_clock_mhz) ? solo.mean_sm_clock_mhz.toFixed(0) : "-";
         $("bench-sla-meta").textContent = solo ? `Solo SLA ${soloSlaStr} ms (${soloClkStr} MHz)` : "-";
-        $("bench-arrival-meta").textContent = `Workload ID: ${state.benchRegime} · bg_ring_depth=${data.bg_ring_depth ?? "-"} · meter=${(data.energy_sources_observed || []).join(",") || "-"}`;
+        $("bench-arrival-meta").textContent = `Regime: ${labelRegime(state.benchRegime)}`;
 
         const conds = (data.summary || {})[state.benchRegime] || {};
         const rows = currentBenchRows();
@@ -3044,8 +3392,13 @@
           $("bench-verdict").textContent = "Benchmark metrics loaded.";
         }
 
-        // Pareto SVG with shaded target zone (SLA >= 80%, BG >= 80%) and non-overlapping labels
-        const pW = 640, pH = 248, pL = 46, pR = 26, pT = 18, pB = 34;
+        // Pareto SVG with 1:1 pixel viewBox, shaded target zone (SLA >= 80%, BG >= 80%), and non-overlapping labels
+        const pSvg = $("pareto-svg");
+        const pRect = pSvg.getBoundingClientRect();
+        const pW = Math.max(360, Math.round(pRect.width) || 720);
+        const pH = Math.max(240, Math.round(pRect.height) || 300);
+        pSvg.setAttribute("viewBox", `0 0 ${pW} ${pH}`);
+        const pL = 48, pR = 28, pT = 20, pB = 36;
         const pIW = pW - pL - pR, pIH = pH - pT - pB;
         const xBg = (bg) => pL + ((Math.max(55, Math.min(104, bg)) - 55) / 49) * pIW;
         const ySla = (sla) => pT + pIH * (1 - Math.max(0, Math.min(100, sla)) / 100);
@@ -3252,9 +3605,8 @@
           $("fabric-link-count").textContent = `${edgeLoads.length} measured/fabric links`;
 
           const imp = data.site_impact;
-          const fleetTag = data.fleet_source ? ` · Fleet: ${data.fleet_source}` : "";
           $("plan-impact-note").textContent =
-            `Reference 1024-GPU site projection: ${imp.saved_mwh.toFixed(1)} MWh/yr saved · ${intFmt.format(Math.round(imp.saved_water_l))} L/yr direct water (+${intFmt.format(Math.round(imp.nordic_water_l))} L/yr Nordic shift) · €${intFmt.format(Math.round(imp.saved_eur))}/yr${fleetTag}.`;
+            `Ref. 1024-GPU projection: ${imp.saved_mwh.toFixed(1)} MWh/yr · ${intFmt.format(Math.round(imp.saved_water_l))} L/yr water (+${intFmt.format(Math.round(imp.nordic_water_l))} L Nordic shift) · €${intFmt.format(Math.round(imp.saved_eur))}/yr`;
           showToast(`Safety Twin selected ${labelPlan(data.selected.plan_id)} (${data.controller_ms.toFixed(2)} ms).`, "ok");
           pushEvent(`Cluster twin (${data.burst ? "burst" : "normal"}, ${data.offline ? "offline" : "online"}) → ${data.selected.plan_id}`, "ok");
         } catch (err) {
@@ -3287,10 +3639,12 @@
         errEl.classList.remove("visible");
 
         const btn = $("btn-run-hier");
+        const liveBadge = $("hier-live-badge");
         btn.dataset.busy = "1";
         btn.disabled = true;
         btn.innerHTML = `<span class="spinner" aria-hidden="true"></span> Running…`;
         $("hier-meta").textContent = "Running live 4-tier ablation…";
+        if (liveBadge) { liveBadge.className = "tag tag-info"; liveBadge.textContent = "RUNNING…"; }
         try {
           const workers = Number(wEl.value);
           const rounds = Number(rEl.value);
@@ -3306,6 +3660,7 @@
             $("sim-unavailable-text").textContent = r.error || "Live GPU/NVML hardware unavailable for 4-tier control.";
             $("sim-unavailable-banner").classList.add("visible");
             $("hier-meta").textContent = res.status === 501 ? "Requires coreweir-cluster" : "Live GPU/NVML unavailable";
+            if (liveBadge) { liveBadge.className = "tag tag-warn"; liveBadge.textContent = "UNAVAILABLE"; }
             $("hier-bars-eta").innerHTML = `<p class="note-text">Live 4-tier ablation unavailable on this host.</p>`;
             $("hier-bars-bg").innerHTML = `<p class="note-text">Live 4-tier ablation unavailable on this host.</p>`;
             $("hier-tbody").innerHTML = `<tr><td colspan="8" class="val-muted">Start monitor via coreweir-cluster on a CUDA/NVML host to run live 4-tier ablations.</td></tr>`;
@@ -3314,6 +3669,7 @@
           }
           if (!res.ok) throw new Error(r.error || "Hierarchy ablation failed");
           $("sim-unavailable-banner").classList.remove("visible");
+          if (liveBadge) { liveBadge.className = "tag tag-pass"; liveBadge.textContent = "LIVE MEASURED"; }
 
           // Populate dedicated measured Host OS & Loopback strip
           if (r.os_host || r.loopback_fabric) {
@@ -3389,6 +3745,7 @@
           pushEvent(`Live 4-tier ablation complete (${r.config.n_workers} workers × ${r.config.rounds} rounds)`, "ok");
         } catch (err) {
           $("hier-meta").textContent = "Ablation failed";
+          if (liveBadge) { liveBadge.className = "tag tag-fail"; liveBadge.textContent = "ERROR"; }
           $("hier-bars-eta").innerHTML = `<p class="note-text">Ablation failed — see error banner.</p>`;
           $("hier-bars-bg").innerHTML = `<p class="note-text">Ablation failed — see error banner.</p>`;
           $("hier-tbody").innerHTML = `<tr><td colspan="8" class="val-muted">Ablation failed — see error banner for details.</td></tr>`;
@@ -3430,7 +3787,7 @@
           $("ctrl-sm-val").textContent = `${clampedU} SMs`;
           syncSplitPresetsPressed(clampedU);
         }
-        $("ctrl-sm-bounds").textContent = `Range: ${minP}–${maxU} SMs (step ${step}) · total ${total}`;
+        $("ctrl-sm-bounds").textContent = `Step ${step} SMs · range ${minP}–${maxU} of ${total}`;
         const capName = (cap && cap.partition_capability) || state.partitionCapability;
         const unsupported = state.totalSms === 0 || (capName != null && capName !== "HardwareGreenContext");
         smSlider.disabled = Boolean(unsupported);
@@ -3443,16 +3800,17 @@
         const smSt = $("ctrl-sm-status");
         if (state.sliceEnabled) {
           smSt.className = "tag tag-pass";
-          smSt.textContent = `SLICED (${activeU}u / ${Math.max(0, total - activeU)}b)`;
+          smSt.textContent = `${activeU}u / ${Math.max(0, total - activeU)}b`;
         } else {
           smSt.className = "tag tag-neutral";
-          smSt.textContent = "UNPARTITIONED (shared)";
+          smSt.textContent = "SHARED";
         }
 
         if (cap && snap) {
           state.lastGpuUtil = snap.gpu_util_pct ?? state.lastGpuUtil;
           state.lastTempC = snap.temp_c ?? state.lastTempC;
           state.lastPowerLimitW = snap.power_limit_w ?? state.lastPowerLimitW;
+          const pCard = $("ctrl-power-card");
           const pSlider = $("ctrl-power-slider");
           const pApply = $("btn-apply-power");
           const pReset = $("btn-reset-power");
@@ -3462,18 +3820,23 @@
             pSlider.max = String(Math.floor(bounds[1]));
           }
           const supportsCap = Boolean(cap.supports_power_cap);
+          if (pCard) pCard.classList.toggle("readonly", !supportsCap);
           pSlider.disabled = !supportsCap;
           pApply.disabled = !supportsCap;
           pReset.disabled = !supportsCap || !state.powerSliderTouched;
+          const restoreEl = $("ctrl-power-restore");
 
           if (supportsCap) {
             $("ctrl-power-bounds").textContent = bounds
-              ? `NVML bounds: ${bounds[0].toFixed(0)}–${bounds[1].toFixed(0)} W`
-              : "NVML bounds: unavailable";
+              ? `Bounds: ${bounds[0].toFixed(0)}–${bounds[1].toFixed(0)} W`
+              : "Bounds unavailable";
+            if (restoreEl) restoreEl.style.display = "";
           } else {
+            const defTxt = cap.power_default_limit_w ? ` · default ${cap.power_default_limit_w.toFixed(0)} W` : "";
             $("ctrl-power-bounds").textContent = bounds
-              ? `Read-only VBIOS (${bounds[0].toFixed(0)}–${bounds[1].toFixed(0)} W fixed)`
-              : "Read-only VBIOS (power limit write unsupported)";
+              ? `Bounds ${bounds[0].toFixed(0)}–${bounds[1].toFixed(0)} W${defTxt}`
+              : `Read-only VBIOS${defTxt}`;
+            if (restoreEl) restoreEl.style.display = "none";
             const pst = $("ctrl-power-status");
             pst.className = "tag tag-warn";
             pst.textContent = "READ-ONLY VBIOS";
@@ -3546,7 +3909,7 @@
           showToast(String(err), "danger");
         } finally {
           btn.disabled = false;
-          btn.textContent = "Apply Cap";
+          btn.textContent = "Apply";
           $("btn-reset-power").disabled = !state.powerSliderTouched;
         }
       });
@@ -3829,7 +4192,7 @@
 
         const frame = state.smidFrame;
         const total = Math.max(8, Math.min(144, (frame && frame.total_sms) || state.totalSms || 60));
-        const cols = total <= 16 ? 4 : (total <= 36 ? 6 : (total <= 60 ? 10 : 12));
+        const cols = smGridCols(total);
         const rows = Math.ceil(total / cols);
 
         const uSet = new Set((frame && frame.urgent_smids) || []);
@@ -3840,6 +4203,8 @@
         const spacing = 0.88;
         const halfW = ((cols - 1) * spacing) * 0.5 + 0.72;
         const halfD = ((rows - 1) * spacing) * 0.5 + 0.72;
+        // Scale camera distance cleanly to die span so 12-wide dies match 2D Grid with full margin
+        dieCam.dist = Math.max(12.5, Math.max(halfW, halfD) * 2.55);
         const proj = buildCamera(dieCam, cw, ch);
 
         // Subtle perspective ground reference grid under the package
@@ -3902,7 +4267,7 @@
         };
 
         const hw = 0.30;
-        const showIds = dieCam.zoom >= 1.15 || dieCam.pitch > 58 * DEG;
+        const showIds = dieCam.zoom >= 0.95 || dieCam.pitch > 55 * DEG;
         dieHitZones = [];
 
         for (const p of pillars) {
@@ -3952,7 +4317,7 @@
             dieHoverSm = hit;
             $("sm-hover-detail").textContent = hit >= 0
               ? describeSmRole(hit)
-              : "Hover or focus any SM pillar/tile to inspect assignment";
+              : "Hover any SM to inspect";
             requestDieRender();
           }
         },
@@ -4242,7 +4607,14 @@
         $("btn-pareto-2d").setAttribute("aria-pressed", String(mode === "2d"));
         $("pareto-3d-wrap").style.display = mode === "3d" ? "flex" : "none";
         $("pareto-svg").style.display = mode === "2d" ? "block" : "none";
+        const sub = $("pareto-sub");
+        if (sub) {
+          sub.textContent = mode === "3d"
+            ? "3D Pareto cube: BG Retained (X) × Goodput/J (Y) × Urgent SLA (Z)"
+            : "Urgent SLA met vs. background throughput retained";
+        }
         if (mode === "3d") renderPareto3D();
+        else if (state.benchData) renderBench();
       }
       $("btn-pareto-3d").addEventListener("click", () => setParetoViewMode("3d"));
       $("btn-pareto-2d").addEventListener("click", () => setParetoViewMode("2d"));
@@ -4270,6 +4642,17 @@
         }
       }
 
+      window.addEventListener("resize", () => {
+        if ($("panel-live").classList.contains("active")) {
+          renderChart();
+          if (state.dieViewMode === "3d") requestDieRender();
+        }
+        if ($("panel-bench").classList.contains("active") && state.benchData) {
+          if (state.paretoViewMode === "3d") renderPareto3D();
+          else renderBench();
+        }
+      });
+
       // Restore initial tab from ?tab= query parameter if present
       try {
         const initTab = new URL(window.location.href).searchParams.get("tab");
@@ -4279,6 +4662,7 @@
 
       updateSlicePresets();
       renderSmMap();
+      renderChart();
       requestDieRender();
       refreshSnapshotMeta();
       connectStream();
