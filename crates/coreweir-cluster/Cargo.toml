@@ -1,0 +1,28 @@
+[package]
+name = "coreweir-cluster"
+version = "0.4.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "[SIMULATED] Cross-layer fabric routing, GPU SoH modeling, Safety-Twin, and 4-tier cluster simulator for CoreWeir"
+readme = "../../README.md"
+repository = "https://github.com/coreweir/coreweir"
+keywords = ["gpu", "cluster", "routing", "scheduler", "simulation"]
+categories = ["science", "algorithms", "simulation", "command-line-utilities"]
+
+[features]
+default = ["cli"]
+cli = ["dep:clap"]
+full = ["cli", "coreweir/full"]
+
+[dependencies]
+coreweir = { path = "../..", default-features = false }
+clap = { version = "4.6", features = ["derive"], optional = true }
+microlp = "0.9"
+rand = { version = "0.10", features = ["chacha"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[[bin]]
+name = "coreweir-cluster"
+path = "src/bin/coreweir_cluster.rs"
+required-features = ["cli"]

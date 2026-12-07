@@ -263,6 +263,10 @@ fn apply_env(cmd: &mut Command, vars: &[(String, String)]) {
     }
 }
 
+fn resolve_target_profile_dir(out_dir: &Path) -> Option<PathBuf> {
+    out_dir.ancestors().nth(3).map(Path::to_path_buf)
+}
+
 fn build_cuda_windows(
     target_triple: &str,
     out_dir: &Path,
@@ -274,6 +278,7 @@ fn build_cuda_windows(
     let cuda_lib_x64 = cuda_root.join("lib").join("x64");
     let cuda_src = manifest_dir.join("cuda").join("coreweir_cuda.cu");
     let cuda_include = manifest_dir.join("cuda");
+    let cw_include = manifest_dir.join("include");
 
     let msvc = locate_msvc_tools(target_triple);
     let obj_path = out_dir.join("coreweir_cuda.obj");
@@ -296,6 +301,8 @@ fn build_cuda_windows(
         "/MD",
         "-I",
         &cuda_include.to_string_lossy(),
+        "-I",
+        &cw_include.to_string_lossy(),
         "-c",
         &cuda_src.to_string_lossy(),
         "-o",
@@ -334,6 +341,70 @@ fn build_cuda_windows(
         );
     }
 
+    let shared_dir = out_dir.join("shared");
+    std::fs::create_dir_all(&shared_dir)
+        .unwrap_or_else(|e| panic!("Failed to create {}: {e}", shared_dir.display()));
+    let shared_dll = shared_dir.join("coreweir_cuda.dll");
+    let shared_implib = shared_dir.join("coreweir_cuda_dll.lib");
+    let _ = std::fs::remove_file(&shared_dll);
+    let _ = std::fs::remove_file(&shared_implib);
+
+    let mut shared_cmd = Command::new(&nvcc);
+    apply_env(&mut shared_cmd, &msvc.env_vars);
+    shared_cmd.arg("-O3");
+    shared_cmd.args(gencode_args);
+    shared_cmd.args([
+        "--shared",
+        "-DCW_BUILD_DLL",
+        "-ccbin",
+        &host_ccbin,
+        "--allow-unsupported-compiler",
+        "-Xcompiler",
+        "/MD",
+        "-I",
+        &cuda_include.to_string_lossy(),
+        "-I",
+        &cw_include.to_string_lossy(),
+        "-L",
+        &cuda_lib_x64.to_string_lossy(),
+        &cuda_src.to_string_lossy(),
+        "-o",
+        &shared_dll.to_string_lossy(),
+        "-Xlinker",
+        &format!("/IMPLIB:{}", shared_implib.display()),
+        "-lcuda",
+        "-lcublas",
+        "-lcudart_static",
+    ]);
+
+    let shared_out = shared_cmd
+        .output()
+        .unwrap_or_else(|e| panic!("Failed to launch nvcc shared ({}): {e}", nvcc.display()));
+    if !shared_out.status.success() {
+        panic!(
+            "nvcc shared build failed (status {:?}):\nSTDOUT:\n{}\nSTDERR:\n{}",
+            shared_out.status.code(),
+            String::from_utf8_lossy(&shared_out.stdout),
+            String::from_utf8_lossy(&shared_out.stderr)
+        );
+    }
+
+    let mut exported_shared = shared_dll.clone();
+    if let Some(profile_dir) = resolve_target_profile_dir(out_dir) {
+        if profile_dir.is_dir() {
+            let dest_dll = profile_dir.join("coreweir_cuda.dll");
+            std::fs::copy(&shared_dll, &dest_dll).unwrap_or_else(|e| {
+                panic!(
+                    "Failed to copy {} to {}: {e}",
+                    shared_dll.display(),
+                    dest_dll.display()
+                )
+            });
+            exported_shared = dest_dll;
+        }
+    }
+
+    println!("cargo:rustc-env=COREWEIR_SHARED_LIB={}", exported_shared.display());
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-search=native={}", cuda_lib_x64.display());
     println!("cargo:rustc-link-lib=static=coreweir_cuda");
@@ -404,6 +475,7 @@ fn build_cuda_unix(
     let nvcc = cuda_root.join("bin").join("nvcc");
     let cuda_src = manifest_dir.join("cuda").join("coreweir_cuda.cu");
     let cuda_include = manifest_dir.join("cuda");
+    let cw_include = manifest_dir.join("include");
 
     let obj_path = out_dir.join("coreweir_cuda.o");
     let lib_path = out_dir.join("libcoreweir_cuda.a");
@@ -421,6 +493,8 @@ fn build_cuda_unix(
         "-fPIC",
         "-I",
         &cuda_include.to_string_lossy(),
+        "-I",
+        &cw_include.to_string_lossy(),
         "-c",
         &cuda_src.to_string_lossy(),
         "-o",
@@ -458,7 +532,6 @@ fn build_cuda_unix(
         );
     }
 
-    println!("cargo:rustc-link-search=native={}", out_dir.display());
     let search_candidates = [
         cuda_root.join("lib64"),
         cuda_root.join("targets").join("x86_64-linux").join("lib"),
@@ -469,10 +542,88 @@ fn build_cuda_unix(
         PathBuf::from("/usr/lib64"),
         cuda_root.join("lib64").join("stubs"),
     ];
-    for dir in search_candidates {
-        if dir.is_dir() {
-            println!("cargo:rustc-link-search=native={}", dir.display());
+    let existing_lib_dirs: Vec<PathBuf> = search_candidates
+        .into_iter()
+        .filter(|dir| dir.is_dir())
+        .collect();
+
+    let shared_dir = out_dir.join("shared");
+    std::fs::create_dir_all(&shared_dir)
+        .unwrap_or_else(|e| panic!("Failed to create {}: {e}", shared_dir.display()));
+    let shared_name = if target_os == "macos" {
+        "libcoreweir_cuda.dylib"
+    } else {
+        "libcoreweir_cuda.so"
+    };
+    let shared_so = shared_dir.join(shared_name);
+    let _ = std::fs::remove_file(&shared_so);
+
+    let mut shared_cmd = Command::new(&nvcc);
+    shared_cmd.arg("-O3");
+    shared_cmd.args(gencode_args);
+    if let Ok(host_cxx) = env::var("CUDAHOSTCXX") {
+        if !host_cxx.trim().is_empty() {
+            shared_cmd.args(["-ccbin", host_cxx.trim()]);
         }
+    }
+    shared_cmd.args([
+        "--shared",
+        "-Xcompiler",
+        "-fPIC",
+        "-DCW_BUILD_DLL",
+        "-I",
+        &cuda_include.to_string_lossy(),
+        "-I",
+        &cw_include.to_string_lossy(),
+    ]);
+    for dir in &existing_lib_dirs {
+        shared_cmd.args(["-L", &dir.to_string_lossy()]);
+    }
+    shared_cmd.args([
+        &cuda_src.to_string_lossy(),
+        "-o",
+        &shared_so.to_string_lossy(),
+        "-lcuda",
+        "-lcublas",
+        "-lcudart_static",
+    ]);
+    if target_os == "linux" {
+        shared_cmd.args(["-lstdc++", "-ldl", "-lpthread", "-lrt"]);
+    } else if target_os == "macos" {
+        shared_cmd.arg("-lc++");
+    }
+
+    let shared_out = shared_cmd
+        .output()
+        .unwrap_or_else(|e| panic!("Failed to launch nvcc shared ({}): {e}", nvcc.display()));
+    if !shared_out.status.success() {
+        panic!(
+            "nvcc shared build failed (status {:?}):\nSTDOUT:\n{}\nSTDERR:\n{}",
+            shared_out.status.code(),
+            String::from_utf8_lossy(&shared_out.stdout),
+            String::from_utf8_lossy(&shared_out.stderr)
+        );
+    }
+
+    let mut exported_shared = shared_so.clone();
+    if let Some(profile_dir) = resolve_target_profile_dir(out_dir) {
+        if profile_dir.is_dir() {
+            let dest_so = profile_dir.join(shared_name);
+            std::fs::copy(&shared_so, &dest_so).unwrap_or_else(|e| {
+                panic!(
+                    "Failed to copy {} to {}: {e}",
+                    shared_so.display(),
+                    dest_so.display()
+                )
+            });
+            exported_shared = dest_so;
+        }
+    }
+
+    println!("cargo:rustc-env=COREWEIR_SHARED_LIB={}", exported_shared.display());
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    for dir in &existing_lib_dirs {
+        println!("cargo:rustc-link-search=native={}", dir.display());
     }
 
     println!("cargo:rustc-link-lib=static=coreweir_cuda");
@@ -492,6 +643,7 @@ fn build_cuda_unix(
 fn main() {
     println!("cargo:rerun-if-changed=cuda/coreweir_cuda.cu");
     println!("cargo:rerun-if-changed=cuda/coreweir_cuda.h");
+    println!("cargo:rerun-if-changed=cuda/coreweir_kernels.cuh");
     println!("cargo:rerun-if-changed=include/coreweir.h");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");

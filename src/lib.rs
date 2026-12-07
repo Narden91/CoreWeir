@@ -1,31 +1,26 @@
-//! CoreWeir universal cross-layer GPU and hierarchical AI infrastructure optimizer.
+//! CoreWeir hardware SM-slicing runtime and adaptive roofline controller (`L0`).
 //!
 //! CoreWeir maximizes **SLA-compliant useful computation per Joule** ($\eta_{\mathrm{CW}}$)
-//! across four tightly coupled control tiers:
+//! on NVIDIA GPUs via hardware SM Green Context partitioning, adaptive roofline control,
+//! and live NVML / AMDGPU sysfs telemetry:
 //!
-//! - **L0 (Silicon & Kernel):** [`backend`], [`telemetry`], [`roofline`], [`silicon`], [`nvml`], [`controller`]
-//! - **L1 (Multi-GPU Node):** [`hierarchy::NodeSupervisor`]
-//! - **L2 (Cluster, SoH & Fabric):** [`routing`], [`soh`], [`placement`], [`twin`], [`hierarchy::ClusterCoordinator`]
-//! - **L3 (Site & Fleet Policy):** [`impact`], [`hierarchy::SitePolicy`]
+//! - **L0 Hardware Runtime & Control:** [`backend`], [`controller`], [`cuda_driver`],
+//!   [`nvml`], [`roofline`], [`silicon`], [`telemetry`], [`xray`], [`monitor`], [`error`]
+//! - **RTX 5080 Silicon Benchmark (`--features cuda,nvml`):** [`bench`]
 //!
-//! By default (`cargo build`), CoreWeir builds cleanly with zero CUDA toolkit dependencies on
-//! Linux, Windows, and macOS. Enable `--features nvml` for live NVIDIA telemetry, `--features cuda`
-//! for multi-arch native CUDA Green Contexts + Stream Priority execution, or `--features full`
-//! for the complete runtime and benchmark stack.
+//! Simulated cluster/fabric routing, `SoH` modeling, Safety-Twin verification, and 4-tier
+//! fleet simulations live in the companion `coreweir-cluster` crate (`crates/coreweir-cluster`).
 
 pub mod backend;
 #[cfg(all(feature = "cuda", feature = "nvml"))]
 pub mod bench;
 pub mod controller;
+#[cfg(feature = "driver")]
+pub mod cuda_driver;
 pub mod error;
-pub mod hierarchy;
-pub mod impact;
 pub mod monitor;
 pub mod nvml;
-pub mod placement;
 pub mod roofline;
-pub mod routing;
 pub mod silicon;
-pub mod soh;
 pub mod telemetry;
-pub mod twin;
+pub mod xray;

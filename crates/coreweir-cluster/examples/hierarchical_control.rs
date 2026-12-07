@@ -2,10 +2,10 @@
 //!
 //! Run with:
 //! ```text
-//! cargo run --example hierarchical_control
+//! cargo run -p coreweir-cluster --example hierarchical_control
 //! ```
 
-use coreweir::hierarchy::{run_hierarchy_benchmark, HierarchyConfig};
+use coreweir_cluster::hierarchy::{run_hierarchy_benchmark, HierarchyConfig};
 
 fn main() -> coreweir::error::Result<()> {
     let cfg = HierarchyConfig::default();

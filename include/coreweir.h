@@ -249,6 +249,51 @@ CW_EXPORT int32_t cw_launch_stream_triad(
     int32_t num_blocks
 );
 
+/* Cooperative DRAM-throttled float4 triad polling d_flag via __ldcg every check_stride
+ * iterations and sleeping throttle_ns nanoseconds when non-zero. */
+CW_EXPORT int32_t cw_launch_stream_triad_throttled(
+    uint64_t stream,
+    uint64_t d_a,
+    uint64_t d_b,
+    uint64_t d_c,
+    float alpha,
+    int32_t n_vec4,
+    int32_t num_blocks,
+    uint64_t d_flag,
+    uint32_t throttle_ns,
+    int32_t check_stride
+);
+
+/* Writes a single int32_t flag on stream (L2-visible via __threadfence). */
+CW_EXPORT int32_t cw_launch_set_flag(
+    uint64_t stream,
+    uint64_t d_flag,
+    int32_t value
+);
+
+/* Queries CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE and (if non-null)
+ * CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE for device_index. */
+CW_EXPORT int32_t cw_query_max_persisting_l2_bytes(
+    int32_t device_index,
+    int32_t* out_max_persisting_bytes,
+    int32_t* out_max_window_bytes
+);
+
+/* Configures CU_LIMIT_PERSISTING_L2_CACHE_SIZE on the active CUDA context (0 to release). */
+CW_EXPORT int32_t cw_set_persisting_l2_limit(uint64_t bytes);
+
+/* Applies CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW to stream.
+ * hit_prop / miss_prop map: 0 = NORMAL, 1 = STREAMING, 2 = PERSISTING.
+ * Pass num_bytes = 0 (with hit_ratio = 0.0f, hit_prop = 0, miss_prop = 0) to reset. */
+CW_EXPORT int32_t cw_stream_set_l2_access_policy(
+    uint64_t stream,
+    uint64_t base_ptr,
+    uint64_t num_bytes,
+    float hit_ratio,
+    int32_t hit_prop,
+    int32_t miss_prop
+);
+
 CW_EXPORT int32_t cw_launch_urgent_reduce(
     uint64_t stream,
     uint64_t d_in,
@@ -257,6 +302,22 @@ CW_EXPORT int32_t cw_launch_urgent_reduce(
     int32_t fma_steps,
     int32_t num_blocks
 );
+
+/* Captures kernel_probe_smids on capture_stream and instantiates a reusable CUgraphExec. */
+CW_EXPORT int32_t cw_graph_capture_probe_smids(
+    uint64_t capture_stream,
+    uint64_t d_smids,
+    int32_t n_blocks,
+    int32_t out_len,
+    uint64_t spin_cycles,
+    uint64_t* out_graph_exec
+);
+
+/* Launches an instantiated CUgraphExec onto target stream. */
+CW_EXPORT int32_t cw_graph_launch(uint64_t graph_exec, uint64_t stream);
+
+/* Destroys an instantiated CUgraphExec (no-op when graph_exec == 0). */
+CW_EXPORT int32_t cw_graph_exec_destroy(uint64_t graph_exec);
 
 /* Allocates a dedicated cuBLAS context and pre-allocated device workspace.
  * Re-binds the pre-allocated workspace after every cublasSetStream call. */

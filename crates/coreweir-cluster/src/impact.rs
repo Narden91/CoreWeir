@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use crate::error::{CoreWeirError, Result};
+use coreweir::error::{CoreWeirError, Result};
 use crate::routing::{network_waste, Graph, RoutePlans, PFC_CEILING};
 use crate::soh::GpuRecord;
 use crate::twin::{ControllerRun, PlanCheck};

@@ -11,7 +11,7 @@
 use std::cmp::Ordering;
 use std::time::Instant;
 
-use crate::error::{CoreWeirError, Result};
+use coreweir::error::{CoreWeirError, Result};
 use crate::placement::{
     evaluate_placement, place_first_fit, place_min_waste, PlacementPlan, DEFAULT_HOURS,
     DEFAULT_RESTART_MIN,

@@ -1012,6 +1012,13 @@ mod tests {
     fn nvml_telemetry_provider_and_discovery_live() {
         assert_send_sync::<NvmlTelemetryProvider>();
 
+        match crate::nvml::NvmlMonitor::device_count() {
+            Ok(c) if c >= 1 => {}
+            Ok(_) | Err(_) if !cfg!(feature = "live-gpu-tests") => return,
+            Ok(_) => panic!("live-gpu-tests enabled, expected at least one NVIDIA GPU"),
+            Err(e) => panic!("live-gpu-tests enabled, NVML device_count failed: {e}"),
+        }
+
         let prov = discover_telemetry(false, 0).expect("live NVML discovery");
         assert_eq!(prov.backend_name(), "nvml");
         assert!(!prov.is_simulated());

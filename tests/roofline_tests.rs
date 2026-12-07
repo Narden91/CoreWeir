@@ -1,7 +1,6 @@
-//! Zero-CUDA integration tests for CoreWeir's portable L0–L3 stack:
+//! Zero-CUDA integration tests for CoreWeir's portable L0 runtime:
 //! - Online roofline regime epochs, `probe_unpart` / `rollback_mem_bound` control logic (`src/roofline.rs`)
 //! - Thermal safety barrier & dynamic DVFS power-cap advisor (including restore on breach/hazard)
-//! - 4-tier closed-loop load-conserving hierarchical benchmark with multi-seed CIs & 4-arm ablations (`src/hierarchy.rs`)
 //! - Hardware-honesty invariants ensuring simulated backends/telemetry never masquerade as real GPUs
 //!
 //! Note: All relative `eta_CW` / SLA comparisons executed against `SimulatedGpuBackend` are
@@ -11,10 +10,10 @@ use coreweir::backend::{
     DeviceCapabilities, GpuPartitionBackend, GpuVendor, PartitionCapability, SimWorkloadKind,
     SimulatedGpuBackend, DEFAULT_SIM_URGENT_RATE_OPS_S,
 };
-use coreweir::hierarchy::{run_hierarchy_benchmark, HierarchyConfig};
 use coreweir::nvml::{GpuSnapshot, THERMAL_THROTTLE_MASK};
 use coreweir::roofline::{
-    RooflineConfig, RooflineEtaController, RooflineObservation, WorkloadRegime,
+    CbfAction, CbfAdmissionGate, RooflineConfig, RooflineEtaController, RooflineObservation,
+    WorkloadRegime,
 };
 use coreweir::telemetry::{discover_telemetry, SimulatedTelemetryProvider, TelemetryProvider};
 
@@ -292,102 +291,6 @@ fn roofline_thermal_barrier_and_power_cap_advisor() {
 }
 
 #[test]
-fn hierarchy_4tier_closed_loop_conserves_load_and_verifies_safety_twin() {
-    // Use 4 seeds here to keep CI execution brisk while exercising multi-seed Student-t CIs.
-    let cfg = HierarchyConfig {
-        n_seeds: 4,
-        ..HierarchyConfig::default()
-    };
-    let run1 = run_hierarchy_benchmark(&cfg).expect("hierarchy benchmark run 1");
-    let run2 = run_hierarchy_benchmark(&cfg).expect("hierarchy benchmark run 2");
-
-    // Honest simulation flag and 4-arm ablation presence.
-    assert!(run1.is_simulated, "run_hierarchy_benchmark must be tagged is_simulated == true");
-    assert!(!run1.ablation_static_split.policy_name.is_empty());
-    assert!(!run1.ablation_health_only.policy_name.is_empty());
-
-    // Honest Safety-Twin execution invariants (distinct from twin_rejections).
-    assert_eq!(
-        run1.coreweir.unsafe_plans_executed, 0,
-        "Safety-Twin-gated CoreWeir arm must never execute an unverified plan"
-    );
-    assert_eq!(
-        run1.ablation_health_only.unsafe_plans_executed, 0,
-        "Safety-Twin-gated health-only ablation must never execute an unverified plan"
-    );
-    assert!(
-        run1.baseline.unsafe_plans_executed > 0,
-        "unverified baseline arm should expose unsafe plans under burst/fault conditions"
-    );
-
-    // Multi-seed CI ordering & finite accounting checks (including bg_shortfall).
-    for arm in [
-        &run1.baseline,
-        &run1.ablation_static_split,
-        &run1.ablation_health_only,
-        &run1.coreweir,
-    ] {
-        assert!(arm.bg_shortfall >= 0.0 && arm.bg_shortfall.is_finite());
-        assert!(arm.eta_cw_ci95[0] <= arm.eta_cw && arm.eta_cw <= arm.eta_cw_ci95[1]);
-        assert!(
-            arm.sla_compliance_ci95[0] <= arm.mean_sla_compliance
-                && arm.mean_sla_compliance <= arm.sla_compliance_ci95[1]
-        );
-        assert!(
-            arm.effective_time_loss_ci95[0] <= arm.effective_time_loss
-                && arm.effective_time_loss <= arm.effective_time_loss_ci95[1]
-        );
-    }
-    assert!(
-        run1.eta_cw_gain_pct_ci95[0] <= run1.eta_cw_gain_pct
-            && run1.eta_cw_gain_pct <= run1.eta_cw_gain_pct_ci95[1]
-    );
-
-    // Control-logic activity invariants.
-    assert!(
-        run1.coreweir.thermal_failover_events > 0,
-        "expected L1 thermal/SoH failover events"
-    );
-    assert!(
-        run1.coreweir.offline_fallback_steps > 0,
-        "expected autonomous offline WCMP fallback steps"
-    );
-    assert!(
-        run1.coreweir.partition_switches > 0,
-        "expected L0 roofline partition switches"
-    );
-
-    // Simulator physics sanity checks (NOT independent physical hardware proof).
-    assert!(
-        run1.eta_cw_gain_pct > 0.0 && run1.coreweir.eta_cw > run1.baseline.eta_cw,
-        "simulator sanity check: expected positive eta_cw gain over unpartitioned baseline (base={}, cw={}, gain={}%)",
-        run1.baseline.eta_cw,
-        run1.coreweir.eta_cw,
-        run1.eta_cw_gain_pct
-    );
-    assert!(
-        run1.sla_gain_pct_pts > 0.0
-            && run1.coreweir.mean_sla_compliance > run1.baseline.mean_sla_compliance,
-        "simulator sanity check: expected positive SLA gain (base={}, cw={}, gain={} pp)",
-        run1.baseline.mean_sla_compliance,
-        run1.coreweir.mean_sla_compliance,
-        run1.sla_gain_pct_pts
-    );
-    assert!(
-        run1.effective_time_loss_reduction >= 0.0,
-        "simulator sanity check: expected non-negative time-loss reduction, got {}",
-        run1.effective_time_loss_reduction
-    );
-    assert!(run1.eta_cw_vs_static_split_pct.is_finite());
-
-    // Bit-exact determinism across independent runs with identical seed.
-    assert_eq!(run1, run2, "run_hierarchy_benchmark must be strictly deterministic");
-    let json1 = serde_json::to_string(&run1).expect("serialize run1");
-    let json2 = serde_json::to_string(&run2).expect("serialize run2");
-    assert_eq!(json1, json2, "serialized HierarchyReport JSON must match identically");
-}
-
-#[test]
 fn simulated_backend_and_telemetry_never_masquerade_as_real_hardware() {
     // Attempt to spoof a real NVIDIA GPU inside DeviceCapabilities; both simulated types must reject spoofing.
     let spoofed = DeviceCapabilities {
@@ -466,4 +369,25 @@ fn simulated_backend_and_telemetry_never_masquerade_as_real_hardware() {
     } else {
         assert_ne!(opt_in.backend_name(), "simulated");
     }
+}
+
+#[test]
+fn cbf_admission_gate_rejects_zero_sla_and_handles_max_queue_without_overflow() {
+    assert!(CbfAdmissionGate::new(0.0, 3, 2, 0, 0.35, 4).is_err());
+    assert!(CbfAdmissionGate::new(-1.0, 3, 2, 0, 0.35, 4).is_err());
+    assert!(CbfAdmissionGate::new(f64::NAN, 3, 2, 0, 0.35, 4).is_err());
+
+    let mut gate = CbfAdmissionGate::new(0.115, 3, 2, 0, 0.35, 4).unwrap();
+    assert!(gate.set_sla_ms(0.0).is_err());
+    gate.observe_exec(0, 0.025);
+
+    let d_zero = gate.evaluate(0, 0, 0.0);
+    assert_eq!(d_zero.action, CbfAction::Hold);
+    assert_eq!(d_zero.next_idx, 0);
+
+    // Must not overflow `q_waiting + 1` in debug or wrap to 0 in release.
+    let d_max = gate.evaluate(0, usize::MAX, 0.0);
+    assert_eq!(d_max.action, CbfAction::FallbackSwitch);
+    assert_eq!(d_max.next_idx, 2);
+    assert!(d_max.barrier_h_ms < 0.0);
 }

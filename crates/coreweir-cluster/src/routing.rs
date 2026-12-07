@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use microlp::{ComparisonOp, OptimizationDirection, Problem, Variable};
 
-use crate::error::{CoreWeirError, Result};
+use coreweir::error::{CoreWeirError, Result};
 
 /// Typed directed edge identifier `(source_node_id, target_node_id)`.
 pub type EdgeId = (usize, usize);

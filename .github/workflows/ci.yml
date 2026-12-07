@@ -59,13 +59,13 @@ jobs:
         run: cargo clippy --features nvml --all-targets -- -D warnings
 
       - name: CLI smoke check — doctor
-        run: cargo run -- doctor
+        run: cargo run --bin coreweir -- doctor
 
       - name: CLI smoke check — plan
-        run: cargo run -- plan
+        run: cargo run -p coreweir-cluster -- plan
 
       - name: CLI smoke check — hierarchy
-        run: cargo run -- hierarchy --steps 20
+        run: cargo run -p coreweir-cluster -- hierarchy --steps 20
 
       - name: Example smoke check — hierarchical_control
-        run: cargo run --example hierarchical_control
+        run: cargo run -p coreweir-cluster --example hierarchical_control

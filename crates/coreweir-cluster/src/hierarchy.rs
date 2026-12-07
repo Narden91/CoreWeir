@@ -25,17 +25,17 @@ use rand::rngs::ChaCha8Rng;
 use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 
-use crate::backend::{
+use coreweir::backend::{
     GpuPartitionBackend, SimWorkloadKind, SimulatedGpuBackend, DEFAULT_SIM_URGENT_RATE_OPS_S,
 };
-use crate::error::{CoreWeirError, Result};
+use coreweir::error::{CoreWeirError, Result};
 use crate::impact::{site_impact, SiteAssumptions, SiteImpact};
-use crate::nvml::GpuSnapshot;
+use coreweir::nvml::GpuSnapshot;
 use crate::placement::{
     evaluate_placement, place_first_fit, place_min_waste, PlacementPlan, DEFAULT_CKPT_MIN,
     DEFAULT_HOURS, DEFAULT_RESTART_MIN,
 };
-use crate::roofline::{
+use coreweir::roofline::{
     RooflineConfig, RooflineDecision, RooflineEtaController, RooflineObservation,
 };
 use crate::routing::{
@@ -45,7 +45,7 @@ use crate::routing::{
 use crate::soh::{
     fit_default_risk_model, throttle_slowdown, GpuFeatures, GpuRecord, RiskModel, SEED, SOH_MIN,
 };
-use crate::telemetry::TelemetryProvider;
+use coreweir::telemetry::TelemetryProvider;
 use crate::twin::{run_controller, verify_plan};
 
 /// Nominal simulated background throughput scale matching [`SimulatedGpuBackend`] (`ops/s` at 1.0 load).
@@ -2118,7 +2118,7 @@ fn run_fixed_l0_arm(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::telemetry::SimulatedTelemetryProvider;
+    use coreweir::telemetry::SimulatedTelemetryProvider;
 
     #[test]
     fn hierarchy_4arm_ablation_conserves_load_and_verifies_safety_twin() {

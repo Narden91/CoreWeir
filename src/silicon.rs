@@ -429,6 +429,16 @@ mod cuda_ffi {
             fma_steps: i32,
             num_blocks: i32,
         ) -> i32;
+        fn cw_graph_capture_probe_smids(
+            capture_stream: u64,
+            d_smids: u64,
+            n_blocks: i32,
+            out_len: i32,
+            spin_cycles: u64,
+            out_graph_exec: *mut u64,
+        ) -> i32;
+        fn cw_graph_launch(graph_exec: u64, stream: u64) -> i32;
+        fn cw_graph_exec_destroy(graph_exec: u64) -> i32;
 
         fn cw_cublas_create(
             workspace_bytes: u64,
@@ -865,6 +875,99 @@ mod cuda_ffi {
                     let _ = cw_free(self.ptr);
                 }
                 self.ptr = 0;
+            }
+        }
+    }
+
+    /// RAII handle for an instantiated CUDA executable graph (`CUgraphExec`, `Send + !Sync`).
+    pub struct CudaGraphExec {
+        handle: u64,
+        device_index: i32,
+        closed: bool,
+        _not_sync: NotSync,
+    }
+
+    impl CudaGraphExec {
+        /// Captures `kernel_probe_smids` on `stream` and instantiates a reusable executable graph.
+        pub fn capture_probe_smids(
+            stream: StreamRef<'_>,
+            smids: &mut CudaBuffer,
+            num_blocks: i32,
+            spin_cycles: u64,
+        ) -> Result<Self> {
+            if num_blocks <= 0 || (num_blocks as u64) * 4 > smids.bytes() {
+                return Err(CoreWeirError::Cuda {
+                    code: -4,
+                    message: format!(
+                        "capture_probe_smids buffer too small or invalid num_blocks={num_blocks} (bytes={})",
+                        smids.bytes()
+                    ),
+                });
+            }
+            // SAFETY: Ensures active CUDA device matches buffer owner before stream capture.
+            check_cw(unsafe { cw_set_device(smids.device_index()) })?;
+            let mut handle = 0u64;
+            // SAFETY: `stream` borrows a live CUDA stream, `smids` owns at least `num_blocks * 4`
+            // bytes on device, and `handle` is a valid mutable stack pointer.
+            check_cw(unsafe {
+                cw_graph_capture_probe_smids(
+                    stream.raw(),
+                    smids.ptr(),
+                    num_blocks,
+                    num_blocks,
+                    spin_cycles,
+                    &mut handle,
+                )
+            })?;
+            Ok(Self {
+                handle,
+                device_index: smids.device_index(),
+                closed: false,
+                _not_sync: PhantomData,
+            })
+        }
+
+        /// Raw opaque `CUgraphExec` handle (`0` after `close()`).
+        pub fn raw(&self) -> u64 {
+            self.handle
+        }
+
+        /// Returns `true` if [`Self::close`] has already been called.
+        pub fn is_closed(&self) -> bool {
+            self.closed
+        }
+
+        /// Enqueues this executable graph onto `stream`.
+        pub fn launch(&self, stream: StreamRef<'_>) -> Result<()> {
+            if self.closed || self.handle == 0 {
+                return Err(CoreWeirError::Cuda {
+                    code: -1,
+                    message: "CudaGraphExec is closed".to_string(),
+                });
+            }
+            // SAFETY: `self.handle` is a live `CUgraphExec` and `stream` borrows a live CUDA stream.
+            check_cw(unsafe { cw_graph_launch(self.handle, stream.raw()) })
+        }
+
+        /// Destroys the underlying `CUgraphExec` handle and zeroes it.
+        pub fn close(&mut self) -> Result<()> {
+            if self.closed {
+                return Ok(());
+            }
+            self.closed = true;
+            let handle = std::mem::replace(&mut self.handle, 0);
+            // SAFETY: Ensures owning device is active and destroys `CUgraphExec` once.
+            unsafe {
+                let _ = cw_set_device(self.device_index);
+            }
+            check_cw(unsafe { cw_graph_exec_destroy(handle) })
+        }
+    }
+
+    impl Drop for CudaGraphExec {
+        fn drop(&mut self) {
+            if !self.closed {
+                let _ = self.close();
             }
         }
     }
@@ -1685,6 +1788,7 @@ mod tests {
         assert_send::<CudaStream>();
         assert_send::<CudaEvent>();
         assert_send::<CudaBuffer>();
+        assert_send::<CudaGraphExec>();
         assert_send::<CublasGemm>();
         assert_send::<GreenContextSplit>();
         assert_send::<GreenContextNwaySplit>();

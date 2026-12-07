@@ -1352,7 +1352,12 @@ mod tests {
     #[cfg(feature = "nvml")]
     #[test]
     fn nvml_live_device_metadata_and_bounds_check() {
-        let count = NvmlMonitor::device_count().expect("NVML device_count");
+        let count = match NvmlMonitor::device_count() {
+            Ok(c) if c >= 1 => c,
+            Ok(_) | Err(_) if !cfg!(feature = "live-gpu-tests") => return,
+            Ok(_) => panic!("live-gpu-tests enabled, expected at least one NVIDIA GPU"),
+            Err(e) => panic!("live-gpu-tests enabled, NVML device_count failed: {e}"),
+        };
         assert!(count >= 1, "expected at least one NVIDIA GPU");
 
         let mon = NvmlMonitor::new(0).expect("open NVML device 0");

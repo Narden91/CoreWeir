@@ -5,22 +5,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use coreweir::error::CoreWeirError;
-use coreweir::impact::{eda_payload, site_impact, SiteAssumptions};
-use coreweir::placement::{
+use coreweir_cluster::impact::{eda_payload, site_impact, SiteAssumptions};
+use coreweir_cluster::placement::{
     evaluate_placement, place_first_fit, place_min_crash_risk, place_min_waste, DEFAULT_CKPT_MIN,
     DEFAULT_HOURS, DEFAULT_RESTART_MIN,
 };
-use coreweir::routing::{
+use coreweir_cluster::routing::{
     build_fabric, evaluate_flows, network_waste, ospf_route, route_plans,
     solve_min_congestion_routing, wcmp_route, EdgeId, Graph, COMM_SHARE, DEMAND_BURST_GBPS,
     DEMAND_NORMAL_GBPS, DST_NODE, PFC_CEILING, SRC_NODE,
 };
-use coreweir::soh::{
+use coreweir_cluster::soh::{
     auroc, brier_score, build_default_fleet, expected_calibration_error, fit_default_risk_model,
     fit_risk_model, log_loss, throttle_slowdown, GpuFeatures, GpuRecord, LogisticRegression,
     StandardScaler, SOH_MIN,
 };
-use coreweir::twin::{run_controller, verify_plan};
+use coreweir_cluster::twin::{run_controller, verify_plan};
 
 fn assert_flow_conservation(
     graph: &Graph,
@@ -255,7 +255,7 @@ fn soh_risk_model_splits_calibration_domain_and_scaler_safety() {
     assert!(risk.coefficients["age_months"] > 0.0);
 
     // Deterministic reproducibility across repeated fits
-    let risk2 = fit_risk_model(coreweir::soh::SEED, 500, 12).unwrap();
+    let risk2 = fit_risk_model(coreweir_cluster::soh::SEED, 500, 12).unwrap();
     assert!((risk.auroc - risk2.auroc).abs() < 1e-12);
     assert!((risk.brier - risk2.brier).abs() < 1e-12);
 

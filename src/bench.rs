@@ -35,7 +35,8 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rand::rngs::ChaCha8Rng;
@@ -43,10 +44,12 @@ use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{PartitionCapability, PartitionProfile};
-use crate::controller::GreenContextPool;
+use crate::controller::{CanaryPool, GreenContextPool};
 use crate::error::{CoreWeirError, Result};
 use crate::nvml::{NvmlMonitor, PowerSampler};
-use crate::roofline::{RooflineConfig, RooflineEtaController, RooflineObservation};
+use crate::roofline::{
+    CbfAction, CbfAdmissionGate, RooflineConfig, RooflineEtaController, RooflineObservation,
+};
 use crate::silicon::{
     evaluate_nway_split_safety, CublasGemm, CudaBuffer, CudaEvent, CudaStream, DeviceSmInfo,
     SiliconController, StreamRef,
@@ -657,6 +660,11 @@ struct RegimeWorkloads {
     u_mem_out: CudaBuffer,
     u_mem_n: i32,
     u_mem_blocks: i32,
+    // Isolated canary probe buffers (never shared with urgent_stream or schedule)
+    canary_fma_in: CudaBuffer,
+    canary_fma_out: CudaBuffer,
+    canary_mem_in: CudaBuffer,
+    canary_mem_out: CudaBuffer,
     // FP16 GEMM (dedicated per-stream cuBLAS handles per pool condition + solo stream)
     gemm_bg_a: CudaBuffer,
     gemm_bg_b: CudaBuffer,
@@ -707,6 +715,13 @@ impl RegimeWorkloads {
         u_mem_in.fill_f32(s, u_mem_n, seed ^ 0x404)?;
         let u_mem_out = CudaBuffer::alloc_f32(u_mem_blocks as usize)?;
 
+        let mut canary_fma_in = CudaBuffer::alloc_f32(u_fma_n as usize)?;
+        canary_fma_in.fill_f32(s, u_fma_n, seed ^ 0x414)?;
+        let canary_fma_out = CudaBuffer::alloc_f32(u_fma_blocks as usize)?;
+        let mut canary_mem_in = CudaBuffer::alloc_f32(u_mem_n as usize)?;
+        canary_mem_in.fill_f32(s, u_mem_n, seed ^ 0x424)?;
+        let canary_mem_out = CudaBuffer::alloc_f32(u_mem_blocks as usize)?;
+
         // 3. FP16 GEMM (bounded half_range = 0.025 avoids FP16 saturation)
         let mut gemm_bg_a = CudaBuffer::alloc_f16(4096 * 4096)?;
         let mut gemm_bg_b = CudaBuffer::alloc_f16(4096 * 4096)?;
@@ -752,6 +767,10 @@ impl RegimeWorkloads {
             u_mem_out,
             u_mem_n,
             u_mem_blocks,
+            canary_fma_in,
+            canary_fma_out,
+            canary_mem_in,
+            canary_mem_out,
             gemm_bg_a,
             gemm_bg_b,
             gemm_bg_c,
@@ -1887,6 +1906,564 @@ fn run_adaptive_phase_shift_trial(
     ))
 }
 
+struct CanaryBgSlot {
+    ev: CudaEvent,
+    profile_idx: Option<usize>,
+}
+
+fn launch_canary_probe(
+    ctrl: &SiliconController,
+    w: &mut RegimeWorkloads,
+    sub: BenchRegime,
+    stream: StreamRef<'_>,
+) -> Result<()> {
+    match sub {
+        BenchRegime::ComputeBoundFma | BenchRegime::PhaseShiftMixed | BenchRegime::Fp16Gemm => {
+            ctrl.launch_urgent_reduce(
+                stream,
+                &w.canary_fma_in,
+                &mut w.canary_fma_out,
+                w.u_fma_n,
+                w.u_fma_steps,
+                w.u_fma_blocks,
+            )
+        }
+        BenchRegime::MemoryBoundTriad => ctrl.launch_urgent_reduce(
+            stream,
+            &w.canary_mem_in,
+            &mut w.canary_mem_out,
+            w.u_mem_n,
+            2,
+            w.u_mem_blocks,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_adaptive_canary_phase_shift_trial(
+    ctrl: &SiliconController,
+    workloads: &mut RegimeWorkloads,
+    canary_pool: &CanaryPool,
+    round_idx: usize,
+    solo: &SoloBaseline,
+    schedule: &[(f64, BenchRegime)],
+    mon: &Arc<NvmlMonitor>,
+    cfg: &BenchConfig,
+) -> Result<TrialResult> {
+    let n_profiles = canary_pool.len();
+    let mut profiles = Vec::with_capacity(n_profiles);
+    for idx in 0..n_profiles {
+        let p = canary_pool.profile(idx);
+        let u = p.urgent_sms.max(0) as u32;
+        let b = p.background_sms.max(0) as u32;
+        profiles.push(PartitionProfile {
+            index: idx,
+            label: p.label.clone(),
+            compute_units_per_class: vec![u, b],
+            urgent_units: u,
+            background_units: b,
+            is_partitioned: true,
+            capability: PartitionCapability::HardwareGreenContext,
+            urgent_stream: p.urgent_stream,
+            background_stream: p.background_stream,
+        });
+    }
+
+    let start_idx = canary_pool
+        .index_of("canary_8c_8u_44b")
+        .or_else(|| {
+            canary_pool
+                .profiles()
+                .iter()
+                .position(|p| p.background_sms >= 44)
+        })
+        .unwrap_or(0);
+    let return_idx = canary_pool
+        .index_of("canary_8c_8u_44b")
+        .or_else(|| {
+            canary_pool
+                .profiles()
+                .iter()
+                .position(|p| p.background_sms >= 44)
+        })
+        .unwrap_or(start_idx);
+    let fallback_idx = canary_pool
+        .index_of("green_24u_36b")
+        .unwrap_or_else(|| n_profiles.saturating_sub(1));
+
+    // Warm up every Green Context stream (including canary probe streams) before timing.
+    let warmup_per_pair = cfg.warmup_ops.max(2);
+    for idx in 0..n_profiles {
+        let u_ref = canary_pool.urgent_stream(idx)?;
+        let b_ref = canary_pool.bg_stream(idx)?;
+        let c_opt = canary_pool.canary_stream(idx)?;
+        for i in 0..warmup_per_pair {
+            let sub = if i % 2 == 1 {
+                BenchRegime::MemoryBoundTriad
+            } else {
+                BenchRegime::ComputeBoundFma
+            };
+            launch_bg_indexed(ctrl, workloads, sub, b_ref, idx)?;
+            launch_urgent_indexed(ctrl, workloads, sub, u_ref, None)?;
+            if let Some(c_ref) = c_opt {
+                launch_canary_probe(ctrl, workloads, sub, c_ref)?;
+            }
+        }
+        ctrl.stream_synchronize(u_ref)?;
+        ctrl.stream_synchronize(b_ref)?;
+        if let Some(c_ref) = c_opt {
+            ctrl.stream_synchronize(c_ref)?;
+        }
+    }
+
+    let roofline_cfg = RooflineConfig {
+        alpha_ewma: 0.45,
+        confirm_steps: 1,
+        cooldown_steps: 1,
+        mem_bw_threshold_pct: 55,
+        mem_block_steps: 4,
+        enable_power_cap_advisor: false,
+        ..RooflineConfig::default()
+    };
+    let mut roofline = RooflineEtaController::new(solo.sla_ms, roofline_cfg)?;
+    roofline.sync_active_index(start_idx);
+
+    let mut cbf_gate = CbfAdmissionGate::new(solo.sla_ms, n_profiles, fallback_idx, return_idx, 0.25, 8)?;
+
+    let sub_window_s = (cfg.window_s / 16.0).clamp(0.08, 0.12);
+    let mut active_idx: usize = start_idx;
+    let mut adaptive_switches: usize = 0;
+    let mut used_profiles = vec![false; n_profiles];
+    used_profiles[start_idx] = true;
+    let mut sm_urgent_time_sum = 0.0_f64;
+    let mut sm_bg_time_sum = 0.0_f64;
+    let mut sm_time_total = 0.0_f64;
+
+    let ring_depth = cfg.bg_ring_depth.max(1);
+    let mut bg_slots = Vec::with_capacity(ring_depth);
+    for _ in 0..ring_depth {
+        bg_slots.push(CanaryBgSlot {
+            ev: CudaEvent::new(false)?,
+            profile_idx: None,
+        });
+    }
+    let u_start = CudaEvent::new(true)?;
+    let u_end = CudaEvent::new(true)?;
+    let c_start = CudaEvent::new(true)?;
+    let c_end = CudaEvent::new(true)?;
+
+    let init_sub = phase_sub_regime(BenchRegime::PhaseShiftMixed, 0.0, cfg.window_s);
+    let init_u = canary_pool.urgent_stream(active_idx)?;
+    let init_b = canary_pool.bg_stream(active_idx)?;
+    for slot in &mut bg_slots {
+        launch_bg_indexed(ctrl, workloads, init_sub, init_b, active_idx)?;
+        slot.ev.record(init_b)?;
+        slot.profile_idx = Some(active_idx);
+    }
+
+    let cap_hint = if cfg.open_loop {
+        schedule.len().max(256)
+    } else {
+        16_384
+    };
+    let mut completed_raw: Vec<(f64, f64, BenchRegime)> = Vec::with_capacity(cap_hint);
+    let mut sub_resp_lats: Vec<f64> = Vec::with_capacity(2048);
+    let mut sub_gpu_lats: Vec<f64> = Vec::with_capacity(2048);
+    let mut bg_completed: usize = 0;
+
+    let init_snap = mon.snapshot()?;
+    let power_limit_w = init_snap.power_limit_w;
+    let mut prev_energy_mj = init_snap.energy_mj;
+    let mut prev_power_w = init_snap.power_w;
+    let mut cached_snap = init_snap.clone();
+
+    struct StopNvmlGuard<'a> {
+        flag: &'a AtomicBool,
+        pair: &'a (Mutex<bool>, Condvar),
+    }
+    impl Drop for StopNvmlGuard<'_> {
+        fn drop(&mut self) {
+            self.flag.store(true, AtomicOrdering::Relaxed);
+            if let Ok(mut stopped) = self.pair.0.lock() {
+                *stopped = true;
+                self.pair.1.notify_all();
+            }
+        }
+    }
+    let stop_nvml = AtomicBool::new(false);
+    let stop_cv = (Mutex::new(false), Condvar::new());
+    let latest_snap = Mutex::new(init_snap);
+
+    let loop_out = std::thread::scope(|scope| -> Result<(Vec<(f64, f64, BenchRegime)>, usize, Option<(f64, f64, BenchRegime, usize)>, usize, usize, f64, f64, f64, usize, crate::nvml::EnergyWindow)> {
+        let _stop_guard = StopNvmlGuard {
+            flag: &stop_nvml,
+            pair: &stop_cv,
+        };
+        scope.spawn(|| {
+            while !stop_nvml.load(AtomicOrdering::Relaxed) {
+                if let Ok(snap) = mon.snapshot() {
+                    if let Ok(mut g) = latest_snap.lock() {
+                        *g = snap;
+                    }
+                }
+                if let Ok(guard) = stop_cv.0.lock() {
+                    if *guard {
+                        break;
+                    }
+                    let _ = stop_cv.1.wait_timeout(guard, Duration::from_millis(25));
+                }
+            }
+        });
+
+        let sampler = PowerSampler::start(
+            Arc::clone(mon),
+            (cfg.window_s * 1000.0) as u64 + 100,
+            cfg.nvml_interval_ms,
+        )?;
+
+        let t_start = Instant::now();
+        let t_end = t_start + Duration::from_secs_f64(cfg.window_s);
+        let mut sub_start = t_start;
+        let mut sm_slice_start = t_start;
+        let mut sub_bg_start: usize = 0;
+
+        // `(arrival_s, queue_delay_ms, launched_sub, launched_profile_idx)`
+        let mut in_flight: Option<(f64, f64, BenchRegime, usize)> = None;
+        let mut canary_in_flight: Option<u32> = None;
+        let mut latest_canary: Option<(u32, f64)> = None;
+        let mut last_launched_sub = init_sub;
+        let mut arrival_idx: usize = 0;
+        let mut due_cursor: usize = 0;
+
+        if cfg.open_loop {
+            while due_cursor < schedule.len() && schedule[due_cursor].0 <= 0.0 {
+                due_cursor += 1;
+            }
+        }
+        if !cfg.open_loop || !schedule.is_empty() {
+            let (first_s, first_sub) = if cfg.open_loop {
+                schedule[0]
+            } else {
+                (0.0, init_sub)
+            };
+            if first_s <= 0.0 {
+                let q_due = due_cursor.saturating_sub(completed_raw.len());
+                let q_waiting = q_due.saturating_sub(1);
+                let dec = cbf_gate.evaluate(active_idx, q_waiting, 0.0);
+                if dec.next_idx != active_idx {
+                    active_idx = dec.next_idx;
+                    adaptive_switches += 1;
+                    used_profiles[active_idx] = true;
+                    roofline.sync_active_index(active_idx);
+                }
+                let cur_u = canary_pool.urgent_stream(active_idx)?;
+                u_start.record(cur_u)?;
+                launch_urgent_indexed(ctrl, workloads, first_sub, cur_u, None)?;
+                u_end.record(cur_u)?;
+                in_flight = Some((first_s, 0.0, first_sub, active_idx));
+                last_launched_sub = first_sub;
+                arrival_idx = 1;
+                let _ = init_u;
+            }
+        }
+
+        let mut idle_spins: u32 = 0;
+        loop {
+            let now = Instant::now();
+            if now >= t_end {
+                break;
+            }
+            let elapsed_s = now.saturating_duration_since(t_start).as_secs_f64();
+            let bg_sub = phase_sub_regime(BenchRegime::PhaseShiftMixed, elapsed_s, cfg.window_s);
+
+            if cfg.open_loop {
+                while due_cursor < schedule.len() && schedule[due_cursor].0 <= elapsed_s {
+                    due_cursor += 1;
+                }
+            }
+
+            let mut progressed = false;
+
+            // Asynchronous BG drain across profile switches: finish old-profile BG events via
+            // `ev.query()` before launching new BG work on `new_bg_stream` (zero urgent stall).
+            for slot in &mut bg_slots {
+                if slot.profile_idx.is_some() && slot.ev.query()? {
+                    bg_completed += 1;
+                    slot.profile_idx = None;
+                    progressed = true;
+                }
+            }
+            let bg_draining_other = bg_slots
+                .iter()
+                .any(|slot| slot.profile_idx.is_some_and(|idx| idx != active_idx));
+            if !bg_draining_other {
+                let cur_bg_stream = canary_pool.bg_stream(active_idx)?;
+                for slot in &mut bg_slots {
+                    if slot.profile_idx.is_none() {
+                        launch_bg_indexed(ctrl, workloads, bg_sub, cur_bg_stream, active_idx)?;
+                        slot.ev.record(cur_bg_stream)?;
+                        slot.profile_idx = Some(active_idx);
+                        used_profiles[active_idx] = true;
+                        progressed = true;
+                    }
+                }
+            }
+
+            if let Some(c_sms) = canary_in_flight {
+                if c_end.query()? {
+                    let c_ms = f64::from(c_start.elapsed_ms(&c_end)?);
+                    latest_canary = Some((c_sms, c_ms));
+                    canary_in_flight = None;
+                    progressed = true;
+                }
+            }
+
+            if let Some((_sched_s, queue_delay_ms, launched_sub, launched_idx)) = in_flight {
+                if u_end.query()? {
+                    let gpu_ms = f64::from(u_start.elapsed_ms(&u_end)?);
+                    completed_raw.push((queue_delay_ms, gpu_ms, launched_sub));
+                    sub_resp_lats.push(queue_delay_ms + gpu_ms);
+                    sub_gpu_lats.push(gpu_ms);
+                    cbf_gate.observe_exec(launched_idx, gpu_ms);
+                    in_flight = None;
+                    progressed = true;
+                }
+            }
+
+            if in_flight.is_none() {
+                // Slow timescale (~100 ms sub-window): sparse canary elasticity + primal-dual update.
+                let sub_dur = now.saturating_duration_since(sub_start).as_secs_f64();
+                if sub_dur >= sub_window_s && !sub_resp_lats.is_empty() {
+                    if let Some((c_sms, c_ms)) = latest_canary.take() {
+                        let (_, main_gpu_p95, _) = quantiles(&sub_gpu_lats);
+                        let main_sms = canary_pool.profile(active_idx).urgent_sms.max(1) as u32;
+                        let _ = roofline.observe_canary_probe(c_ms, c_sms, main_gpu_p95, main_sms);
+                    }
+                    if canary_in_flight.is_none() {
+                        if let Some(c_stream) = canary_pool.canary_stream(active_idx)? {
+                            let c_sms = canary_pool.profile(active_idx).canary_sms.max(1) as u32;
+                            c_start.record(c_stream)?;
+                            launch_canary_probe(ctrl, workloads, last_launched_sub, c_stream)?;
+                            c_end.record(c_stream)?;
+                            canary_in_flight = Some(c_sms);
+                            used_profiles[active_idx] = true;
+                        }
+                    }
+
+                    if let Ok(guard) = latest_snap.try_lock() {
+                        cached_snap = guard.clone();
+                    }
+                    let sub_energy_j = estimate_sub_window_energy_j(
+                        prev_energy_mj,
+                        cached_snap.energy_mj,
+                        prev_power_w,
+                        cached_snap.power_w,
+                        sub_dur,
+                    );
+                    prev_energy_mj = cached_snap.energy_mj;
+                    prev_power_w = cached_snap.power_w;
+
+                    let obs = RooflineObservation {
+                        latencies_ms: &sub_resp_lats,
+                        urgent_ops_completed: sub_resp_lats.len() as u64,
+                        bg_progress: (bg_completed - sub_bg_start) as f64,
+                        energy_j: sub_energy_j,
+                        duration_s: sub_dur,
+                        snapshot: &cached_snap,
+                    };
+                    let (next_idx, _dec) = roofline.observe_profiles(&profiles, &obs)?;
+
+                    // CBF barrier takes priority while fallback is protecting active SLA violations.
+                    let cbf_barrier_active = active_idx == fallback_idx
+                        && cbf_gate
+                            .ewma_tau_ms(fallback_idx)
+                            .is_some_and(|tau| (solo.sla_ms - tau) < 0.30 * solo.sla_ms);
+                    if cbf_barrier_active {
+                        roofline.sync_active_index(active_idx);
+                    } else if next_idx != active_idx {
+                        if canary_pool.profile(next_idx).background_sms >= 44
+                            || next_idx == fallback_idx
+                        {
+                            let sw_now = Instant::now();
+                            let slice_dur = sw_now.saturating_duration_since(sm_slice_start).as_secs_f64();
+                            let cur_p = canary_pool.profile(active_idx);
+                            sm_urgent_time_sum += f64::from(cur_p.urgent_sms) * slice_dur;
+                            sm_bg_time_sum += f64::from(cur_p.background_sms) * slice_dur;
+                            sm_time_total += slice_dur;
+                            sm_slice_start = sw_now;
+
+                            active_idx = next_idx;
+                            adaptive_switches += 1;
+                            used_profiles[next_idx] = true;
+                            if canary_pool.profile(next_idx).background_sms >= 44 {
+                                let _ = cbf_gate.set_return_idx(next_idx);
+                            }
+                        } else {
+                            roofline.sync_active_index(active_idx);
+                        }
+                    }
+                    sub_start = Instant::now();
+                    sub_resp_lats.clear();
+                    sub_gpu_lats.clear();
+                    sub_bg_start = bg_completed;
+                }
+
+                // Fast timescale: monotonic `due_cursor` + O(1) CBF admission check (< 1 us).
+                let launch_elapsed = Instant::now().saturating_duration_since(t_start).as_secs_f64();
+                if cfg.open_loop {
+                    while due_cursor < schedule.len() && schedule[due_cursor].0 <= launch_elapsed {
+                        due_cursor += 1;
+                    }
+                }
+                let launch_info = if cfg.open_loop {
+                    schedule.get(arrival_idx).and_then(|&(sched_s, u_sub)| {
+                        if launch_elapsed >= sched_s {
+                            Some((sched_s, (launch_elapsed - sched_s) * 1000.0, u_sub))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    Some((
+                        launch_elapsed,
+                        0.0,
+                        phase_sub_regime(BenchRegime::PhaseShiftMixed, launch_elapsed, cfg.window_s),
+                    ))
+                };
+                if let Some((sched_s, q_ms, u_sub)) = launch_info {
+                    let q_due = if cfg.open_loop {
+                        due_cursor.saturating_sub(completed_raw.len())
+                    } else {
+                        1
+                    };
+                    let q_waiting = q_due.saturating_sub(1);
+                    let cbf_dec = cbf_gate.evaluate(active_idx, q_waiting, q_ms);
+                    if cbf_dec.next_idx != active_idx
+                        && !matches!(cbf_dec.action, CbfAction::Hold)
+                    {
+                        let sw_now = Instant::now();
+                        let slice_dur = sw_now.saturating_duration_since(sm_slice_start).as_secs_f64();
+                        let cur_p = canary_pool.profile(active_idx);
+                        sm_urgent_time_sum += f64::from(cur_p.urgent_sms) * slice_dur;
+                        sm_bg_time_sum += f64::from(cur_p.background_sms) * slice_dur;
+                        sm_time_total += slice_dur;
+                        sm_slice_start = sw_now;
+
+                        active_idx = cbf_dec.next_idx;
+                        adaptive_switches += 1;
+                        used_profiles[active_idx] = true;
+                        roofline.sync_active_index(active_idx);
+                    }
+
+                    let cur_u_stream = canary_pool.urgent_stream(active_idx)?;
+                    u_start.record(cur_u_stream)?;
+                    launch_urgent_indexed(ctrl, workloads, u_sub, cur_u_stream, None)?;
+                    u_end.record(cur_u_stream)?;
+                    in_flight = Some((sched_s, q_ms, u_sub, active_idx));
+                    last_launched_sub = u_sub;
+                    arrival_idx += 1;
+                    progressed = true;
+                }
+            }
+
+            if progressed {
+                idle_spins = 0;
+            } else {
+                // R3-BENCH-01: spin-poll without Windows 1 ms timer sleep.
+                std::hint::spin_loop();
+                idle_spins = idle_spins.wrapping_add(1);
+                if idle_spins.is_multiple_of(64) {
+                    std::thread::yield_now();
+                }
+            }
+        }
+
+        let ew = sampler.stop()?;
+
+        let tail_dur = Instant::now().saturating_duration_since(sm_slice_start).as_secs_f64();
+        let tail_pair = canary_pool.profile(active_idx);
+        sm_urgent_time_sum += f64::from(tail_pair.urgent_sms) * tail_dur;
+        sm_bg_time_sum += f64::from(tail_pair.background_sms) * tail_dur;
+        sm_time_total += tail_dur;
+
+        Ok((
+            completed_raw,
+            bg_completed,
+            in_flight,
+            arrival_idx,
+            active_idx,
+            sm_urgent_time_sum,
+            sm_bg_time_sum,
+            sm_time_total,
+            adaptive_switches,
+            ew,
+        ))
+    })?;
+
+    let (
+        completed_raw,
+        bg_completed,
+        in_flight,
+        arrival_idx,
+        active_idx,
+        sm_urgent_time_sum,
+        sm_bg_time_sum,
+        sm_time_total,
+        adaptive_switches,
+        ew,
+    ) = loop_out;
+    let tail_pair = canary_pool.profile(active_idx);
+
+    // Drain every stream touched during the adaptive window outside PowerSampler.
+    for (idx, &used) in used_profiles.iter().enumerate() {
+        if used {
+            ctrl.stream_synchronize(canary_pool.urgent_stream(idx)?)?;
+            ctrl.stream_synchronize(canary_pool.bg_stream(idx)?)?;
+            if let Some(c_ref) = canary_pool.canary_stream(idx)? {
+                ctrl.stream_synchronize(c_ref)?;
+            }
+        }
+    }
+
+    let (eff_u_sms, eff_bg_sms) = if sm_time_total > 0.0 {
+        (
+            (sm_urgent_time_sum / sm_time_total).round() as i32,
+            (sm_bg_time_sum / sm_time_total).round() as i32,
+        )
+    } else {
+        (tail_pair.urgent_sms, tail_pair.background_sms)
+    };
+
+    let mut uncompleted = Vec::new();
+    if cfg.open_loop {
+        if let Some((sched_s, _q_ms, sub, _idx)) = in_flight {
+            uncompleted.push((sched_s, sub));
+        }
+        if arrival_idx < schedule.len() {
+            uncompleted.extend_from_slice(&schedule[arrival_idx..]);
+        }
+        debug_assert_eq!(completed_raw.len() + uncompleted.len(), schedule.len());
+    }
+
+    Ok(finalize_trial(
+        BenchRegime::PhaseShiftMixed,
+        ADAPTIVE_ROOFLINE_LABEL.to_string(),
+        round_idx,
+        eff_u_sms,
+        eff_bg_sms,
+        ring_depth,
+        cfg.window_s,
+        completed_raw,
+        &uncompleted,
+        bg_completed,
+        ew,
+        power_limit_w,
+        solo,
+        workloads,
+        Some(adaptive_switches),
+    ))
+}
+
 fn probe_default_3way_split(ctrl: &SiliconController) -> Result<Option<NwaySplitProbeReport>> {
     let info = ctrl.sm_info();
     let slice = info.min_partition_size.max(info.coscheduled_alignment);
@@ -2340,6 +2917,14 @@ pub fn run_benchmark(cfg: &BenchConfig) -> Result<BenchmarkReport> {
 
     let needs_gemm = cfg.regimes.contains(&BenchRegime::Fp16Gemm);
     let has_phase_shift = cfg.regimes.contains(&BenchRegime::PhaseShiftMixed);
+    let mut canary_pool = if has_phase_shift
+        && ctrl.sm_info().min_partition_size > 0
+        && ctrl.sm_info().total_sms >= 48
+    {
+        Some(CanaryPool::new(&ctrl)?)
+    } else {
+        None
+    };
     let mut workloads = RegimeWorkloads::allocate(&ctrl, pool.len(), cfg.seed, needs_gemm)?;
 
     workloads.warmup_gpu(&ctrl, cfg.warmup_s)?;
@@ -2391,16 +2976,29 @@ pub fn run_benchmark(cfg: &BenchConfig) -> Result<BenchmarkReport> {
             if slot_idx == n_pool {
                 let solo = &solos[BenchRegime::PhaseShiftMixed.as_str()];
                 let sched = &schedules[&BenchRegime::PhaseShiftMixed];
-                let tr = run_adaptive_phase_shift_trial(
-                    &ctrl,
-                    &mut workloads,
-                    &pool,
-                    rnd,
-                    solo,
-                    sched,
-                    &mon,
-                    cfg,
-                )?;
+                let tr = if let Some(cpool) = canary_pool.as_ref() {
+                    run_adaptive_canary_phase_shift_trial(
+                        &ctrl,
+                        &mut workloads,
+                        cpool,
+                        rnd,
+                        solo,
+                        sched,
+                        &mon,
+                        cfg,
+                    )?
+                } else {
+                    run_adaptive_phase_shift_trial(
+                        &ctrl,
+                        &mut workloads,
+                        &pool,
+                        rnd,
+                        solo,
+                        sched,
+                        &mon,
+                        cfg,
+                    )?
+                };
                 trials.push(tr);
             } else {
                 for &regime in &cfg.regimes {
@@ -2439,6 +3037,9 @@ pub fn run_benchmark(cfg: &BenchConfig) -> Result<BenchmarkReport> {
         .find(|l| l.as_str() != "unpartitioned")
         .cloned();
     pool.close()?;
+    if let Some(mut cpool) = canary_pool.take() {
+        cpool.close()?;
+    }
 
     let nway_split_probe = probe_default_3way_split(&ctrl)?;
 

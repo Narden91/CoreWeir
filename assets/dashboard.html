@@ -578,6 +578,7 @@
     .sm-tile.urgent { background: rgba(16, 185, 129, 0.22); border-color: var(--accent-primary); color: #a7f3d0; }
     .sm-tile.bg { background: rgba(56, 189, 248, 0.13); border-color: rgba(56, 189, 248, 0.45); color: #bae6fd; }
     .sm-tile.tenant2 { background: rgba(245, 158, 11, 0.2); border-color: var(--accent-warn); color: #fde68a; }
+    .sm-tile.collision { background: rgba(239, 68, 68, 0.24); border-color: var(--accent-danger); color: #fecaca; }
     .sm-tile.shared { background: rgba(152, 162, 173, 0.1); border-color: #353b43; color: var(--text-secondary); }
 
     /* Activity Log */
@@ -999,15 +1000,17 @@
         <div class="card">
           <div class="panel-head">
             <div>
-              <h2 class="panel-title">SM partition preview</h2>
-              <span class="panel-sub mono" id="sm-map-meta">Hardware SM geometry preview</span>
+              <h2 class="panel-title">Live hardware SM die map (%smid)</h2>
+              <span class="panel-sub mono" id="sm-map-meta">Connecting to /api/smid...</span>
             </div>
-            <div class="seg-group" role="group" aria-label="SM partition layout preview">
-              <button class="seg-btn mono" type="button" data-split="unpart" aria-pressed="false">Shared</button>
-              <button class="seg-btn mono" type="button" data-split="8u" aria-pressed="true">8 / 52</button>
-              <button class="seg-btn mono" type="button" data-split="16u" aria-pressed="false">16 / 44</button>
-              <button class="seg-btn mono" type="button" data-split="24u" aria-pressed="false">24 / 36</button>
-              <button class="seg-btn mono" type="button" data-split="nway" aria-pressed="false">3-Way</button>
+            <div class="toolbar-group">
+              <span class="tag tag-neutral" id="smid-status-pill" aria-live="polite">PENDING</span>
+              <button class="btn btn-sm btn-toggle" id="btn-slice-toggle" type="button" aria-pressed="false">SLICE OFF</button>
+              <div class="seg-group" role="group" aria-label="Urgent SM slice size">
+                <button class="seg-btn mono" type="button" data-split="8" aria-pressed="false">8 SMs</button>
+                <button class="seg-btn mono" type="button" data-split="16" aria-pressed="true">16 SMs</button>
+                <button class="seg-btn mono" type="button" data-split="24" aria-pressed="false">24 SMs</button>
+              </div>
             </div>
           </div>
           <div class="card-body">
@@ -1016,8 +1019,8 @@
           <div class="card-foot">
             <div class="legend-bar">
               <span><span class="swatch" style="background:#10b981"></span> Urgent slice</span>
-              <span><span class="swatch" style="background:#f59e0b"></span> 2nd tenant</span>
               <span><span class="swatch" style="background:#38bdf8"></span> Background remainder</span>
+              <span><span class="swatch" style="background:#ef4444"></span> SM collision</span>
             </div>
             <span class="mono" id="sm-geometry-note">-</span>
           </div>
@@ -1160,6 +1163,13 @@
         <div class="banner-left">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
           <span><strong>Deterministic Cluster Simulator:</strong> evaluates CoreWeir's 128-GPU reference fabric (L2/L3) and 4-tier control loop (L0–L3) in software. Values below are simulation outputs, not live multi-node hardware.</span>
+        </div>
+      </div>
+
+      <div class="banner banner-warn" id="sim-unavailable-banner" role="status">
+        <div class="banner-left">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="12" x2="12" y2="8"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+          <span id="sim-unavailable-text">Cluster simulator is hosted in <code class="mono">coreweir-cluster</code>. Run <code class="mono">cargo run -p coreweir-cluster -- monitor</code> to enable Tab 3 simulations.</span>
         </div>
       </div>
 
@@ -1359,7 +1369,9 @@
         paused: false,
         selectedGpu: 0,
         windowSize: 60,
-        selectedSplit: "8u",
+        sliceEnabled: false,
+        urgentTargetSms: 16,
+        smidFrame: null,
         totalSms: 60,
         minPart: 8,
         alignSms: 8,
@@ -1373,6 +1385,7 @@
         lastThrottleKey: "",
         events: [],
         es: null,
+        smidEs: null,
       };
 
       const $ = (id) => document.getElementById(id);
@@ -1456,46 +1469,105 @@
         });
       });
 
-      // Hardware-Only SM Partition Preview (zero hardcoded offline benchmark claims)
+      // Live Hardware %smid Die Map + SLICE ON/OFF Toggle (/api/smid + /api/slice)
       function renderSmMap() {
-        const total = Math.max(8, Math.min(144, state.totalSms || 60));
+        const frame = state.smidFrame;
+        const total = Math.max(8, Math.min(144, (frame && frame.total_sms) || state.totalSms || 60));
         const grid = $("sm-die-grid");
-        const mode = state.selectedSplit;
-        let u = 0, t2 = 0;
-        if (mode === "8u") u = Math.min(8, total);
-        else if (mode === "16u") u = Math.min(16, total);
-        else if (mode === "24u") u = Math.min(24, total);
-        else if (mode === "nway") { u = Math.min(8, total); t2 = Math.min(8, Math.max(0, total - u)); }
-        const bg = mode === "unpart" ? total : Math.max(0, total - u - t2);
+
+        const uSet = new Set((frame && frame.urgent_smids) || []);
+        const bSet = new Set((frame && frame.bg_smids) || []);
+        const cSet = new Set((frame && frame.collision_smids) || []);
 
         let html = "";
         for (let i = 0; i < total; i++) {
           let cls = "shared";
-          if (mode !== "unpart") {
-            if (i < u) cls = "urgent";
-            else if (i < u + t2) cls = "tenant2";
-            else cls = "bg";
+          if (frame) {
+            if (cSet.has(i)) cls = "collision";
+            else if (uSet.has(i)) cls = "urgent";
+            else if (bSet.has(i)) cls = "bg";
           }
           html += `<div class="sm-tile ${cls}" title="SM ${i}">${i}</div>`;
         }
         grid.innerHTML = html;
-        $("sm-map-meta").textContent = `${total} total SMs · min slice ${state.minPart} · alignment ${state.alignSms}`;
-        if (mode === "unpart") {
-          $("sm-geometry-note").textContent = `Shared pool: all ${total} SMs (100% shared)`;
-        } else if (mode === "nway") {
-          $("sm-geometry-note").textContent = `3-way disjoint: ${u} + ${t2} + ${bg} SMs (${((100 * u) / total).toFixed(1)}% / ${((100 * t2) / total).toFixed(1)}% / ${((100 * bg) / total).toFixed(1)}%)`;
+
+        const btn = $("btn-slice-toggle");
+        const pill = $("smid-status-pill");
+        const enabled = frame ? Boolean(frame.slice_enabled) : state.sliceEnabled;
+        btn.setAttribute("aria-pressed", String(enabled));
+        btn.textContent = enabled ? "SLICE ON" : "SLICE OFF";
+
+        if (!frame) {
+          pill.className = "tag tag-neutral";
+          pill.textContent = "PENDING";
+          $("sm-map-meta").textContent = `${total} total SMs · awaiting /api/smid`;
+          $("sm-geometry-note").textContent = "-";
+          return;
+        }
+
+        const simTag = frame.is_simulated ? " (SIM)" : "";
+        if (frame.disjoint) {
+          pill.className = "tag tag-pass";
+          pill.textContent = `DISJOINT${simTag}`;
         } else {
-          $("sm-geometry-note").textContent = `${u} urgent (${((100 * u) / total).toFixed(1)}%) · ${bg} background (${((100 * bg) / total).toFixed(1)}%)`;
+          pill.className = "tag tag-fail";
+          pill.textContent = `COLLIDING${simTag}`;
+        }
+        $("sm-map-meta").textContent = `${total} total SMs · source: ${frame.probe_source} · target ${frame.urgent_sms_target} urgent SMs`;
+        $("sm-geometry-note").textContent = frame.disjoint
+          ? `Urgent ${frame.urgent_smids.length} SMs · BG ${frame.bg_smids.length} SMs · 0 collisions`
+          : `Collision across ${frame.collision_smids.length} SMs (urgent ${frame.urgent_smids.length} ∩ bg ${frame.bg_smids.length})`;
+      }
+
+      async function postSlice(enabled, urgentSms) {
+        const btn = $("btn-slice-toggle");
+        btn.disabled = true;
+        try {
+          const res = await fetch("/api/slice", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled, urgent_sms: urgentSms }),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || "Failed to toggle SM slice");
+          onSmid(data, true);
+          pushEvent(`SM slice ${data.slice_enabled ? "ENABLED" : "DISABLED"} (target ${data.urgent_sms_target} SMs, ${data.disjoint ? "DISJOINT" : "COLLIDING"})`);
+        } catch (err) {
+          showError(String(err));
+        } finally {
+          btn.disabled = false;
         }
       }
 
+      $("btn-slice-toggle").addEventListener("click", () => {
+        postSlice(!state.sliceEnabled, state.urgentTargetSms);
+      });
+
       document.querySelectorAll("[data-split]").forEach((btn) => {
         btn.addEventListener("click", () => {
-          state.selectedSplit = btn.dataset.split;
+          const target = Number(btn.dataset.split) || 16;
+          state.urgentTargetSms = target;
           document.querySelectorAll("[data-split]").forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
-          renderSmMap();
+          if (state.sliceEnabled) {
+            postSlice(true, target);
+          } else {
+            renderSmMap();
+          }
         });
       });
+
+      function onSmid(frame, forceRender = false) {
+        if (!frame) return;
+        state.sliceEnabled = Boolean(frame.slice_enabled);
+        if (frame.urgent_sms_target) state.urgentTargetSms = frame.urgent_sms_target;
+        state.smidFrame = frame;
+        document.querySelectorAll("[data-split]").forEach((b) => {
+          b.setAttribute("aria-pressed", String(Number(b.dataset.split) === state.urgentTargetSms));
+        });
+        if (!state.paused || forceRender) {
+          renderSmMap();
+        }
+      }
 
       function fmtNum(v, digits = 1, suffix = "") {
         return v === null || v === undefined || Number.isNaN(v) ? "-" : `${Number(v).toFixed(digits)}${suffix}`;
@@ -1731,6 +1803,13 @@
           $("conn-dot").className = "dot danger";
           $("conn-text").textContent = "Reconnecting";
         };
+
+        if (state.smidEs) state.smidEs.close();
+        const smidEs = new EventSource("/api/smid");
+        state.smidEs = smidEs;
+        smidEs.addEventListener("smid", (ev) => {
+          try { onSmid(JSON.parse(ev.data)); } catch (err) { showError(String(err)); }
+        });
       }
 
       // ===================================================================
@@ -1999,7 +2078,14 @@
             }),
           });
           const data = await res.json();
+          if (res.status === 501) {
+            $("sim-unavailable-text").textContent = data.error || "Cluster simulator requires coreweir-cluster.";
+            $("sim-unavailable-banner").classList.add("visible");
+            $("plan-meta").textContent = "Requires coreweir-cluster";
+            return;
+          }
           if (!res.ok) throw new Error(data.error || "Safety twin check failed");
+          $("sim-unavailable-banner").classList.remove("visible");
 
           $("plan-meta").textContent = `Winner: ${labelPlan(data.selected.plan_id)} · ${data.controller_ms.toFixed(2)} ms · SoH AUROC ${data.auroc_holdout.toFixed(3)}`;
           $("plan-tbody").innerHTML = data.checks.map((c) => {
@@ -2061,7 +2147,14 @@
             }),
           });
           const r = await res.json();
+          if (res.status === 501) {
+            $("sim-unavailable-text").textContent = r.error || "Cluster simulator requires coreweir-cluster.";
+            $("sim-unavailable-banner").classList.add("visible");
+            $("hier-meta").textContent = "Requires coreweir-cluster";
+            return;
+          }
           if (!res.ok) throw new Error(r.error || "Hierarchy ablation failed");
+          $("sim-unavailable-banner").classList.remove("visible");
 
           $("hier-meta").textContent = `${r.config.n_nodes}x${r.config.gpus_per_node} GPUs · ${r.config.steps} steps · ${r.config.n_seeds} seeds`;
           $("tier-l3-stat").textContent = `${(r.final_site_budget.site_power_budget_w / 1000).toFixed(1)} kW cap`;

@@ -1,4 +1,4 @@
-//! Unified CLI for CoreWeir (`doctor`, `inspect`, `plan`, `hierarchy`, `bench`, `monitor`).
+//! Unified CLI for CoreWeir (`doctor`, `inspect`, `xray`, `bench`, `monitor`).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -8,21 +8,15 @@ use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 
 use coreweir::backend::{GpuVendor, PartitionCapability};
-use coreweir::hierarchy::{run_hierarchy_benchmark, HierarchyConfig};
-use coreweir::impact::{site_impact, SiteAssumptions, SiteImpact};
-use coreweir::placement::DEFAULT_CKPT_MIN;
-use coreweir::routing::{route_plans, COMM_SHARE, PFC_CEILING};
-use coreweir::soh::{build_default_fleet, fit_default_risk_model, SEED};
 use coreweir::telemetry::{discover_telemetry, SimulatedTelemetryProvider, TelemetryProvider};
-use coreweir::twin::run_controller;
 
-const DEFAULT_CRASH_LIMIT: f64 = 0.35;
+const DEFAULT_SEED: u64 = 20_261_204;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "coreweir",
     version,
-    about = "Cross-layer GPU and hierarchical AI infrastructure optimizer maximizing eta_CW"
+    about = "Hardware SM-slicing runtime and adaptive roofline controller maximizing eta_CW"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -46,42 +40,8 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Run L2+L3 fabric routing, SoH placement, Safety-Twin verification, and site impact analysis.
-    Plan {
-        /// Simulate burst traffic and degraded primary optical trunk.
-        #[arg(long)]
-        burst: bool,
-        /// Simulate loss of centralized controller link (triggers local WCMP offline fallback).
-        #[arg(long)]
-        offline: bool,
-        /// Number of GPUs requested for the training job.
-        #[arg(long, default_value_t = 64, value_name = "K")]
-        job_gpus: usize,
-        /// Output machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Run the 4-tier closed-loop hierarchical benchmark (Baseline vs Ablations vs CoreWeir).
-    Hierarchy {
-        /// Number of multi-GPU nodes in the cluster.
-        #[arg(long, default_value_t = 4, value_name = "N")]
-        nodes: usize,
-        /// Number of GPUs managed per node.
-        #[arg(long, default_value_t = 4, value_name = "M")]
-        gpus_per_node: usize,
-        /// Number of discrete simulation steps.
-        #[arg(long, default_value_t = 24, value_name = "S")]
-        steps: usize,
-        /// Number of stochastic fleet seeds for paired mean and 95% CI reporting.
-        #[arg(long, default_value_t = 10, value_name = "R")]
-        seeds: usize,
-        /// Deterministic ChaCha8Rng base seed.
-        #[arg(long, default_value_t = SEED)]
-        seed: u64,
-        /// Output machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
+    /// Run a ~20s zero-nvcc Silicon X-Ray audit and emit an anonymized SVG card + JSON.
+    Xray(XrayArgs),
     /// Run the steady-state ABBA-interleaved hardware silicon benchmark (requires --features full).
     Bench(BenchArgs),
     /// Start the local interactive HTTP/SSE monitoring dashboard.
@@ -99,6 +59,29 @@ enum Commands {
         #[arg(long, default_value = "outputs/rtx5080_silicon_bench.json")]
         bench_json: PathBuf,
     },
+}
+
+#[derive(Debug, Args)]
+struct XrayArgs {
+    /// CUDA device ordinal (default: 0).
+    #[arg(long, default_value_t = 0)]
+    device: i32,
+
+    /// Output path for the standalone SVG Silicon X-Ray Card.
+    #[arg(long, default_value = "coreweir_xray.svg")]
+    svg: PathBuf,
+
+    /// Output path for the anonymized X-Ray JSON report.
+    #[arg(long, default_value = "coreweir_xray.json")]
+    json: PathBuf,
+
+    /// Number of ABBA rounds per regime (default: 2).
+    #[arg(long, default_value_t = 2)]
+    rounds: usize,
+
+    /// Measurement window per trial in seconds (default: 1.0).
+    #[arg(long, default_value_t = 1.0)]
+    window_s: f64,
 }
 
 #[derive(Debug, Args)]
@@ -133,7 +116,7 @@ struct BenchArgs {
     regimes: Vec<String>,
 
     /// Deterministic PRNG seed for fills and bootstrap CIs (default: 20261204).
-    #[arg(long, default_value_t = SEED)]
+    #[arg(long, default_value_t = DEFAULT_SEED)]
     seed: u64,
 
     /// JSON output path (default: outputs/rtx5080_silicon_bench.json).
@@ -144,6 +127,7 @@ struct BenchArgs {
 #[derive(Debug, Serialize)]
 struct FeatureFlags {
     cli: bool,
+    driver: bool,
     nvml: bool,
     cuda: bool,
     full: bool,
@@ -172,6 +156,9 @@ struct DoctorReport {
     features: FeatureFlags,
     telemetry_backend: &'static str,
     telemetry_device_count: u32,
+    driver_version: Option<String>,
+    cublas_available: bool,
+    cublas_source: Option<String>,
     cuda_device_count: usize,
     cuda_devices: Vec<CudaDeviceSummary>,
     cuda_error: Option<String>,
@@ -206,38 +193,6 @@ struct InspectReport {
     devices: Vec<InspectedGpu>,
 }
 
-#[derive(Debug, Serialize)]
-struct CandidatePlanSummary {
-    plan_id: String,
-    label: String,
-    passed: bool,
-    needs_controller: bool,
-    peak_load: f64,
-    mean_latency_ms: f64,
-    min_soh: f64,
-    crash_prob: f64,
-    wasted_share: f64,
-    effective_time_loss: f64,
-    reasons: Vec<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct PlanReport {
-    burst: bool,
-    offline: bool,
-    job_gpus: usize,
-    fleet_size: usize,
-    risk_model_auroc: f64,
-    risk_model_ece: f64,
-    pfc_ceiling: f64,
-    selected_plan_id: String,
-    selected_label: String,
-    selected_passed_twin: bool,
-    controller_ms: f64,
-    candidates: Vec<CandidatePlanSummary>,
-    site_impact: SiteImpact,
-}
-
 fn vendor_label(v: GpuVendor) -> &'static str {
     match v {
         GpuVendor::Nvidia => "NVIDIA",
@@ -261,6 +216,7 @@ fn capability_label(c: PartitionCapability) -> &'static str {
 fn run_doctor(json: bool) -> ExitCode {
     let features = FeatureFlags {
         cli: cfg!(feature = "cli"),
+        driver: cfg!(feature = "driver"),
         nvml: cfg!(feature = "nvml"),
         cuda: cfg!(feature = "cuda"),
         full: cfg!(all(feature = "cli", feature = "cuda", feature = "nvml")),
@@ -271,52 +227,78 @@ fn run_doctor(json: bool) -> ExitCode {
         Err(_) => ("none", 0),
     };
 
-    #[cfg(feature = "cuda")]
-    let (cuda_devices, cuda_error) = match coreweir::silicon::device_count() {
-        Ok(count) => {
-            let mut list = Vec::with_capacity(count.max(0) as usize);
-            let mut err_msg = None;
-            for idx in 0..count {
-                match coreweir::silicon::query_device_meta(idx) {
-                    Ok(meta) => list.push(CudaDeviceSummary {
-                        device_index: meta.device_index,
-                        name: meta.sm_info.device_name,
-                        compute_capability: meta.sm_info.compute_capability,
-                        total_sms: meta.sm_info.total_sms,
-                        min_partition_size: meta.sm_info.min_partition_size,
-                        coscheduled_alignment: meta.sm_info.coscheduled_alignment,
-                        supports_green_ctx: meta.supports_green_ctx,
-                        supports_balanced_wq: meta.supports_balanced_wq,
-                        stream_priority_least: meta.stream_priority_least,
-                        stream_priority_greatest: meta.stream_priority_greatest,
-                        pci_bus_id: meta.pci_bus_id,
-                    }),
-                    Err(e) => {
-                        err_msg = Some(format!("device {idx}: {e}"));
+    #[cfg(feature = "driver")]
+    let (driver_version, cublas_available, cublas_source, cuda_devices, cuda_error) = {
+        let cublas_opt = coreweir::cuda_driver::DynamicCublas::discover().ok();
+        let cublas_avail = cublas_opt.is_some();
+        let cublas_src = cublas_opt.map(|c| c.source_path().to_string());
+
+        match coreweir::cuda_driver::CudaDriver::load() {
+            Ok(drv) => {
+                let drv_ver = Some(drv.driver_version_string());
+                match drv.device_count() {
+                    Ok(count) => {
+                        let mut list = Vec::with_capacity(count.max(0) as usize);
+                        let mut err_msg = None;
+                        for idx in 0..count {
+                            match drv.open_context(idx) {
+                                Ok(ctx) => {
+                                    let meta = ctx.meta().clone();
+                                    list.push(CudaDeviceSummary {
+                                        device_index: meta.device_index,
+                                        name: meta.sm_info.device_name,
+                                        compute_capability: meta.sm_info.compute_capability,
+                                        total_sms: meta.sm_info.total_sms,
+                                        min_partition_size: meta.sm_info.min_partition_size,
+                                        coscheduled_alignment: meta.sm_info.coscheduled_alignment,
+                                        supports_green_ctx: meta.supports_green_ctx,
+                                        supports_balanced_wq: meta.supports_balanced_wq,
+                                        stream_priority_least: meta.stream_priority_least,
+                                        stream_priority_greatest: meta.stream_priority_greatest,
+                                        pci_bus_id: meta.pci_bus_id,
+                                    });
+                                }
+                                Err(e) => {
+                                    err_msg = Some(format!("device {idx}: {e}"));
+                                }
+                            }
+                        }
+                        (drv_ver, cublas_avail, cublas_src, list, err_msg)
                     }
+                    Err(e) => (drv_ver, cublas_avail, cublas_src, Vec::new(), Some(e.to_string())),
                 }
             }
-            (list, err_msg)
+            Err(e) => (None, cublas_avail, cublas_src, Vec::new(), Some(e.to_string())),
         }
-        Err(e) => (Vec::new(), Some(e.to_string())),
     };
 
-    #[cfg(not(feature = "cuda"))]
-    let (cuda_devices, cuda_error): (Vec<CudaDeviceSummary>, Option<String>) = (Vec::new(), None);
+    #[cfg(not(feature = "driver"))]
+    let (driver_version, cublas_available, cublas_source, cuda_devices, cuda_error): (
+        Option<String>,
+        bool,
+        Option<String>,
+        Vec<CudaDeviceSummary>,
+        Option<String>,
+    ) = (None, false, None, Vec::new(), None);
 
-    let hint = if !features.cuda && !features.nvml {
+    let hint = if !features.driver && !features.nvml {
         Some(
-            "Running in CPU-only portable mode. On an NVIDIA GPU host, rebuild with `cargo run --release --features full -- doctor` to enable NVML telemetry and CUDA Green Contexts, or run `coreweir inspect --simulate 4` and `coreweir hierarchy` without a GPU."
+            "Running in CPU-only portable mode. Rebuild with default features for zero-nvcc CUDA driver + NVML support, or run `coreweir inspect --simulate 4` and `cargo run -p coreweir-cluster -- hierarchy` without a GPU."
                 .to_string(),
         )
-    } else if !features.cuda {
+    } else if !features.driver {
         Some(
-            "CUDA support is disabled in this build. Rebuild with `--features full` to enable hardware SM partitioning and `coreweir bench`."
+            "CUDA driver loader is disabled in this build. Rebuild with `--features driver` (enabled by default) for zero-nvcc Green Contexts and `coreweir xray`."
                 .to_string(),
         )
     } else if !features.nvml {
         Some(
-            "NVML telemetry is disabled in this build. Rebuild with `--features full` to enable live NVIDIA power/temperature monitoring."
+            "NVML telemetry is disabled in this build. Rebuild with `--features nvml` to enable live NVIDIA power/temperature monitoring and `coreweir xray`."
+                .to_string(),
+        )
+    } else if !features.cuda {
+        Some(
+            "Zero-nvcc driver mode active (`coreweir xray`, `monitor`, `inspect` ready). Add `--features full` if you also want native `nvcc` `coreweir bench`."
                 .to_string(),
         )
     } else {
@@ -330,6 +312,9 @@ fn run_doctor(json: bool) -> ExitCode {
         features,
         telemetry_backend,
         telemetry_device_count,
+        driver_version,
+        cublas_available,
+        cublas_source,
         cuda_device_count: cuda_devices.len(),
         cuda_devices,
         cuda_error,
@@ -352,15 +337,27 @@ fn run_doctor(json: bool) -> ExitCode {
         report.version, report.os, report.arch
     );
     println!(
-        "Features:          cli={} nvml={} cuda={} full={}",
-        report.features.cli, report.features.nvml, report.features.cuda, report.features.full
+        "Features:          cli={} driver={} nvml={} cuda={} full={}",
+        report.features.cli,
+        report.features.driver,
+        report.features.nvml,
+        report.features.cuda,
+        report.features.full
     );
     println!(
         "Telemetry backend: {} (devices: {})",
         report.telemetry_backend, report.telemetry_device_count
     );
 
-    if report.features.cuda {
+    if report.features.driver {
+        println!(
+            "CUDA driver:       {} | cuBLAS: {}",
+            report.driver_version.as_deref().unwrap_or("unavailable"),
+            report
+                .cublas_source
+                .as_deref()
+                .unwrap_or(if report.cublas_available { "loaded" } else { "not found" })
+        );
         println!("CUDA devices:      {}", report.cuda_device_count);
         for dev in &report.cuda_devices {
             println!(
@@ -381,7 +378,7 @@ fn run_doctor(json: bool) -> ExitCode {
             println!("CUDA notice:       {err}");
         }
     } else {
-        println!("CUDA runtime:      disabled (compile with `--features cuda` or `--features full`)");
+        println!("CUDA driver:       disabled (compile with `--features driver` or default features)");
     }
 
     if let Some(hint) = &report.hint {
@@ -535,342 +532,76 @@ fn run_inspect(simulate: Option<u32>, json: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_plan(burst: bool, offline: bool, job_gpus: usize, json: bool) -> ExitCode {
-    let risk = match fit_default_risk_model() {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("SoH model training failed: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let fleet = match build_default_fleet(&risk) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("Fleet synthesis failed: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    if job_gpus == 0 || job_gpus > fleet.len() {
-        eprintln!(
-            "Argument error: --job-gpus must be in 1..={} (got {job_gpus})",
-            fleet.len()
-        );
-        return ExitCode::from(2);
-    }
+#[cfg(all(feature = "driver", feature = "nvml"))]
+fn run_xray_cmd(args: XrayArgs) -> ExitCode {
+    use coreweir::xray::{format_xray_report, render_xray_svg, run_xray, XrayConfig};
 
-    let run = match run_controller(
-        &fleet,
-        burst,
-        offline,
-        job_gpus,
-        DEFAULT_CRASH_LIMIT,
-        DEFAULT_CKPT_MIN,
-        COMM_SHARE,
-    ) {
+    let cfg = XrayConfig {
+        device_index: args.device,
+        rounds: args.rounds,
+        window_s: args.window_s,
+        ..XrayConfig::default()
+    };
+
+    let report = match run_xray(&cfg) {
         Ok(r) => r,
-        Err(e) => {
-            eprintln!("Safety-Twin controller failed: {e}");
-            return ExitCode::FAILURE;
+        Err(err) => {
+            eprintln!("Silicon X-Ray unavailable: {err}");
+            eprintln!("Ensure an NVIDIA driver (`nvcuda.dll` / `libcuda.so.1`) and GPU are present.");
+            return ExitCode::from(2);
         }
     };
 
-    let burst_routes = if burst {
-        run.routes.clone()
-    } else {
-        match route_plans(true) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("Burst route evaluation failed: {e}");
+    let svg = render_xray_svg(&report);
+    if let Some(parent) = args.svg.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                eprintln!("Failed to create SVG parent directory: {e}");
                 return ExitCode::FAILURE;
             }
         }
-    };
+    }
+    if let Err(e) = std::fs::write(&args.svg, svg) {
+        eprintln!("Failed to write SVG {}: {e}", args.svg.display());
+        return ExitCode::FAILURE;
+    }
 
-    let assumptions = SiteAssumptions::default();
-    let impact = match site_impact(&run, &burst_routes, &assumptions) {
-        Ok(i) => i,
-        Err(e) => {
-            eprintln!("Site impact calculation failed: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let candidates: Vec<CandidatePlanSummary> = run
-        .checks
-        .iter()
-        .map(|c| CandidatePlanSummary {
-            plan_id: c.plan_id.clone(),
-            label: c.label.clone(),
-            passed: c.passed(),
-            needs_controller: c.needs_controller,
-            peak_load: c.route.peak_load,
-            mean_latency_ms: c.route.mean_latency_ms,
-            min_soh: c.placement.min_soh,
-            crash_prob: c.placement.crash_prob,
-            wasted_share: c.wasted_share,
-            effective_time_loss: c.effective_time_loss,
-            reasons: c.reasons.clone(),
-        })
-        .collect();
-
-    let report = PlanReport {
-        burst,
-        offline,
-        job_gpus,
-        fleet_size: fleet.len(),
-        risk_model_auroc: risk.auroc,
-        risk_model_ece: risk.ece,
-        pfc_ceiling: PFC_CEILING,
-        selected_plan_id: run.selected.plan_id.clone(),
-        selected_label: run.selected.label.clone(),
-        selected_passed_twin: run.selected.passed(),
-        controller_ms: run.total_ms,
-        candidates,
-        site_impact: impact,
-    };
-
-    if json {
-        match serde_json::to_string_pretty(&report) {
-            Ok(out) => println!("{out}"),
-            Err(e) => {
-                eprintln!("Failed to serialize plan report: {e}");
+    if let Some(parent) = args.json.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                eprintln!("Failed to create JSON parent directory: {e}");
                 return ExitCode::FAILURE;
             }
         }
-        return ExitCode::SUCCESS;
     }
-
-    println!(
-        "CoreWeir L2+L3 Plan (burst={}, offline={}, job_gpus={}/{}, controller={:.2} ms)",
-        report.burst, report.offline, report.job_gpus, report.fleet_size, report.controller_ms
-    );
-    println!(
-        "SoH Risk Model: holdout AUROC={:.3}, 10-bin ECE={:.4}",
-        report.risk_model_auroc, report.risk_model_ece
-    );
-
-    let header = format!(
-        "{:<11} {:<6} {:>9} {:>9} {:>8} {:>8} {:>9} {:>9}",
-        "Plan", "Twin", "PeakLoad", "Lat(ms)", "MinSoH", "Crash%", "Waste%", "EffLoss%"
-    );
-    println!("\n{header}");
-    println!("{}", "-".repeat(header.len()));
-    for c in &report.candidates {
-        let marker = if c.plan_id == report.selected_plan_id {
-            "*"
-        } else {
-            " "
-        };
-        let status = if c.passed { "PASS" } else { "FAIL" };
-        println!(
-            "{marker}{:<10} {:<6} {:>8.1}% {:>9.2} {:>7.1}% {:>7.1}% {:>8.2}% {:>8.2}%",
-            c.plan_id,
-            status,
-            c.peak_load * 100.0,
-            c.mean_latency_ms,
-            c.min_soh,
-            c.crash_prob * 100.0,
-            c.wasted_share * 100.0,
-            c.effective_time_loss * 100.0
-        );
-        for reason in &c.reasons {
-            println!("    violation: {reason}");
+    let json = match serde_json::to_string_pretty(&report) {
+        Ok(j) => j,
+        Err(e) => {
+            eprintln!("Failed to serialize X-Ray report: {e}");
+            return ExitCode::FAILURE;
         }
+    };
+    if let Err(e) = std::fs::write(&args.json, json) {
+        eprintln!("Failed to write JSON {}: {e}", args.json.display());
+        return ExitCode::FAILURE;
     }
 
+    print!("{}", format_xray_report(&report));
     println!(
-        "\nSelected verified plan: {} — {}",
-        report.selected_plan_id, report.selected_label
+        "Saved X-Ray SVG:  {}\nSaved X-Ray JSON: {}",
+        args.svg.display(),
+        args.json.display()
     );
-    println!(
-        "Annualized Waste (Baseline -> CoreWeir): {:.2}% -> {:.2}% (net stalls {:.2}%->{:.2}%, rollbacks {:.2}%->{:.2}%, stragglers {:.2}%->{:.2}%)",
-        report.site_impact.baseline_waste * 100.0,
-        report.site_impact.new_waste * 100.0,
-        report.site_impact.parts_baseline.network_stalls * 100.0,
-        report.site_impact.parts_new.network_stalls * 100.0,
-        report.site_impact.parts_baseline.crash_rollbacks * 100.0,
-        report.site_impact.parts_new.crash_rollbacks * 100.0,
-        report.site_impact.parts_baseline.thermal_stragglers * 100.0,
-        report.site_impact.parts_new.thermal_stragglers * 100.0,
-    );
-    println!(
-        "Yearly Site Savings (1024-GPU ref): {:.0} GPU-h | {:.1} MWh | {:.0} L water (+{:.0} L Nordic shift) | {:.0} EUR",
-        report.site_impact.saved_gpu_h,
-        report.site_impact.saved_mwh,
-        report.site_impact.saved_water_l,
-        report.site_impact.nordic_water_l,
-        report.site_impact.saved_eur
-    );
-
     ExitCode::SUCCESS
 }
 
-fn build_hierarchy_config(
-    nodes: usize,
-    gpus_per_node: usize,
-    steps: usize,
-    seeds: usize,
-    seed: u64,
-) -> HierarchyConfig {
-    let mut cfg = HierarchyConfig {
-        n_nodes: nodes,
-        gpus_per_node,
-        steps,
-        n_seeds: seeds,
-        seed,
-        ..HierarchyConfig::default()
-    };
-
-    if steps != HierarchyConfig::default().steps {
-        let burst_start = (steps / 6).min(steps.saturating_sub(1));
-        let burst_end = ((steps * 2) / 3)
-            .max(burst_start.saturating_add(1))
-            .min(steps);
-        let thermal_fault_step = (steps / 4).min(steps.saturating_sub(1));
-        let offline_start = (steps / 2).min(steps.saturating_sub(1));
-        let offline_end = ((steps * 2) / 3)
-            .max(offline_start.saturating_add(1))
-            .min(steps);
-        cfg.burst_step_range = (burst_start, burst_end);
-        cfg.thermal_fault_step = thermal_fault_step;
-        cfg.offline_step_range = (offline_start, offline_end);
-    }
-
-    cfg
-}
-
-fn run_hierarchy(
-    nodes: usize,
-    gpus_per_node: usize,
-    steps: usize,
-    seeds: usize,
-    seed: u64,
-    json: bool,
-) -> ExitCode {
-    if nodes == 0 || gpus_per_node == 0 || steps == 0 || seeds == 0 {
-        eprintln!(
-            "Argument error: --nodes, --gpus-per-node, --steps, and --seeds must all be >= 1"
-        );
-        return ExitCode::from(2);
-    }
-
-    let cfg = build_hierarchy_config(nodes, gpus_per_node, steps, seeds, seed);
-    let report = match run_hierarchy_benchmark(&cfg) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("Hierarchy benchmark failed: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    if json {
-        match serde_json::to_string_pretty(&report) {
-            Ok(out) => println!("{out}"),
-            Err(e) => {
-                eprintln!("Failed to serialize hierarchy report: {e}");
-                return ExitCode::FAILURE;
-            }
-        }
-        return ExitCode::SUCCESS;
-    }
-
-    if report.is_simulated {
-        println!("[SIMULATED] Deterministic physics & fleet model — not live GPU hardware.");
-    }
-    println!(
-        "CoreWeir 4-Tier Hierarchical Benchmark ({} nodes x {} GPUs, {} steps, {} seeds, base_seed={})",
-        cfg.n_nodes, cfg.gpus_per_node, cfg.steps, cfg.n_seeds, cfg.seed
+#[cfg(not(all(feature = "driver", feature = "nvml")))]
+fn run_xray_cmd(_args: XrayArgs) -> ExitCode {
+    eprintln!(
+        "Silicon X-Ray unavailable: this binary was compiled without both `driver` and `nvml` features."
     );
-
-    let arms = [
-        ("Baseline (OSPF+FF)", &report.baseline),
-        ("StaticSplit (24u)", &report.ablation_static_split),
-        ("HealthOnly (L2+LP)", &report.ablation_health_only),
-        ("CoreWeir (4-Tier)", &report.coreweir),
-    ];
-
-    let header = format!(
-        "{:<20} {:>19} {:>19} {:>17} {:>8} {:>7} {:>6} {:>6} {:>6}",
-        "Arm",
-        "eta_CW [95% CI]",
-        "SLA% [95% CI]",
-        "EffLoss% [95% CI]",
-        "BGShort",
-        "TwinRej",
-        "Unsafe",
-        "Failov",
-        "Switch"
-    );
-    println!("\n{header}");
-    println!("{}", "-".repeat(header.len()));
-    for (name, m) in &arms {
-        let eta_str = format!(
-            "{:.2} [{:.2},{:.2}]",
-            m.eta_cw, m.eta_cw_ci95[0], m.eta_cw_ci95[1]
-        );
-        let sla_str = format!(
-            "{:.1} [{:.1},{:.1}]",
-            m.mean_sla_compliance * 100.0,
-            m.sla_compliance_ci95[0] * 100.0,
-            m.sla_compliance_ci95[1] * 100.0
-        );
-        let loss_str = format!(
-            "{:.2} [{:.2},{:.2}]",
-            m.effective_time_loss * 100.0,
-            m.effective_time_loss_ci95[0] * 100.0,
-            m.effective_time_loss_ci95[1] * 100.0
-        );
-        println!(
-            "{:<20} {:>19} {:>19} {:>17} {:>8.2} {:>7} {:>6} {:>6} {:>6}",
-            name,
-            eta_str,
-            sla_str,
-            loss_str,
-            m.bg_shortfall,
-            m.twin_rejections,
-            m.unsafe_plans_executed,
-            m.thermal_failover_events,
-            m.partition_switches
-        );
-    }
-
-    let c = &report.coreweir;
-    println!(
-        "\nCoreWeir vs Baseline:    eta_CW {:+.1}% [95% CI: {:+.1}%, {:+.1}%] | SLA {:+.1} pp | EffLoss {:+.2} pp",
-        report.eta_cw_gain_pct,
-        report.eta_cw_gain_pct_ci95[0],
-        report.eta_cw_gain_pct_ci95[1],
-        report.sla_gain_pct_pts,
-        -report.effective_time_loss_reduction * 100.0
-    );
-    println!(
-        "CoreWeir vs StaticSplit: eta_CW {:+.1}% | OfflineFallback={} steps | DVFS trim={} gpu-steps",
-        report.eta_cw_vs_static_split_pct,
-        c.offline_fallback_steps,
-        c.power_cap_trim_steps
-    );
-    println!(
-        "Site Impact (1024-GPU ref{}): {:.1} MWh/yr saved | {:.0} L water/yr (+{:.0} L Nordic shift) | {:.0} EUR/yr",
-        if report.is_simulated {
-            ", SIMULATED"
-        } else {
-            ""
-        },
-        report.site_impact.saved_mwh,
-        report.site_impact.saved_water_l,
-        report.site_impact.nordic_water_l,
-        report.site_impact.saved_eur
-    );
-    println!(
-        "Final L3 Site Budget: nominal={:.0} W | budget={:.0} W | sla_mult={:.2} | batch_shift={:.1}% | offline={}",
-        report.final_site_budget.nominal_site_power_w,
-        report.final_site_budget.site_power_budget_w,
-        report.final_site_budget.sla_multiplier,
-        report.final_site_budget.batch_shift_fraction * 100.0,
-        report.final_site_budget.offline_mode
-    );
-
-    ExitCode::SUCCESS
+    eprintln!("Rebuild with default features (zero nvcc required): `cargo run -- xray`");
+    ExitCode::from(2)
 }
 
 #[cfg(all(feature = "cuda", feature = "nvml"))]
@@ -945,20 +676,7 @@ fn main() -> ExitCode {
     match cli.command {
         Commands::Doctor { json } => run_doctor(json),
         Commands::Inspect { simulate, json } => run_inspect(simulate, json),
-        Commands::Plan {
-            burst,
-            offline,
-            job_gpus,
-            json,
-        } => run_plan(burst, offline, job_gpus, json),
-        Commands::Hierarchy {
-            nodes,
-            gpus_per_node,
-            steps,
-            seeds,
-            seed,
-            json,
-        } => run_hierarchy(nodes, gpus_per_node, steps, seeds, seed, json),
+        Commands::Xray(args) => run_xray_cmd(args),
         Commands::Bench(args) => run_bench(args),
         Commands::Monitor {
             bind,

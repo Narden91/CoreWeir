@@ -6,6 +6,7 @@
 // across Ampere (sm_80/86), Ada (sm_89), Hopper (sm_90), and Blackwell (sm_120).
 
 #include "coreweir_cuda.h"
+#include "coreweir_kernels.cuh"
 
 #include <cublas_v2.h>
 #include <cuda.h>
@@ -80,184 +81,7 @@ inline CUresult query_workqueue_template(CUdevice dev, CUdevResource* out_wq) {
 }
 #endif
 
-__device__ __forceinline__ float splitmix_uniform_signed(uint64_t seed, uint32_t index) {
-    // Mix seed and element index via SplitMix64 for uncorrelated zero-mean streams.
-    uint64_t z = seed ^ (static_cast<uint64_t>(index) * 0x9E3779B97F4A7C15ULL + 0xBF58476D1CE4E5B9ULL);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-    z = z ^ (z >> 31);
-    // Map top 24 bits symmetrically onto (-1, 1) with zero expectation.
-    const uint32_t bits = static_cast<uint32_t>(z >> 40);
-    const float unit = (static_cast<float>(bits) + 0.5f) * (1.0f / 16777216.0f);
-    return unit * 2.0f - 1.0f;
-}
-
 }  // namespace
-
-// ---------------------------------------------------------------------------
-// Device kernels (64-bit grid-stride indexing prevents int32 overflow)
-// ---------------------------------------------------------------------------
-
-__global__ void kernel_fill_i32(int32_t* __restrict__ out, int32_t val, int32_t count) {
-    const int64_t idx =
-        static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
-        static_cast<int64_t>(threadIdx.x);
-    const int64_t stride =
-        static_cast<int64_t>(blockDim.x) * static_cast<int64_t>(gridDim.x);
-    const int64_t n64 = static_cast<int64_t>(count);
-    for (int64_t i = idx; i < n64; i += stride) {
-        out[i] = val;
-    }
-}
-
-__global__ __launch_bounds__(256)
-void kernel_fill_f32(float* __restrict__ out, int32_t n, uint64_t seed) {
-    const int64_t idx =
-        static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
-        static_cast<int64_t>(threadIdx.x);
-    const int64_t stride =
-        static_cast<int64_t>(blockDim.x) * static_cast<int64_t>(gridDim.x);
-    const int64_t n64 = static_cast<int64_t>(n);
-    for (int64_t i = idx; i < n64; i += stride) {
-        out[i] = 0.5f * splitmix_uniform_signed(seed, static_cast<uint32_t>(i));
-    }
-}
-
-__global__ __launch_bounds__(256)
-void kernel_fill_f16(__half* __restrict__ out, int32_t n, uint64_t seed, float half_range) {
-    const int64_t idx =
-        static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
-        static_cast<int64_t>(threadIdx.x);
-    const int64_t stride =
-        static_cast<int64_t>(blockDim.x) * static_cast<int64_t>(gridDim.x);
-    const int64_t n64 = static_cast<int64_t>(n);
-    for (int64_t i = idx; i < n64; i += stride) {
-        const float v = half_range * splitmix_uniform_signed(seed, static_cast<uint32_t>(i));
-        out[i] = __float2half(v);
-    }
-}
-
-// Records the hardware SM ID before and after a busy-wait so concurrent blocks
-// spread across every SM assigned to the target Green Context and detect any
-// intra-kernel SM migration.
-__global__ void kernel_probe_smids(int32_t* __restrict__ smids, unsigned long long spin_cycles) {
-    if (threadIdx.x == 0) {
-        unsigned int smid_enter = 0;
-        unsigned int smid_exit = 0;
-        asm volatile("mov.u32 %0, %%smid;" : "=r"(smid_enter));
-        const unsigned long long start = clock64();
-        while ((clock64() - start) < spin_cycles) {
-            // Keep block resident on its assigned SM long enough to expose partitioning.
-        }
-        asm volatile("mov.u32 %0, %%smid;" : "=r"(smid_exit));
-        smids[blockIdx.x] = (smid_enter == smid_exit) ? static_cast<int32_t>(smid_enter) : -1;
-    }
-}
-
-// Compute-bound FP32 FMA kernel: 4 independent accumulator chains hide FMA
-// pipeline latency while issuing negligible global memory traffic.
-__global__ __launch_bounds__(256)
-void kernel_fma_compute(float* __restrict__ out, int32_t n, int32_t iters) {
-    const int64_t idx =
-        static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
-        static_cast<int64_t>(threadIdx.x);
-    const int64_t stride =
-        static_cast<int64_t>(blockDim.x) * static_cast<int64_t>(gridDim.x);
-    const int64_t n64 = static_cast<int64_t>(n);
-    const float a = 1.000001f;
-    const float b = 0.000001f;
-
-    for (int64_t i = idx; i < n64; i += stride) {
-        float x0 = static_cast<float>(i & 255LL) * 0.001f + 0.1f;
-        float x1 = x0 + 0.25f;
-        float x2 = x0 + 0.50f;
-        float x3 = x0 + 0.75f;
-        #pragma unroll 4
-        for (int32_t k = 0; k < iters; ++k) {
-            x0 = fmaf(x0, a, b);
-            x1 = fmaf(x1, a, b);
-            x2 = fmaf(x2, a, b);
-            x3 = fmaf(x3, a, b);
-        }
-        out[i] = x0 + x1 + x2 + x3;
-    }
-}
-
-// Memory-bandwidth-bound streaming triad (float4 = 16-byte coalesced transactions)
-// demonstrating shared L2/GDDR7 contention that SM partitioning cannot isolate.
-__global__ __launch_bounds__(256)
-void kernel_stream_triad_vec4(
-    const float4* __restrict__ a,
-    const float4* __restrict__ b,
-    float4* __restrict__ c,
-    float alpha,
-    int32_t n_vec4
-) {
-    const int64_t idx =
-        static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
-        static_cast<int64_t>(threadIdx.x);
-    const int64_t stride =
-        static_cast<int64_t>(blockDim.x) * static_cast<int64_t>(gridDim.x);
-    const int64_t n64 = static_cast<int64_t>(n_vec4);
-    for (int64_t i = idx; i < n64; i += stride) {
-        const float4 va = __ldg(&a[i]);
-        const float4 vb = __ldg(&b[i]);
-        float4 vc;
-        vc.x = fmaf(alpha, vb.x, va.x);
-        vc.y = fmaf(alpha, vb.y, va.y);
-        vc.z = fmaf(alpha, vb.z, va.z);
-        vc.w = fmaf(alpha, vb.w, va.w);
-        c[i] = vc;
-    }
-}
-
-// Latency-critical warp-shuffle reduction + light compute kernel.
-__global__ __launch_bounds__(256)
-void kernel_urgent_reduce(
-    const float* __restrict__ in,
-    float* __restrict__ out,
-    int32_t n,
-    int32_t fma_steps
-) {
-    const int64_t idx =
-        static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
-        static_cast<int64_t>(threadIdx.x);
-    const int64_t stride =
-        static_cast<int64_t>(blockDim.x) * static_cast<int64_t>(gridDim.x);
-    const int64_t n64 = static_cast<int64_t>(n);
-    float acc = 0.0f;
-    for (int64_t i = idx; i < n64; i += stride) {
-        float v = __ldg(&in[i]);
-        #pragma unroll 4
-        for (int32_t k = 0; k < fma_steps; ++k) {
-            v = fmaf(v, 0.99999f, 0.00001f);
-        }
-        acc += v;
-    }
-
-    const unsigned int mask = 0xffffffffu;
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        acc += __shfl_down_sync(mask, acc, offset);
-    }
-
-    __shared__ float warp_sums[8];
-    const int lane = threadIdx.x & 31;
-    const int warp_id = threadIdx.x >> 5;
-    if (lane == 0) {
-        warp_sums[warp_id] = acc;
-    }
-    __syncthreads();
-
-    if (warp_id == 0) {
-        float block_sum = (lane < (static_cast<int>(blockDim.x) >> 5)) ? warp_sums[lane] : 0.0f;
-        for (int offset = 4; offset > 0; offset >>= 1) {
-            block_sum += __shfl_down_sync(mask, block_sum, offset);
-        }
-        if (lane == 0) {
-            out[blockIdx.x] = block_sum;
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // C ABI exports
@@ -1644,6 +1468,173 @@ CW_EXPORT int32_t cw_launch_stream_triad(
     return wrap_runtime(cudaGetLastError());
 }
 
+CW_EXPORT int32_t cw_launch_stream_triad_throttled(
+    uint64_t stream,
+    uint64_t d_a,
+    uint64_t d_b,
+    uint64_t d_c,
+    float alpha,
+    int32_t n_vec4,
+    int32_t num_blocks,
+    uint64_t d_flag,
+    uint32_t throttle_ns,
+    int32_t check_stride
+) {
+    if (d_a == 0 || d_b == 0 || d_c == 0 || d_flag == 0 ||
+        n_vec4 <= 0 || num_blocks <= 0 || check_stride <= 0 || !std::isfinite(alpha)) {
+        return CW_ERR_INVALID_ARG;
+    }
+    if (((d_a | d_b | d_c) & 0xFULL) != 0 || (d_flag & 0x3ULL) != 0) {
+        return CW_ERR_UNALIGNED_PTR;
+    }
+
+    const int64_t max_blocks =
+        std::max<int64_t>(1LL, (static_cast<int64_t>(n_vec4) + 255LL) / 256LL);
+    const int32_t clamped_blocks = static_cast<int32_t>(
+        std::min<int64_t>(static_cast<int64_t>(num_blocks), max_blocks)
+    );
+
+    (void)cudaGetLastError();
+    kernel_stream_triad_throttled_vec4<<<clamped_blocks, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const float4*>(d_a),
+        reinterpret_cast<const float4*>(d_b),
+        reinterpret_cast<float4*>(d_c),
+        alpha,
+        n_vec4,
+        reinterpret_cast<const int32_t*>(d_flag),
+        throttle_ns,
+        check_stride
+    );
+    return wrap_runtime(cudaGetLastError());
+}
+
+CW_EXPORT int32_t cw_launch_set_flag(
+    uint64_t stream,
+    uint64_t d_flag,
+    int32_t value
+) {
+    if (d_flag == 0) {
+        return CW_ERR_INVALID_ARG;
+    }
+    if ((d_flag & 0x3ULL) != 0) {
+        return CW_ERR_UNALIGNED_PTR;
+    }
+
+    (void)cudaGetLastError();
+    kernel_set_i32_flag<<<1, 1, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<int32_t*>(d_flag),
+        value
+    );
+    return wrap_runtime(cudaGetLastError());
+}
+
+CW_EXPORT int32_t cw_query_max_persisting_l2_bytes(
+    int32_t device_index,
+    int32_t* out_max_persisting_bytes,
+    int32_t* out_max_window_bytes
+) {
+    if (device_index < 0 || out_max_persisting_bytes == nullptr) {
+        return CW_ERR_INVALID_ARG;
+    }
+    *out_max_persisting_bytes = 0;
+    if (out_max_window_bytes != nullptr) {
+        *out_max_window_bytes = 0;
+    }
+
+    const int32_t init_rc = cw_init_device(device_index);
+    if (init_rc != CW_OK) {
+        return init_rc;
+    }
+
+    CUdevice dev = 0;
+    CUresult r = cuDeviceGet(&dev, device_index);
+    if (r != CUDA_SUCCESS) {
+        return wrap_driver(r);
+    }
+
+    int max_persist = 0;
+    r = cuDeviceGetAttribute(
+        &max_persist,
+        CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE,
+        dev
+    );
+    if (r == CUDA_ERROR_NOT_SUPPORTED || r == CUDA_ERROR_INVALID_VALUE) {
+        max_persist = 0;
+    } else if (r != CUDA_SUCCESS) {
+        return wrap_driver(r);
+    }
+    *out_max_persisting_bytes = static_cast<int32_t>(std::max(0, max_persist));
+
+    if (out_max_window_bytes != nullptr) {
+        int max_win = 0;
+        r = cuDeviceGetAttribute(
+            &max_win,
+            CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE,
+            dev
+        );
+        if (r == CUDA_ERROR_NOT_SUPPORTED || r == CUDA_ERROR_INVALID_VALUE) {
+            max_win = 0;
+        } else if (r != CUDA_SUCCESS) {
+            return wrap_driver(r);
+        }
+        *out_max_window_bytes = static_cast<int32_t>(std::max(0, max_win));
+    }
+
+    return CW_OK;
+}
+
+CW_EXPORT int32_t cw_set_persisting_l2_limit(uint64_t bytes) {
+    CUcontext cur = nullptr;
+    const CUresult r_ctx = cuCtxGetCurrent(&cur);
+    if (r_ctx != CUDA_SUCCESS) {
+        return wrap_driver(r_ctx);
+    }
+    if (cur == nullptr) {
+        return CW_ERR_DRIVER_BASE + static_cast<int32_t>(CUDA_ERROR_INVALID_CONTEXT);
+    }
+    return wrap_driver(cuCtxSetLimit(
+        CU_LIMIT_PERSISTING_L2_CACHE_SIZE,
+        static_cast<size_t>(bytes)
+    ));
+}
+
+CW_EXPORT int32_t cw_stream_set_l2_access_policy(
+    uint64_t stream,
+    uint64_t base_ptr,
+    uint64_t num_bytes,
+    float hit_ratio,
+    int32_t hit_prop,
+    int32_t miss_prop
+) {
+    if (stream == 0 ||
+        !std::isfinite(hit_ratio) ||
+        hit_ratio < 0.0f ||
+        hit_ratio > 1.0f ||
+        hit_prop < 0 ||
+        hit_prop > 2 ||
+        miss_prop < 0 ||
+        miss_prop > 1) {
+        return CW_ERR_INVALID_ARG;
+    }
+    if (num_bytes > 0 && base_ptr == 0) {
+        return CW_ERR_INVALID_ARG;
+    }
+
+    CUstreamAttrValue attr_val;
+    std::memset(&attr_val, 0, sizeof(attr_val));
+    attr_val.accessPolicyWindow.base_ptr = reinterpret_cast<void*>(base_ptr);
+    attr_val.accessPolicyWindow.num_bytes = static_cast<size_t>(num_bytes);
+    attr_val.accessPolicyWindow.hitRatio = hit_ratio;
+    attr_val.accessPolicyWindow.hitProp = static_cast<CUaccessProperty>(hit_prop);
+    attr_val.accessPolicyWindow.missProp = static_cast<CUaccessProperty>(miss_prop);
+
+    return wrap_driver(cuStreamSetAttribute(
+        reinterpret_cast<CUstream>(stream),
+        CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+        &attr_val
+    ));
+}
+
 CW_EXPORT int32_t cw_launch_urgent_reduce(
     uint64_t stream,
     uint64_t d_in,
@@ -1669,6 +1660,94 @@ CW_EXPORT int32_t cw_launch_urgent_reduce(
         fma_steps
     );
     return wrap_runtime(cudaGetLastError());
+}
+
+CW_EXPORT int32_t cw_graph_capture_probe_smids(
+    uint64_t capture_stream,
+    uint64_t d_smids,
+    int32_t n_blocks,
+    int32_t out_len,
+    uint64_t spin_cycles,
+    uint64_t* out_graph_exec
+) {
+    if (capture_stream == 0 ||
+        d_smids == 0 ||
+        n_blocks <= 0 ||
+        n_blocks > (1 << 20) ||
+        out_len <= 0 ||
+        out_graph_exec == nullptr) {
+        return CW_ERR_INVALID_ARG;
+    }
+    if (out_len < n_blocks) {
+        return CW_ERR_BUFFER_TOO_SMALL;
+    }
+    if ((d_smids & 0x3ULL) != 0) {
+        return CW_ERR_UNALIGNED_PTR;
+    }
+    *out_graph_exec = 0;
+
+    const CUstream cu_stream = reinterpret_cast<CUstream>(capture_stream);
+    CUresult r = cuStreamBeginCapture(cu_stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
+    if (r != CUDA_SUCCESS) {
+        return wrap_driver(r);
+    }
+
+    (void)cudaGetLastError();
+    kernel_probe_smids<<<n_blocks, 32, 0, reinterpret_cast<cudaStream_t>(capture_stream)>>>(
+        reinterpret_cast<int32_t*>(d_smids),
+        static_cast<unsigned long long>(spin_cycles)
+    );
+    const cudaError_t launch_err = cudaGetLastError();
+    if (launch_err != cudaSuccess) {
+        CUgraph cleanup_graph = nullptr;
+        (void)cuStreamEndCapture(cu_stream, &cleanup_graph);
+        if (cleanup_graph != nullptr) {
+            (void)cuGraphDestroy(cleanup_graph);
+        }
+        return wrap_runtime(launch_err);
+    }
+
+    CUgraph graph = nullptr;
+    r = cuStreamEndCapture(cu_stream, &graph);
+    if (r != CUDA_SUCCESS) {
+        if (graph != nullptr) {
+            (void)cuGraphDestroy(graph);
+        }
+        return wrap_driver(r);
+    }
+    if (graph == nullptr) {
+        return CW_ERR_DRIVER_BASE + static_cast<int32_t>(CUDA_ERROR_INVALID_HANDLE);
+    }
+
+    CUgraphExec graph_exec = nullptr;
+    r = cuGraphInstantiate(&graph_exec, graph, 0ULL);
+    (void)cuGraphDestroy(graph);
+    if (r != CUDA_SUCCESS) {
+        if (graph_exec != nullptr) {
+            (void)cuGraphExecDestroy(graph_exec);
+        }
+        return wrap_driver(r);
+    }
+
+    *out_graph_exec = reinterpret_cast<uint64_t>(graph_exec);
+    return CW_OK;
+}
+
+CW_EXPORT int32_t cw_graph_launch(uint64_t graph_exec, uint64_t stream) {
+    if (graph_exec == 0 || stream == 0) {
+        return CW_ERR_INVALID_ARG;
+    }
+    return wrap_driver(cuGraphLaunch(
+        reinterpret_cast<CUgraphExec>(graph_exec),
+        reinterpret_cast<CUstream>(stream)
+    ));
+}
+
+CW_EXPORT int32_t cw_graph_exec_destroy(uint64_t graph_exec) {
+    if (graph_exec == 0) {
+        return CW_OK;
+    }
+    return wrap_driver(cuGraphExecDestroy(reinterpret_cast<CUgraphExec>(graph_exec)));
 }
 
 CW_EXPORT int32_t cw_cublas_create(

@@ -1,25 +1,32 @@
+[workspace]
+members = [".", "crates/coreweir-cluster"]
+default-members = [".", "crates/coreweir-cluster"]
+resolver = "2"
+
 [package]
 name = "coreweir"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
+default-run = "coreweir"
 license = "MIT OR Apache-2.0"
-description = "Universal cross-layer GPU and hierarchical AI infrastructure optimizer maximizing SLA-compliant useful computation per Joule (eta_CW)"
+description = "Zero-nvcc hardware SM-slicing runtime and adaptive roofline controller for NVIDIA GPUs"
 readme = "README.md"
 repository = "https://github.com/coreweir/coreweir"
 keywords = ["gpu", "cuda", "scheduler", "energy", "optimization"]
 categories = ["hardware-support", "science", "algorithms", "command-line-utilities"]
 
 [features]
-default = ["cli"]
+default = ["cli", "driver", "nvml"]
 cli = ["dep:clap"]
+driver = ["dep:libloading"]
 nvml = ["dep:libloading"]
-cuda = []
-full = ["cli", "cuda", "nvml"]
+cuda = ["driver"]
+live-gpu-tests = []
+full = ["cli", "cuda", "nvml", "live-gpu-tests"]
 
 [dependencies]
 clap = { version = "4.6", features = ["derive"], optional = true }
 libloading = { version = "0.9", optional = true }
-microlp = "0.9"
 rand = { version = "0.10", features = ["chacha"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -35,4 +42,14 @@ required-features = ["cli"]
 [[bin]]
 name = "bench_rtx5080"
 path = "src/bin/bench_rtx5080.rs"
+required-features = ["cli", "cuda", "nvml"]
+
+[[bin]]
+name = "graph_spike"
+path = "src/bin/graph_spike.rs"
+required-features = ["cli", "cuda", "nvml"]
+
+[[bin]]
+name = "exp_dram_l2"
+path = "src/bin/exp_dram_l2.rs"
 required-features = ["cli", "cuda", "nvml"]

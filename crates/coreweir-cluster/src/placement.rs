@@ -11,7 +11,7 @@
 
 use serde::Serialize;
 
-use crate::error::{CoreWeirError, Result};
+use coreweir::error::{CoreWeirError, Result};
 use crate::soh::{GpuRecord, SOH_MIN};
 
 /// Upper clamp bound for `p7` so `-ln(1 - p7)` stays finite.

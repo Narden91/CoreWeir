@@ -205,6 +205,40 @@ impl RegimeClassifier {
         self.regime
     }
 
+    /// Updates empirical SM scaling elasticity directly from a canary slice vs main slice
+    /// latency pair (`canary_sms` != `main_sms`), avoiding any fallback to `unpartitioned`.
+    pub fn observe_canary_pair(
+        &mut self,
+        canary_p95_ms: f64,
+        canary_sms: u32,
+        main_p95_ms: f64,
+        main_sms: u32,
+    ) -> Option<f64> {
+        if !canary_p95_ms.is_finite()
+            || canary_p95_ms <= 0.0
+            || !main_p95_ms.is_finite()
+            || main_p95_ms <= 0.0
+            || canary_sms == 0
+            || main_sms == 0
+            || canary_sms == main_sms
+        {
+            return None;
+        }
+        let d_ln_sm = (f64::from(main_sms) / f64::from(canary_sms)).ln();
+        if d_ln_sm.abs() <= 1e-6 {
+            return None;
+        }
+        let d_ln_lat = (main_p95_ms / canary_p95_ms).ln();
+        let eps = (-d_ln_lat / d_ln_sm).clamp(-2.0, 3.0);
+        if self.elasticity_samples == 0 {
+            self.ewma_elasticity = eps;
+        } else {
+            self.ewma_elasticity = (1.0 - self.alpha) * self.ewma_elasticity + self.alpha * eps;
+        }
+        self.elasticity_samples += 1;
+        Some(eps)
+    }
+
     /// Updates EWMA telemetry, empirical SM elasticity, and regime classification.
     #[allow(clippy::too_many_arguments)]
     pub fn observe(
@@ -666,6 +700,25 @@ impl RooflineEtaController {
         self.active_idx
     }
 
+    /// Synchronizes the controller's active profile index after a fast-timescale CBF switch.
+    #[inline]
+    pub fn sync_active_index(&mut self, idx: usize) {
+        self.active_idx = idx;
+    }
+
+    /// Records a sparse canary-slice probe latency alongside the concurrent main-slice latency
+    /// to update SM scaling elasticity without dropping main traffic to `unpartitioned`.
+    pub fn observe_canary_probe(
+        &mut self,
+        canary_p95_ms: f64,
+        canary_sms: u32,
+        main_p95_ms: f64,
+        main_sms: u32,
+    ) -> Option<f64> {
+        self.classifier
+            .observe_canary_pair(canary_p95_ms, canary_sms, main_p95_ms, main_sms)
+    }
+
     /// Current SLA shadow price (Lagrange multiplier $\lambda_t$).
     #[inline]
     #[must_use]
@@ -1108,9 +1161,11 @@ impl RooflineEtaController {
         }
 
         // 2a. Active unpartitioned probe when `MemoryBandwidthBound` is confirmed while
-        // partitioned and profile 0 has not yet been measured in the current regime_epoch.
+        // partitioned and profile 0 is unpartitioned and has not yet been measured in the
+        // current regime_epoch. Suppressed when profile 0 is partitioned (e.g. `CanaryPool`).
         if regime == WorkloadRegime::MemoryBandwidthBound
             && prev_idx > 0
+            && !profiles[0].is_partitioned
             && !self.profile_stats[0].is_valid_in(self.regime_epoch)
         {
             self.breach_streak = 0;
@@ -1719,6 +1774,249 @@ struct CorePlan {
     recommended_power_cap_w: Option<f64>,
 }
 
+/// Fast-timescale action emitted by [`CbfAdmissionGate`] before an urgent enqueue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CbfAction {
+    /// Barrier satisfied (`h >= 0` and slack OK); keep current partition profile.
+    Hold,
+    /// Barrier violated (`h < 0` or queue slack dropped); switch O(1) to `fallback_idx` (`green_24u_36b`).
+    FallbackSwitch,
+    /// Sustained safe slack (`q_waiting == 0` and `h(0) >= 0.30 * SLA`); return to `>= 44`-BG-SM profile.
+    SafeReturnSwitch,
+}
+
+/// Output of a single O(1) [`CbfAdmissionGate::evaluate`] check.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CbfDecision {
+    /// Selected profile index for the upcoming urgent enqueue.
+    pub next_idx: usize,
+    /// Action taken (`Hold`, `FallbackSwitch`, or `SafeReturnSwitch`).
+    pub action: CbfAction,
+    /// Discrete Control Barrier value $h(q_{\text{waiting}}) = \mathrm{SLA} - (q_{\text{waiting}} + 1)\hat{\tau}(U)$ (ms).
+    pub barrier_h_ms: f64,
+    /// Active profile EWMA GPU execution time $\hat{\tau}(U)$ (ms).
+    pub ewma_tau_ms: f64,
+    /// Current hysteresis streak toward returning to `return_idx`.
+    pub safe_return_streak: usize,
+}
+
+/// Fast-timescale discrete Control Barrier Function (CBF) admission gate.
+///
+/// Evaluates $h(q_{\text{waiting}}) = \mathrm{SLA} - (q_{\text{waiting}} + 1) \cdot \hat{\tau}(U)$
+/// and queue-delay slack `queue_delay_ms + ewma_tau_ms > 0.85 * SLA` in O(1) before every
+/// urgent kernel enqueue, switching immediately to `fallback_idx` (`green_24u_36b`) on violation
+/// and returning via `safe_return_streak` hysteresis (`q_waiting == 0`, $h(0) \ge 0.30 \cdot \mathrm{SLA}$)
+/// to preserve `>= 80%` aggregate background throughput retention.
+#[derive(Debug, Clone)]
+pub struct CbfAdmissionGate {
+    sla_ms: f64,
+    alpha: f64,
+    fallback_idx: usize,
+    return_idx: usize,
+    return_confirm_steps: usize,
+    slack_ratio: f64,
+    return_margin_ratio: f64,
+    ewma_tau_ms: Vec<Option<f64>>,
+    safe_return_streak: usize,
+}
+
+impl CbfAdmissionGate {
+    /// Creates a new CBF admission gate over `num_profiles` pool states.
+    pub fn new(
+        sla_ms: f64,
+        num_profiles: usize,
+        fallback_idx: usize,
+        return_idx: usize,
+        alpha: f64,
+        return_confirm_steps: usize,
+    ) -> Result<Self> {
+        if !sla_ms.is_finite() || sla_ms <= 0.0 {
+            return Err(CoreWeirError::Backend(format!(
+                "CbfAdmissionGate sla_ms must be finite and > 0, got {sla_ms}"
+            )));
+        }
+        if num_profiles == 0 || fallback_idx >= num_profiles || return_idx >= num_profiles {
+            return Err(CoreWeirError::Backend(format!(
+                "CbfAdmissionGate indices out of bounds (num_profiles={num_profiles}, fallback={fallback_idx}, return={return_idx})"
+            )));
+        }
+        let alpha = if alpha.is_finite() {
+            alpha.clamp(0.05, 1.0)
+        } else {
+            0.35
+        };
+        Ok(Self {
+            sla_ms,
+            alpha,
+            fallback_idx,
+            return_idx,
+            return_confirm_steps: return_confirm_steps.max(1),
+            slack_ratio: 0.85,
+            return_margin_ratio: 0.30,
+            ewma_tau_ms: vec![None; num_profiles],
+            safe_return_streak: 0,
+        })
+    }
+
+    /// Current urgent SLA threshold in milliseconds.
+    #[inline]
+    #[must_use]
+    pub fn sla_ms(&self) -> f64 {
+        self.sla_ms
+    }
+
+    /// Updates the urgent SLA threshold in milliseconds.
+    pub fn set_sla_ms(&mut self, sla_ms: f64) -> Result<()> {
+        if !sla_ms.is_finite() || sla_ms <= 0.0 {
+            return Err(CoreWeirError::Backend(format!(
+                "CbfAdmissionGate sla_ms must be finite and > 0, got {sla_ms}"
+            )));
+        }
+        self.sla_ms = sla_ms;
+        Ok(())
+    }
+
+    /// Fallback profile index (`green_24u_36b`).
+    #[inline]
+    #[must_use]
+    pub fn fallback_idx(&self) -> usize {
+        self.fallback_idx
+    }
+
+    /// Return profile index (`>= 44` BG SMs).
+    #[inline]
+    #[must_use]
+    pub fn return_idx(&self) -> usize {
+        self.return_idx
+    }
+
+    /// Updates the target `>= 44`-BG-SM return profile index.
+    pub fn set_return_idx(&mut self, return_idx: usize) -> Result<()> {
+        if return_idx >= self.ewma_tau_ms.len() {
+            return Err(CoreWeirError::Backend(format!(
+                "CbfAdmissionGate return_idx {return_idx} out of bounds (0..{})",
+                self.ewma_tau_ms.len()
+            )));
+        }
+        self.return_idx = return_idx;
+        Ok(())
+    }
+
+    /// Current consecutive safe-return streak while on `fallback_idx`.
+    #[inline]
+    #[must_use]
+    pub fn safe_return_streak(&self) -> usize {
+        self.safe_return_streak
+    }
+
+    /// Current EWMA GPU execution time $\hat{\tau}(U)$ (ms) for `profile_idx`, if observed.
+    #[inline]
+    #[must_use]
+    pub fn ewma_tau_ms(&self, profile_idx: usize) -> Option<f64> {
+        self.ewma_tau_ms.get(profile_idx).copied().flatten()
+    }
+
+    /// Records a completed urgent GPU kernel execution time (`gpu_exec_ms`) on `profile_idx`.
+    #[inline]
+    pub fn observe_exec(&mut self, profile_idx: usize, gpu_exec_ms: f64) {
+        if !gpu_exec_ms.is_finite() || gpu_exec_ms < 0.0 {
+            return;
+        }
+        if let Some(slot) = self.ewma_tau_ms.get_mut(profile_idx) {
+            *slot = Some(match *slot {
+                Some(prev) => (1.0 - self.alpha) * prev + self.alpha * gpu_exec_ms,
+                None => gpu_exec_ms,
+            });
+        }
+    }
+
+    /// Evaluates the discrete Control Barrier Function in O(1) before an urgent enqueue.
+    #[inline]
+    pub fn evaluate(
+        &mut self,
+        current_idx: usize,
+        q_waiting: usize,
+        queue_delay_ms: f64,
+    ) -> CbfDecision {
+        let tau = self
+            .ewma_tau_ms
+            .get(current_idx)
+            .copied()
+            .flatten()
+            .unwrap_or(0.0);
+        let h = self.sla_ms - (q_waiting.saturating_add(1) as f64) * tau;
+        let q_delay = if queue_delay_ms.is_finite() {
+            queue_delay_ms.max(0.0)
+        } else {
+            0.0
+        };
+        let slack_exceeded = (q_delay + tau) > (self.slack_ratio * self.sla_ms);
+        let barrier_violated = h < 0.0 || slack_exceeded;
+
+        if current_idx != self.fallback_idx {
+            self.safe_return_streak = 0;
+            if barrier_violated {
+                return CbfDecision {
+                    next_idx: self.fallback_idx,
+                    action: CbfAction::FallbackSwitch,
+                    barrier_h_ms: h,
+                    ewma_tau_ms: tau,
+                    safe_return_streak: 0,
+                };
+            }
+            return CbfDecision {
+                next_idx: current_idx,
+                action: CbfAction::Hold,
+                barrier_h_ms: h,
+                ewma_tau_ms: tau,
+                safe_return_streak: 0,
+            };
+        }
+
+        let has_fallback_obs = self
+            .ewma_tau_ms
+            .get(self.fallback_idx)
+            .copied()
+            .flatten()
+            .is_some();
+        let h0 = self.sla_ms - tau;
+        if has_fallback_obs
+            && q_waiting == 0
+            && !slack_exceeded
+            && h0 >= self.return_margin_ratio * self.sla_ms
+        {
+            self.safe_return_streak += 1;
+            if self.safe_return_streak >= self.return_confirm_steps
+                && self.return_idx != self.fallback_idx
+            {
+                self.safe_return_streak = 0;
+                // Invalidate stale pre-fallback tau on return_idx so the returning profile
+                // measures its fresh post-phase execution latency instead of bouncing back.
+                if let Some(slot) = self.ewma_tau_ms.get_mut(self.return_idx) {
+                    *slot = None;
+                }
+                return CbfDecision {
+                    next_idx: self.return_idx,
+                    action: CbfAction::SafeReturnSwitch,
+                    barrier_h_ms: h,
+                    ewma_tau_ms: tau,
+                    safe_return_streak: 0,
+                };
+            }
+        } else {
+            self.safe_return_streak = 0;
+        }
+
+        CbfDecision {
+            next_idx: current_idx,
+            action: CbfAction::Hold,
+            barrier_h_ms: h,
+            ewma_tau_ms: tau,
+            safe_return_streak: self.safe_return_streak,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2048,5 +2346,137 @@ mod tests {
         assert_eq!(ctrl.regime_epoch(), epoch0);
         assert_ne!(dec1.action, "rollback_regression");
         assert!((dec1.p95_kcycles - 2000.0).abs() < 20.0);
+    }
+
+    #[test]
+    fn cbf_admission_gate_triggers_barrier_and_hysteresis_return() {
+        let sla_ms = 0.100;
+        // Profiles: 0 = canary_8c_8u_44b, 1 = green_16u_44b, 2 = green_24u_36b (fallback)
+        let mut gate = CbfAdmissionGate::new(sla_ms, 3, 2, 0, 0.5, 4).unwrap();
+
+        // Warm FMA execution on profile 0: tau = 0.025 ms -> h(0) = 0.075 ms >= 0
+        gate.observe_exec(0, 0.025);
+        assert!((gate.ewma_tau_ms(0).unwrap() - 0.025).abs() < 1e-12);
+        let d_ok = gate.evaluate(0, 0, 0.0);
+        assert_eq!(d_ok.action, CbfAction::Hold);
+        assert_eq!(d_ok.next_idx, 0);
+        assert!((d_ok.barrier_h_ms - 0.075).abs() < 1e-12);
+
+        // Queue slack check: queue_delay_ms (0.070) + tau (0.025) = 0.095 > 0.85 * 0.100 (0.085) -> fallback!
+        let d_slack = gate.evaluate(0, 0, 0.070);
+        assert_eq!(d_slack.action, CbfAction::FallbackSwitch);
+        assert_eq!(d_slack.next_idx, 2);
+
+        // Queue backlog barrier check: q_waiting = 4 -> h(4) = 0.100 - 5 * 0.025 = -0.025 < 0 -> fallback!
+        let d_q = gate.evaluate(0, 4, 0.0);
+        assert_eq!(d_q.action, CbfAction::FallbackSwitch);
+        assert_eq!(d_q.next_idx, 2);
+        assert!(d_q.barrier_h_ms < 0.0);
+
+        // Execution spike (Triad: 0.40 ms) drives EWMA tau = 0.5*0.025 + 0.5*0.40 = 0.2125 > SLA -> fallback!
+        gate.observe_exec(0, 0.40);
+        let d_spike = gate.evaluate(0, 0, 0.0);
+        assert_eq!(d_spike.action, CbfAction::FallbackSwitch);
+        assert_eq!(d_spike.next_idx, 2);
+
+        // On fallback profile 2 during Triad (tau = 0.30 ms): h(0) < 0, streak stays 0.
+        gate.observe_exec(2, 0.30);
+        let d_fb_hold = gate.evaluate(2, 0, 0.0);
+        assert_eq!(d_fb_hold.action, CbfAction::Hold);
+        assert_eq!(d_fb_hold.next_idx, 2);
+        assert_eq!(gate.safe_return_streak(), 0);
+
+        // Phase returns to FMA (0.020 ms on fallback): tau decays below 0.070 ms so h(0) >= 0.30 * SLA.
+        for _ in 0..4 {
+            gate.observe_exec(2, 0.020);
+        }
+        assert!(gate.ewma_tau_ms(2).unwrap() <= 0.070);
+
+        // Hysteresis requires 4 consecutive q_waiting == 0 safe evaluations; q_waiting > 0 resets streak.
+        assert_eq!(gate.evaluate(2, 0, 0.0).action, CbfAction::Hold);
+        assert_eq!(gate.safe_return_streak(), 1);
+        assert_eq!(gate.evaluate(2, 1, 0.0).action, CbfAction::Hold);
+        assert_eq!(gate.safe_return_streak(), 0);
+
+        for step in 1..=3 {
+            let d = gate.evaluate(2, 0, 0.0);
+            assert_eq!(d.action, CbfAction::Hold);
+            assert_eq!(d.safe_return_streak, step);
+        }
+        let d_ret = gate.evaluate(2, 0, 0.0);
+        assert_eq!(d_ret.action, CbfAction::SafeReturnSwitch);
+        assert_eq!(d_ret.next_idx, 0);
+        assert_eq!(gate.safe_return_streak(), 0);
+        // Stale pre-fallback tau on return_idx is cleared so profile 0 won't ping-pong immediately.
+        assert!(gate.ewma_tau_ms(0).is_none());
+        assert_eq!(gate.evaluate(0, 0, 0.0).action, CbfAction::Hold);
+    }
+
+    #[test]
+    fn observe_canary_probe_tracks_sm_elasticity_without_unpart_drop() {
+        let mut ctrl = RooflineEtaController::new(0.15, RooflineConfig::default()).unwrap();
+
+        // Partitioned profiles only (like CanaryPool): profiles[0] is_partitioned = true.
+        let profiles = vec![
+            PartitionProfile {
+                index: 0,
+                label: "canary_8c_8u_44b".to_string(),
+                compute_units_per_class: vec![8, 44],
+                urgent_units: 8,
+                background_units: 44,
+                is_partitioned: true,
+                capability: crate::backend::PartitionCapability::HardwareGreenContext,
+                urgent_stream: 1,
+                background_stream: 2,
+            },
+            PartitionProfile {
+                index: 1,
+                label: "canary_8c_16u_36b".to_string(),
+                compute_units_per_class: vec![16, 36],
+                urgent_units: 16,
+                background_units: 36,
+                is_partitioned: true,
+                capability: crate::backend::PartitionCapability::HardwareGreenContext,
+                urgent_stream: 3,
+                background_stream: 4,
+            },
+        ];
+
+        // Compute scaling: 8-SM canary = 0.040 ms, 16-SM main = 0.022 ms -> positive elasticity (~0.86).
+        let eps_comp = ctrl.observe_canary_probe(0.040, 8, 0.022, 16).unwrap();
+        assert!(eps_comp > 0.7, "expected positive compute elasticity, got {eps_comp}");
+        assert!(ctrl.classifier().sm_elasticity() > 0.7);
+
+        // Same SM count returns None without polluting elasticity.
+        assert!(ctrl.observe_canary_probe(0.040, 8, 0.040, 8).is_none());
+
+        // Memory-BW flat scaling: 8-SM canary = 0.85 ms, 16-SM main = 0.83 ms -> near-zero elasticity.
+        for _ in 0..8 {
+            let eps_mem = ctrl.observe_canary_probe(0.85, 8, 0.83, 16).unwrap();
+            assert!(eps_mem < 0.15);
+        }
+        assert!(ctrl.classifier().sm_elasticity() < 0.15);
+
+        // Under MemoryBandwidthBound on partitioned index 1 with partitioned profile 0,
+        // `probe_unpart` must NEVER fire (main traffic never drops to unpartitioned).
+        ctrl.sync_active_index(1);
+        let mem_snap = GpuSnapshot {
+            gpu_util_pct: Some(85),
+            mem_util_pct: Some(80),
+            ..GpuSnapshot::synthetic(64, 87, 80, 0)
+        };
+        let lats = [0.75, 0.80, 0.85, 0.90];
+        for _ in 0..4 {
+            let obs = RooflineObservation {
+                latencies_ms: &lats,
+                urgent_ops_completed: 4,
+                bg_progress: 10.0,
+                energy_j: 10.0,
+                duration_s: 0.1,
+                snapshot: &mem_snap,
+            };
+            let (_, dec) = ctrl.observe_profiles(&profiles, &obs).unwrap();
+            assert_ne!(dec.action, "probe_unpart");
+        }
     }
 }

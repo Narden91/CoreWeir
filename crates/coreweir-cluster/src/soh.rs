@@ -17,7 +17,7 @@ use rand::rngs::ChaCha8Rng;
 use rand::{RngExt, SeedableRng};
 use serde::Serialize;
 
-use crate::error::{CoreWeirError, Result};
+use coreweir::error::{CoreWeirError, Result};
 
 /// Default deterministic seed for fleet simulation and train/test splitting.
 pub const SEED: u64 = 20261204;
