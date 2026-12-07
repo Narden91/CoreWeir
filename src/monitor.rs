@@ -108,6 +108,16 @@ pub struct SliceRequest {
     pub urgent_sms: Option<i32>,
 }
 
+/// Request payload for `POST /api/power-cap`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PowerCapRequest {
+    /// Optional GPU index (defaults to `0` when omitted).
+    #[serde(default)]
+    pub device_index: Option<u32>,
+    /// Target board power management limit in Watts (`> 0` and within device hardware bounds).
+    pub watts: f64,
+}
+
 /// Live `%smid` residency frame emitted by `GET /api/smid` and `POST /api/slice`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmidFrame {
@@ -601,6 +611,80 @@ fn handle_client(mut stream: TcpStream, state: Arc<MonitorState>) {
                 ),
             }
         }
+        ("POST", "/api/power-cap") => {
+            let parsed: std::result::Result<PowerCapRequest, _> = serde_json::from_slice(&req.body);
+            match parsed {
+                Ok(cap_req) => {
+                    let dev_idx = cap_req.device_index.unwrap_or(0);
+                    if !cap_req.watts.is_finite() || cap_req.watts <= 0.0 {
+                        write_json_error(
+                            &mut stream,
+                            "400 Bad Request",
+                            &format!("watts must be finite and > 0, got {}", cap_req.watts),
+                        );
+                        return;
+                    }
+                    let count = state.provider.device_count();
+                    if dev_idx >= count {
+                        write_json_error(
+                            &mut stream,
+                            "400 Bad Request",
+                            &format!("device_index {dev_idx} out of range (visible devices: {count})"),
+                        );
+                        return;
+                    }
+                    if let Ok(Some((min_w, max_w))) = state.provider.power_limit_bounds_w(dev_idx) {
+                        if cap_req.watts < min_w || cap_req.watts > max_w {
+                            write_json_error(
+                                &mut stream,
+                                "400 Bad Request",
+                                &format!(
+                                    "watts {:.1} outside hardware bounds [{:.1}, {:.1}] W",
+                                    cap_req.watts, min_w, max_w
+                                ),
+                            );
+                            return;
+                        }
+                    }
+                    match state.provider.set_power_limit_w(dev_idx, cap_req.watts) {
+                        Ok(applied) => {
+                            let msg = if applied {
+                                format!("Applied {:.1} W power cap on GPU {dev_idx}", cap_req.watts)
+                            } else {
+                                format!(
+                                    "Hardware power cap write unsupported or requires elevated/admin privileges on GPU {dev_idx}"
+                                )
+                            };
+                            let snap = state.provider.snapshot(dev_idx).ok();
+                            let body = serde_json::json!({
+                                "applied": applied,
+                                "device_index": dev_idx,
+                                "watts": cap_req.watts,
+                                "message": msg,
+                                "active_limit_w": snap.and_then(|s| s.power_limit_w),
+                            })
+                            .to_string();
+                            let _ = write_http_response(
+                                &mut stream,
+                                "200 OK",
+                                "application/json; charset=utf-8",
+                                body.as_bytes(),
+                            );
+                        }
+                        Err(err) => write_json_error(
+                            &mut stream,
+                            "503 Service Unavailable",
+                            &format!("Failed to set power cap on GPU {dev_idx}: {err}"),
+                        ),
+                    }
+                }
+                Err(err) => write_json_error(
+                    &mut stream,
+                    "400 Bad Request",
+                    &format!("Invalid /api/power-cap JSON body: {err}"),
+                ),
+            }
+        }
         ("GET", "/api/bench") => {
             if !state.bench_json_path.is_file() {
                 write_json_error(
@@ -658,7 +742,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<MonitorState>) {
                 "/" | "/index.html" | "/api/snapshot" | "/api/stream" | "/api/smid" | "/api/bench" => {
                     Some("GET")
                 }
-                "/api/slice" | "/api/plan" | "/api/hierarchy" => Some("POST"),
+                "/api/slice" | "/api/power-cap" | "/api/plan" | "/api/hierarchy" => Some("POST"),
                 _ => None,
             };
             if let Some(allow) = allowed {
@@ -676,7 +760,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<MonitorState>) {
                     &mut stream,
                     "404 Not Found",
                     &format!(
-                        "Unknown monitor route '{}'. Valid endpoints: GET /, GET /api/snapshot, GET /api/stream, GET /api/smid, GET /api/bench, POST /api/slice, POST /api/plan, POST /api/hierarchy",
+                        "Unknown monitor route '{}'. Valid endpoints: GET /, GET /api/snapshot, GET /api/stream, GET /api/smid, GET /api/bench, POST /api/slice, POST /api/power-cap, POST /api/plan, POST /api/hierarchy",
                         req.path
                     ),
                 );
@@ -1199,6 +1283,7 @@ mod tests {
         // 405 Method Not Allowed & 404 Not Found.
         for (method, path, expected_allow) in [
             ("GET", "/api/slice", "POST"),
+            ("GET", "/api/power-cap", "POST"),
             ("GET", "/api/plan", "POST"),
             ("GET", "/api/hierarchy", "POST"),
             ("POST", "/api/snapshot", "GET"),
@@ -1243,7 +1328,32 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 404 Not Found\r\n"));
         assert!(resp.contains("/api/snapshot"));
         assert!(resp.contains("/api/slice"));
+        assert!(resp.contains("/api/power-cap"));
         assert!(resp.contains("/api/plan"));
+
+        // POST /api/power-cap rejects invalid watts cleanly with HTTP 400.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_state = Arc::clone(&state);
+            let handle = thread::spawn(move || {
+                if let Ok((stream, _)) = listener.accept() {
+                    handle_client(stream, server_state);
+                }
+            });
+            let body = r#"{"watts":-10.0}"#;
+            let req = format!(
+                "POST /api/power-cap HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).unwrap();
+            handle.join().unwrap();
+            assert!(resp.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+        }
     }
 
     #[cfg(feature = "driver")]

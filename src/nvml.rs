@@ -1666,6 +1666,16 @@ mod live {
             })
         }
 
+        /// Returns the most recent live [`GpuSnapshot`] already captured by the background
+        /// sampling thread without blocking or issuing an extra NVML ioctl.
+        #[must_use]
+        pub fn latest_snapshot(&self) -> Option<GpuSnapshot> {
+            self.state
+                .try_lock()
+                .ok()
+                .and_then(|st| st.samples.last().cloned())
+        }
+
         /// Signals immediate sampler stop via `Condvar`, joins the thread, and computes [`EnergyWindow`].
         pub fn stop(mut self) -> Result<EnergyWindow> {
             self.finish_internal()

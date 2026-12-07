@@ -53,3 +53,8 @@ required-features = ["cli", "driver", "nvml"]
 name = "exp_dram_l2"
 path = "src/bin/exp_dram_l2.rs"
 required-features = ["cli", "driver", "nvml"]
+
+[[bin]]
+name = "cross_proc_bench"
+path = "src/bin/cross_proc_bench.rs"
+required-features = ["cli", "driver", "nvml"]

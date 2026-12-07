@@ -4,6 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,10 @@ use coreweir::error::Result;
 use coreweir::monitor::{serve_monitor_with_cluster, ClusterMonitorHandler, MonitorConfig};
 use coreweir::os_telemetry::{probe_loopback_fabric, OsHostSnapshot, OsTelemetryProvider};
 use coreweir::telemetry::discover_telemetry;
+use coreweir_cluster::federation::{
+    poll_and_build_federated_cluster, push_policy_to_peer, serve_node_agent, NodeAgentConfig,
+    NodePolicyDirective,
+};
 use coreweir_cluster::hierarchy::{
     run_live_hierarchy_benchmark, LiveHierarchyConfig, LiveHierarchyReport,
 };
@@ -59,9 +64,28 @@ enum Commands {
         /// Optional JSON-lines file of labeled GPU records to fit RiskModel (uses calibrated_prior if omitted).
         #[arg(long, value_name = "PATH")]
         labeled_soh: Option<PathBuf>,
+        /// Optional comma-separated peer node agent addresses (e.g. `127.0.0.1:7881,127.0.0.1:7882`) for live multi-node TCP federation.
+        #[arg(long, value_delimiter = ',', value_name = "HOST:PORT")]
+        peers: Vec<String>,
+        /// Push the verified Safety-Twin policy directive back to every polled peer agent via `POST /api/node/policy`.
+        #[arg(long)]
+        push_policy: bool,
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// Run a live multi-node HTTP/TCP telemetry & policy node agent (`GET /api/node/health`, `POST /api/node/policy`).
+    #[command(
+        long_about = "Start a zero-dependency HTTP/TCP node agent serving live NVML/OS/loopback telemetry\nand accepting verified Safety-Twin policy directives from `coreweir-cluster plan --peers`.",
+        after_help = "Examples:\n  coreweir-cluster agent --bind 127.0.0.1:7881 --node-id node-a\n  coreweir-cluster plan --burst --peers 127.0.0.1:7881,127.0.0.1:7882 --push-policy"
+    )]
+    Agent {
+        /// TCP address to bind the node agent listener (default: 127.0.0.1:7881).
+        #[arg(long, default_value = "127.0.0.1:7881")]
+        bind: String,
+        /// Logical node identifier advertised in `/api/node/health` (default: node-0).
+        #[arg(long, default_value = "node-0")]
+        node_id: String,
     },
     /// Run the live 4-tier closed-loop hierarchical benchmark on physical GPU(s) and OS telemetry.
     #[command(
@@ -260,67 +284,142 @@ fn evaluate_live_plan(
     requested_job_gpus: Option<usize>,
     topology_path: Option<&str>,
     labeled_soh_path: Option<&PathBuf>,
+    peers: &[String],
 ) -> Result<EvaluatedPlan> {
-    let os_prov = OsTelemetryProvider::new()?;
-    let os_host = os_prov.snapshot()?;
-    let loopback = probe_loopback_fabric(128 * 1024, 15)?;
-
     let risk = match labeled_soh_path {
         Some(p) => RiskModel::fit_from_jsonl(p)?,
         None => RiskModel::calibrated_prior(),
     };
 
-    let (mut graph, fabric_source) = match topology_path {
-        Some(p) => {
-            let text = fs::read_to_string(p)?;
-            (Graph::from_json(&text)?, format!("json_topology:{p}"))
-        }
-        None => (
-            Graph::from_measured_host_fabric(&os_host.nics, &loopback, 1.0)?,
-            "os_nic_loopback_measured".to_string(),
-        ),
-    };
-    let (src, dst) = graph.default_endpoints()?;
-
-    let mut burst_graph = graph.clone();
-    let _ = burst_graph.degrade_lowest_latency_lane(src, 0.5);
-    let burst_total = burst_graph.total_egress_capacity_gbps(src).max(0.5);
-    let burst_max_edge = burst_graph.max_egress_edge_capacity_gbps(src).max(0.2);
-    let burst_demand = (burst_max_edge * 1.10).min(burst_total * 0.72).max(0.2);
-
-    if burst {
-        graph = burst_graph.clone();
-    }
-    let demand_gbps = if burst {
-        burst_demand
-    } else {
-        (graph.total_egress_capacity_gbps(src) * 0.40).max(0.2)
-    };
-
-    let mut fleet = Vec::new();
-    let mut power_samples = Vec::new();
-    let fleet_source = match discover_telemetry() {
-        Ok(prov) if prov.device_count() > 0 => {
-            for idx in 0..prov.device_count() {
-                let caps = prov.device_capabilities(idx)?;
-                let snap = prov.snapshot(idx)?;
-                if let Some(pw) = snap.power_w {
-                    power_samples.push(pw);
-                }
-                fleet.push(GpuRecord::from_measured_telemetry_with_model(
-                    idx as usize,
-                    &caps,
-                    &snap,
-                    &os_host,
-                    0.0,
-                    1.0,
-                    &risk,
-                )?);
+    let (
+        graph,
+        burst_graph,
+        burst_demand,
+        fabric_source,
+        os_host,
+        fleet,
+        fleet_source,
+        power_samples,
+        demand_gbps,
+        src,
+        dst,
+    ) = if !peers.is_empty() {
+            let fed = poll_and_build_federated_cluster(
+                peers,
+                &risk,
+                burst,
+                Duration::from_secs(5),
+            )?;
+            let (s, d) = fed.graph.default_endpoints()?;
+            let mut b_graph = fed.graph.clone();
+            if !burst {
+                let _ = b_graph.degrade_lowest_latency_lane(s, 0.5);
             }
-            format!("{}_os_measured ({} GPU)", prov.backend_name(), fleet.len())
-        }
-        _ => "os_host_only_no_gpu".to_string(),
-    };
+            let b_total = b_graph.total_egress_capacity_gbps(s).max(0.5);
+            let b_max_edge = b_graph.max_egress_edge_capacity_gbps(s).max(0.2);
+            let b_demand = (b_max_edge * 1.10).min(b_total * 0.72).max(0.2);
+            let host = fed.peers[0].health.host.clone();
+            let mut pws = Vec::new();
+            for peer in &fed.peers {
+                for g in &peer.health.gpus {
+                    if let Some(pw) = g.snapshot.power_w {
+                        pws.push(pw);
+                    }
+                }
+            }
+            let fab_src = format!("tcp_federated ({} peers)", fed.peers.len());
+            let fl_src = if fed.fleet.is_empty() {
+                format!("tcp_federated_os_only ({} peers)", fed.peers.len())
+            } else {
+                format!(
+                    "tcp_federated_nvml ({} peers, {} GPU)",
+                    fed.peers.len(),
+                    fed.fleet.len()
+                )
+            };
+            (
+                fed.graph,
+                b_graph,
+                b_demand,
+                fab_src,
+                host,
+                fed.fleet,
+                fl_src,
+                pws,
+                fed.demand_gbps,
+                s,
+                d,
+            )
+        } else {
+            let os_prov = OsTelemetryProvider::new()?;
+            let os_host = os_prov.snapshot()?;
+            let loopback = probe_loopback_fabric(128 * 1024, 15)?;
+
+            let (mut graph, fabric_source) = match topology_path {
+                Some(p) => {
+                    let text = fs::read_to_string(p)?;
+                    (Graph::from_json(&text)?, format!("json_topology:{p}"))
+                }
+                None => (
+                    Graph::from_measured_host_fabric(&os_host.nics, &loopback, 1.0)?,
+                    "os_nic_loopback_measured".to_string(),
+                ),
+            };
+            let (src, dst) = graph.default_endpoints()?;
+
+            let mut burst_graph = graph.clone();
+            let _ = burst_graph.degrade_lowest_latency_lane(src, 0.5);
+            let burst_total = burst_graph.total_egress_capacity_gbps(src).max(0.5);
+            let burst_max_edge = burst_graph.max_egress_edge_capacity_gbps(src).max(0.2);
+            let burst_demand = (burst_max_edge * 1.10).min(burst_total * 0.72).max(0.2);
+
+            if burst {
+                graph = burst_graph.clone();
+            }
+            let demand_gbps = if burst {
+                burst_demand
+            } else {
+                (graph.total_egress_capacity_gbps(src) * 0.40).max(0.2)
+            };
+
+            let mut fleet = Vec::new();
+            let mut power_samples = Vec::new();
+            let fleet_source = match discover_telemetry() {
+                Ok(prov) if prov.device_count() > 0 => {
+                    for idx in 0..prov.device_count() {
+                        let caps = prov.device_capabilities(idx)?;
+                        let snap = prov.snapshot(idx)?;
+                        if let Some(pw) = snap.power_w {
+                            power_samples.push(pw);
+                        }
+                        fleet.push(GpuRecord::from_measured_telemetry_with_model(
+                            idx as usize,
+                            &caps,
+                            &snap,
+                            &os_host,
+                            0.0,
+                            1.0,
+                            &risk,
+                        )?);
+                    }
+                    format!("{}_os_measured ({} GPU)", prov.backend_name(), fleet.len())
+                }
+                _ => "os_host_only_no_gpu".to_string(),
+            };
+            (
+                graph,
+                burst_graph,
+                burst_demand,
+                fabric_source,
+                os_host,
+                fleet,
+                fleet_source,
+                power_samples,
+                demand_gbps,
+                src,
+                dst,
+            )
+        };
 
     let fleet_size = fleet.len();
     let job_gpus = if fleet_size > 0 {
@@ -402,6 +501,7 @@ fn handle_plan_request(body: &[u8]) -> Result<MonitorPlanResponse> {
         Some(req.job_gpus),
         req.topology_path.as_deref(),
         None,
+        &[],
     )?;
 
     let edge_loads: Vec<FabricEdgeLoad> = eval
@@ -504,6 +604,8 @@ fn run_plan(
     job_gpus: Option<usize>,
     topology: Option<PathBuf>,
     labeled_soh: Option<PathBuf>,
+    peers: Vec<String>,
+    push_policy: bool,
     json: bool,
 ) -> ExitCode {
     let topo_str = topology.as_ref().map(|p| p.to_string_lossy().into_owned());
@@ -513,6 +615,7 @@ fn run_plan(
         job_gpus,
         topo_str.as_deref(),
         labeled_soh.as_ref(),
+        &peers,
     ) {
         Ok(e) => e,
         Err(err) => {
@@ -520,6 +623,30 @@ fn run_plan(
             return ExitCode::FAILURE;
         }
     };
+
+    if push_policy && !peers.is_empty() {
+        let directive = NodePolicyDirective {
+            plan_id: eval.run.selected.plan_id.clone(),
+            power_cap_w: None,
+            urgent_sms_hint: None,
+            max_fabric_load: eval.run.selected.route.peak_load.max(0.01),
+        };
+        for peer in &peers {
+            match push_policy_to_peer(peer, &directive, Duration::from_secs(5)) {
+                Ok(ack) if !json => {
+                    println!(
+                        "Pushed policy '{}' -> {} (node={}, caps_applied={})",
+                        ack.plan_id, peer, ack.node_id, ack.power_caps_applied
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!("Policy push failed for peer '{peer}': {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
 
     let candidates: Vec<CandidatePlanSummary> = eval
         .run
@@ -787,8 +914,29 @@ fn main() -> ExitCode {
             job_gpus,
             topology,
             labeled_soh,
+            peers,
+            push_policy,
             json,
-        } => run_plan(burst, offline, job_gpus, topology, labeled_soh, json),
+        } => run_plan(
+            burst,
+            offline,
+            job_gpus,
+            topology,
+            labeled_soh,
+            peers,
+            push_policy,
+            json,
+        ),
+        Commands::Agent { bind, node_id } => {
+            let cfg = NodeAgentConfig { bind_addr: bind, node_id };
+            match serve_node_agent(&cfg) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("Node agent failed: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         Commands::Hierarchy {
             workers,
             rounds,
@@ -846,8 +994,10 @@ mod tests {
                 job_gpus: None,
                 topology: None,
                 labeled_soh: None,
-                json: false
-            }
+                peers,
+                push_policy: false,
+                json: false,
+            } if peers.is_empty()
         ));
 
         let cli = Cli::try_parse_from(["coreweir-cluster", "hierarchy"]).unwrap();

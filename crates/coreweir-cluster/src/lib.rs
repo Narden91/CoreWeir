@@ -27,6 +27,7 @@
 //! # Ok::<(), coreweir::error::CoreWeirError>(())
 //! ```
 
+pub mod federation;
 pub mod hierarchy;
 pub mod impact;
 pub mod placement;

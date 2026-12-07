@@ -1860,6 +1860,10 @@ pub struct CbfAdmissionGate {
     return_confirm_steps: usize,
     slack_ratio: f64,
     return_margin_ratio: f64,
+    min_dwell_evals: usize,
+    mild_breach_confirm: usize,
+    dwell_remaining: usize,
+    mild_breach_streak: usize,
     ewma_tau_ms: Vec<Option<f64>>,
     safe_return_streak: usize,
 }
@@ -1897,9 +1901,23 @@ impl CbfAdmissionGate {
             return_confirm_steps: return_confirm_steps.max(1),
             slack_ratio: 0.85,
             return_margin_ratio: 0.30,
+            min_dwell_evals: 0,
+            mild_breach_confirm: 1,
+            dwell_remaining: 0,
+            mild_breach_streak: 0,
             ewma_tau_ms: vec![None; num_profiles],
             safe_return_streak: 0,
         })
+    }
+
+    /// Configures post-switch dwell evaluations and consecutive confirmation count for mild
+    /// queue-slack breaches while keeping immediate 1-step fallback on hard barrier violations
+    /// (`h < 0` or `queue_delay_ms >= sla_ms`).
+    #[must_use]
+    pub fn with_hysteresis(mut self, min_dwell_evals: usize, mild_breach_confirm: usize) -> Self {
+        self.min_dwell_evals = min_dwell_evals;
+        self.mild_breach_confirm = mild_breach_confirm.max(1);
+        self
     }
 
     /// Current urgent SLA threshold in milliseconds.
@@ -1995,11 +2013,19 @@ impl CbfAdmissionGate {
             0.0
         };
         let slack_exceeded = (q_delay + tau) > (self.slack_ratio * self.sla_ms);
-        let barrier_violated = h < 0.0 || slack_exceeded;
+        let hard_violation = h < 0.0;
+        let mild_violation = !hard_violation && slack_exceeded;
+
+        let in_dwell = self.dwell_remaining > 0;
+        if in_dwell {
+            self.dwell_remaining -= 1;
+        }
 
         if current_idx != self.fallback_idx {
             self.safe_return_streak = 0;
-            if barrier_violated {
+            if hard_violation {
+                self.mild_breach_streak = 0;
+                self.dwell_remaining = self.min_dwell_evals;
                 return CbfDecision {
                     next_idx: self.fallback_idx,
                     action: CbfAction::FallbackSwitch,
@@ -2007,6 +2033,22 @@ impl CbfAdmissionGate {
                     ewma_tau_ms: tau,
                     safe_return_streak: 0,
                 };
+            }
+            if mild_violation {
+                self.mild_breach_streak = self.mild_breach_streak.saturating_add(1);
+                if self.mild_breach_streak >= self.mild_breach_confirm && !in_dwell {
+                    self.mild_breach_streak = 0;
+                    self.dwell_remaining = self.min_dwell_evals;
+                    return CbfDecision {
+                        next_idx: self.fallback_idx,
+                        action: CbfAction::FallbackSwitch,
+                        barrier_h_ms: h,
+                        ewma_tau_ms: tau,
+                        safe_return_streak: 0,
+                    };
+                }
+            } else {
+                self.mild_breach_streak = 0;
             }
             return CbfDecision {
                 next_idx: current_idx,
@@ -2017,6 +2059,7 @@ impl CbfAdmissionGate {
             };
         }
 
+        self.mild_breach_streak = 0;
         let has_fallback_obs = self
             .ewma_tau_ms
             .get(self.fallback_idx)
@@ -2024,7 +2067,8 @@ impl CbfAdmissionGate {
             .flatten()
             .is_some();
         let h0 = self.sla_ms - tau;
-        if has_fallback_obs
+        if !in_dwell
+            && has_fallback_obs
             && q_waiting == 0
             && !slack_exceeded
             && h0 >= self.return_margin_ratio * self.sla_ms
@@ -2034,6 +2078,7 @@ impl CbfAdmissionGate {
                 && self.return_idx != self.fallback_idx
             {
                 self.safe_return_streak = 0;
+                self.dwell_remaining = self.min_dwell_evals;
                 // Invalidate stale pre-fallback tau on return_idx so the returning profile
                 // measures its fresh post-phase execution latency instead of bouncing back.
                 if let Some(slot) = self.ewma_tau_ms.get_mut(self.return_idx) {

@@ -35,8 +35,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rand::rngs::ChaCha8Rng;
@@ -1716,6 +1715,7 @@ fn run_adaptive_phase_shift_trial(
     let power_limit_w = init_snap.power_limit_w;
     let mut prev_energy_mj = init_snap.energy_mj;
     let mut prev_power_w = init_snap.power_w;
+    let mut cached_snap = init_snap;
 
     let sampler = PowerSampler::start(
         Arc::clone(mon),
@@ -1784,16 +1784,18 @@ fn run_adaptive_phase_shift_trial(
                 sm_bg_time_sum += f64::from(cur_pair.background_sms) * sub_dur;
                 sm_time_total += sub_dur;
 
-                let snap = mon.snapshot()?;
+                if let Some(fresh) = sampler.latest_snapshot() {
+                    cached_snap = fresh;
+                }
                 let sub_energy_j = estimate_sub_window_energy_j(
                     prev_energy_mj,
-                    snap.energy_mj,
+                    cached_snap.energy_mj,
                     prev_power_w,
-                    snap.power_w,
+                    cached_snap.power_w,
                     sub_dur,
                 )?;
-                prev_energy_mj = snap.energy_mj;
-                prev_power_w = snap.power_w;
+                prev_energy_mj = cached_snap.energy_mj;
+                prev_power_w = cached_snap.power_w;
 
                 let obs = RooflineObservation {
                     latencies_ms: &sub_resp_lats,
@@ -1801,7 +1803,7 @@ fn run_adaptive_phase_shift_trial(
                     bg_progress: (bg_completed - sub_bg_start) as f64,
                     energy_j: sub_energy_j,
                     duration_s: sub_dur,
-                    snapshot: &snap,
+                    snapshot: &cached_snap,
                 };
                 let (next_idx, _dec) = roofline.observe_profiles(&profiles, &obs)?;
                 if next_idx != active_idx {
@@ -2032,7 +2034,9 @@ fn run_adaptive_canary_phase_shift_trial(
     let mut roofline = RooflineEtaController::new(solo.sla_ms, roofline_cfg)?;
     roofline.sync_active_index(start_idx);
 
-    let mut cbf_gate = CbfAdmissionGate::new(solo.sla_ms, n_profiles, fallback_idx, return_idx, 0.25, 8)?;
+    let mut cbf_gate =
+        CbfAdmissionGate::new(solo.sla_ms, n_profiles, fallback_idx, return_idx, 0.25, 24)?
+            .with_hysteresis(16, 3);
 
     let sub_window_s = (cfg.window_s / 16.0).clamp(0.08, 0.12);
     let mut active_idx: usize = start_idx;
@@ -2079,46 +2083,11 @@ fn run_adaptive_canary_phase_shift_trial(
     let power_limit_w = init_snap.power_limit_w;
     let mut prev_energy_mj = init_snap.energy_mj;
     let mut prev_power_w = init_snap.power_w;
-    let mut cached_snap = init_snap.clone();
+    let mut cached_snap = init_snap;
 
-    struct StopNvmlGuard<'a> {
-        flag: &'a AtomicBool,
-        pair: &'a (Mutex<bool>, Condvar),
-    }
-    impl Drop for StopNvmlGuard<'_> {
-        fn drop(&mut self) {
-            self.flag.store(true, AtomicOrdering::Relaxed);
-            if let Ok(mut stopped) = self.pair.0.lock() {
-                *stopped = true;
-                self.pair.1.notify_all();
-            }
-        }
-    }
-    let stop_nvml = AtomicBool::new(false);
-    let stop_cv = (Mutex::new(false), Condvar::new());
-    let latest_snap = Mutex::new(init_snap);
-
-    let loop_out = std::thread::scope(|scope| -> Result<(Vec<(f64, f64, BenchRegime)>, usize, Option<(f64, f64, BenchRegime, usize)>, usize, usize, f64, f64, f64, usize, crate::nvml::EnergyWindow)> {
-        let _stop_guard = StopNvmlGuard {
-            flag: &stop_nvml,
-            pair: &stop_cv,
-        };
-        scope.spawn(|| {
-            while !stop_nvml.load(AtomicOrdering::Relaxed) {
-                if let Ok(snap) = mon.snapshot() {
-                    if let Ok(mut g) = latest_snap.lock() {
-                        *g = snap;
-                    }
-                }
-                if let Ok(guard) = stop_cv.0.lock() {
-                    if *guard {
-                        break;
-                    }
-                    let _ = stop_cv.1.wait_timeout(guard, Duration::from_millis(25));
-                }
-            }
-        });
-
+    // Single background NVML sampler shared by energy integration and roofline observations
+    // (eliminates redundant concurrent NVML ioctls on the WDDM driver lock).
+    let loop_out = (|| -> Result<(Vec<(f64, f64, BenchRegime)>, usize, Option<(f64, f64, BenchRegime, usize)>, usize, usize, f64, f64, f64, usize, crate::nvml::EnergyWindow)> {
         let sampler = PowerSampler::start(
             Arc::clone(mon),
             (cfg.window_s * 1000.0) as u64 + 100,
@@ -2254,8 +2223,8 @@ fn run_adaptive_canary_phase_shift_trial(
                         }
                     }
 
-                    if let Ok(guard) = latest_snap.try_lock() {
-                        cached_snap = guard.clone();
+                    if let Some(fresh) = sampler.latest_snapshot() {
+                        cached_snap = fresh;
                     }
                     let sub_energy_j = estimate_sub_window_energy_j(
                         prev_energy_mj,
@@ -2413,7 +2382,7 @@ fn run_adaptive_canary_phase_shift_trial(
             adaptive_switches,
             ew,
         ))
-    })?;
+    })()?;
 
     let (
         completed_raw,

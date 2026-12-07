@@ -688,6 +688,169 @@
       transition: transform 160ms var(--ease-out);
     }
 
+    /* Live Hardware Controllers Strip */
+    .ctrl-strip {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+    .ctrl-box {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-lg);
+      padding: 12px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      box-shadow: var(--refract-top);
+    }
+    .ctrl-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .ctrl-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+    .ctrl-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    input[type="range"].ctrl-slider {
+      flex: 1;
+      accent-color: var(--accent-primary);
+      cursor: pointer;
+      height: 6px;
+      margin: 0;
+    }
+    input[type="range"].ctrl-slider:focus-visible {
+      outline: 2px solid var(--accent-primary);
+      outline-offset: 4px;
+    }
+    input[type="range"].ctrl-slider:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .ctrl-readout {
+      min-width: 78px;
+      text-align: right;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+    .ctrl-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--text-muted);
+      flex-wrap: wrap;
+    }
+
+    /* Interactive 3D Canvas Viewports */
+    .canvas-3d-wrap {
+      position: relative;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .canvas-3d-stage {
+      position: relative;
+      width: 100%;
+    }
+    .canvas-3d {
+      width: 100%;
+      height: 360px;
+      display: block;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border-subtle);
+      background: radial-gradient(circle at 50% 22%, #171c24 0%, #0a0c0f 100%);
+      cursor: grab;
+      touch-action: none;
+      transition: height 180ms var(--ease-out);
+    }
+    .canvas-3d.expanded { height: 520px; }
+    .canvas-3d.dragging { cursor: grabbing; }
+    .canvas-3d:focus { outline: none; }
+    .canvas-3d:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
+    .canvas-3d-hud {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      z-index: 4;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+    .canvas-3d-hud .btn-sm {
+      padding: 4px 8px;
+      font-size: 11px;
+      background: rgba(18, 20, 23, 0.86);
+      backdrop-filter: blur(6px);
+    }
+    .canvas-3d-hint {
+      position: absolute;
+      bottom: 8px;
+      left: 10px;
+      font-size: 10px;
+      color: var(--text-muted);
+      pointer-events: none;
+      background: rgba(11, 12, 14, 0.78);
+      padding: 2px 7px;
+      border-radius: var(--radius-sm);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+    }
+    .cam-bar {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      padding: 8px 10px;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+    }
+    .cam-bar.cam-bar-3 {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+    .cam-ctl {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+    .cam-ctl-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+    .cam-ctl-val {
+      color: var(--text-primary);
+      font-weight: 500;
+    }
+    .cam-ctl input[type="range"] {
+      width: 100%;
+      accent-color: var(--accent-primary);
+      cursor: pointer;
+      height: 4px;
+      margin: 0;
+    }
+    @media (max-width: 1020px) {
+      .ctrl-strip { grid-template-columns: 1fr; }
+      .cam-bar, .cam-bar.cam-bar-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
     /* SM Partition Die Grid */
     .sm-grid-wrap {
       display: grid;
@@ -1191,6 +1354,40 @@
         </div>
       </div>
 
+      <div class="ctrl-strip" aria-label="Live hardware GPU controllers">
+        <div class="ctrl-box">
+          <div class="ctrl-head">
+            <span class="ctrl-title">Green Context SM Slice Controller</span>
+            <span class="tag tag-neutral" id="ctrl-sm-status">UNPARTITIONED</span>
+          </div>
+          <div class="ctrl-row">
+            <input type="range" class="ctrl-slider" id="ctrl-sm-slider" min="8" max="52" step="8" value="16" aria-label="Target urgent SM slice count" />
+            <span class="ctrl-readout mono" id="ctrl-sm-val">16 SMs</span>
+            <button class="btn btn-primary btn-sm" id="btn-apply-sm" type="button">Apply split</button>
+          </div>
+          <div class="ctrl-foot mono">
+            <span id="ctrl-sm-bounds">Range: 8–52 SMs (step 8)</span>
+            <span>Live `POST /api/slice`</span>
+          </div>
+        </div>
+
+        <div class="ctrl-box">
+          <div class="ctrl-head">
+            <span class="ctrl-title">Live NVML Power Cap Controller</span>
+            <span class="tag tag-neutral" id="ctrl-power-status">STANDBY</span>
+          </div>
+          <div class="ctrl-row">
+            <input type="range" class="ctrl-slider" id="ctrl-power-slider" min="15" max="130" step="1" value="55" aria-label="Target GPU board power cap in Watts" />
+            <span class="ctrl-readout mono" id="ctrl-power-val">55 W</span>
+            <button class="btn btn-sm" id="btn-apply-power" type="button">Apply cap</button>
+          </div>
+          <div class="ctrl-foot mono">
+            <span id="ctrl-power-bounds">Hardware bounds: awaiting NVML…</span>
+            <span>Auto-restored on exit</span>
+          </div>
+        </div>
+      </div>
+
       <div class="grid-main">
         <div class="card">
           <div class="panel-head">
@@ -1250,6 +1447,10 @@
             </div>
             <div class="toolbar-group">
               <span class="tag tag-neutral" id="smid-status-pill" aria-live="polite">PENDING</span>
+              <div class="seg-group" role="group" aria-label="SM die map view mode">
+                <button class="seg-btn" type="button" id="btn-die-mode-3d" aria-pressed="true">3D Die</button>
+                <button class="seg-btn" type="button" id="btn-die-mode-2d" aria-pressed="false">2D Grid</button>
+              </div>
               <button class="btn btn-sm btn-toggle" id="btn-slice-toggle" type="button" aria-pressed="false">SLICE OFF</button>
               <div class="seg-group" role="group" aria-label="Urgent SM slice size">
                 <button class="seg-btn mono" type="button" data-split="8" aria-pressed="false">8 SMs</button>
@@ -1260,9 +1461,42 @@
           </div>
           <div class="card-body">
             <p class="note-text" style="margin-bottom:10px;"><strong>SLICE ON</strong> assigns disjoint Green Context SMs to urgent vs background streams; <strong>SLICE OFF</strong> shares all SMs across both streams.</p>
-            <div class="sm-grid-wrap mono" id="sm-die-grid" aria-label="Streaming multiprocessor allocation grid"></div>
+            <div class="canvas-3d-wrap" id="sm-die-3d-wrap">
+              <div class="canvas-3d-stage">
+                <canvas class="canvas-3d" id="die-3d-canvas" tabindex="0" aria-label="Interactive 3D GPU SM silicon die map; left-drag to orbit, right-drag or Shift-drag to pan, scroll to zoom, hover pillars to inspect SMs"></canvas>
+                <div class="canvas-3d-hud">
+                  <button class="btn btn-sm" id="btn-die-iso" type="button" title="Isometric view">Iso</button>
+                  <button class="btn btn-sm" id="btn-die-top" type="button" title="Top-down die view">Top</button>
+                  <button class="btn btn-sm" id="btn-die-front" type="button" title="Front elevation">Front</button>
+                  <button class="btn btn-sm" id="btn-die-side" type="button" title="Side elevation">Side</button>
+                  <button class="btn btn-sm btn-toggle" id="btn-die-orbit" type="button" aria-pressed="false" title="Toggle slow turntable orbit">Orbit</button>
+                  <button class="btn btn-sm btn-toggle" id="btn-die-expand" type="button" aria-pressed="false" title="Expand viewport height">Expand</button>
+                  <button class="btn btn-sm" id="btn-die-reset" type="button" title="Reset camera (or double-click canvas)">Reset</button>
+                </div>
+                <span class="canvas-3d-hint mono">Left-drag orbit · Right/Shift-drag pan · Scroll zoom · Double-click reset</span>
+              </div>
+              <div class="cam-bar mono" aria-label="3D Die camera controls">
+                <label class="cam-ctl">
+                  <span class="cam-ctl-head"><span>Yaw</span><span class="cam-ctl-val" id="die-yaw-val">36°</span></span>
+                  <input type="range" id="die-yaw-slider" min="-180" max="180" step="1" value="36" />
+                </label>
+                <label class="cam-ctl">
+                  <span class="cam-ctl-head"><span>Elevation</span><span class="cam-ctl-val" id="die-pitch-val">34°</span></span>
+                  <input type="range" id="die-pitch-slider" min="5" max="88" step="1" value="34" />
+                </label>
+                <label class="cam-ctl">
+                  <span class="cam-ctl-head"><span>Zoom</span><span class="cam-ctl-val" id="die-zoom-val">1.00×</span></span>
+                  <input type="range" id="die-zoom-slider" min="50" max="240" step="5" value="100" />
+                </label>
+                <label class="cam-ctl">
+                  <span class="cam-ctl-head"><span>Pillar height</span><span class="cam-ctl-val" id="die-hscale-val">1.00×</span></span>
+                  <input type="range" id="die-hscale-slider" min="30" max="200" step="5" value="100" />
+                </label>
+              </div>
+            </div>
+            <div class="sm-grid-wrap mono" id="sm-die-grid" style="display:none;" aria-label="Streaming multiprocessor allocation grid"></div>
             <div class="sm-inspector mono" id="sm-tile-inspector">
-              <span id="sm-hover-detail">Hover or focus any SM tile to inspect assignment</span>
+              <span id="sm-hover-detail">Hover or focus any SM pillar/tile to inspect assignment</span>
               <span id="sm-geometry-note">-</span>
             </div>
           </div>
@@ -1330,12 +1564,45 @@
             <div class="panel-head">
               <div>
                 <h2 class="panel-title">SLA vs background tradeoff</h2>
-                <span class="panel-sub">Top-right keeps high urgent SLA without starving background jobs</span>
+                <span class="panel-sub">3D Pareto cube: BG Retained (X) × Goodput/J (Y) × Urgent SLA (Z)</span>
               </div>
-              <span class="panel-sub mono" id="bench-sla-meta">-</span>
+              <div class="toolbar-group">
+                <span class="panel-sub mono" id="bench-sla-meta">-</span>
+                <div class="seg-group" role="group" aria-label="Pareto plot dimensionality">
+                  <button class="seg-btn" type="button" id="btn-pareto-3d" aria-pressed="true">3D Space</button>
+                  <button class="seg-btn" type="button" id="btn-pareto-2d" aria-pressed="false">2D Plot</button>
+                </div>
+              </div>
             </div>
             <div class="card-body">
-              <svg class="pareto-svg" id="pareto-svg" viewBox="0 0 640 248" role="img" aria-label="Pareto plot of urgent SLA met versus background throughput retained"></svg>
+              <div class="canvas-3d-wrap" id="pareto-3d-wrap">
+                <div class="canvas-3d-stage">
+                  <canvas class="canvas-3d" id="pareto-3d-canvas" tabindex="0" aria-label="Interactive 3D Pareto plot of background retained, urgent SLA met, and goodput per Joule"></canvas>
+                  <div class="canvas-3d-hud">
+                    <button class="btn btn-sm" id="btn-pareto-iso" type="button">Iso</button>
+                    <button class="btn btn-sm" id="btn-pareto-top" type="button">Top</button>
+                    <button class="btn btn-sm" id="btn-pareto-front" type="button">Front</button>
+                    <button class="btn btn-sm btn-toggle" id="btn-pareto-expand" type="button" aria-pressed="false">Expand</button>
+                    <button class="btn btn-sm" id="btn-pareto-reset" type="button">Reset</button>
+                  </div>
+                  <span class="canvas-3d-hint mono">Left-drag rotate · Right/Shift-drag pan · Scroll zoom · Click sphere to pin</span>
+                </div>
+                <div class="cam-bar cam-bar-3 mono" aria-label="3D Pareto camera controls">
+                  <label class="cam-ctl">
+                    <span class="cam-ctl-head"><span>Yaw</span><span class="cam-ctl-val" id="pareto-yaw-val">40°</span></span>
+                    <input type="range" id="pareto-yaw-slider" min="-180" max="180" step="1" value="40" />
+                  </label>
+                  <label class="cam-ctl">
+                    <span class="cam-ctl-head"><span>Elevation</span><span class="cam-ctl-val" id="pareto-pitch-val">26°</span></span>
+                    <input type="range" id="pareto-pitch-slider" min="5" max="88" step="1" value="26" />
+                  </label>
+                  <label class="cam-ctl">
+                    <span class="cam-ctl-head"><span>Zoom</span><span class="cam-ctl-val" id="pareto-zoom-val">1.00×</span></span>
+                    <input type="range" id="pareto-zoom-slider" min="55" max="220" step="5" value="100" />
+                  </label>
+                </div>
+              </div>
+              <svg class="pareto-svg" id="pareto-svg" style="display:none;" viewBox="0 0 640 248" role="img" aria-label="Pareto plot of urgent SLA met versus background throughput retained"></svg>
             </div>
             <div class="card-foot">
               <span>Hover to preview; click any point, bar, or row to pin comparison.</span>
@@ -1679,6 +1946,11 @@
         events: [],
         es: null,
         smidEs: null,
+        lastGpuUtil: 0,
+        lastTempC: 45,
+        powerSliderTouched: false,
+        dieViewMode: "3d",
+        paretoViewMode: "3d",
       };
 
       const $ = (id) => document.getElementById(id);
@@ -2852,6 +3124,822 @@
 
       $("btn-run-plan").addEventListener("click", runPlan);
       $("btn-run-hier").addEventListener("click", runHierarchy);
+
+      // ===================================================================
+      // LIVE HARDWARE CONTROLLERS (SM Slice Slider & NVML Power Cap Slider)
+      // ===================================================================
+      function syncHardwareControllers(cap, snap) {
+        const smSlider = $("ctrl-sm-slider");
+        const total = Math.max(8, state.totalSms || 60);
+        const minP = Math.max(1, state.minPart || 8);
+        const step = Math.max(1, state.alignSms || minP);
+        const maxU = Math.max(minP, total - minP);
+        smSlider.min = String(minP);
+        smSlider.max = String(maxU);
+        smSlider.step = String(step);
+        const clampedU = Math.max(minP, Math.min(maxU, state.urgentTargetSms));
+        smSlider.value = String(clampedU);
+        $("ctrl-sm-val").textContent = `${clampedU} SMs`;
+        $("ctrl-sm-bounds").textContent = `Range: ${minP}–${maxU} SMs (step ${step}) · total ${total}`;
+        const unsupported = cap && cap.partition_capability && cap.partition_capability !== "HardwareGreenContext";
+        smSlider.disabled = Boolean(unsupported);
+        $("btn-apply-sm").disabled = Boolean(unsupported);
+        const smSt = $("ctrl-sm-status");
+        if (state.sliceEnabled) {
+          smSt.className = "tag tag-pass";
+          smSt.textContent = `ACTIVE (${state.urgentTargetSms}/${total - state.urgentTargetSms})`;
+        } else {
+          smSt.className = "tag tag-neutral";
+          smSt.textContent = "UNPARTITIONED";
+        }
+
+        if (cap && snap) {
+          state.lastGpuUtil = snap.gpu_util_pct ?? state.lastGpuUtil;
+          state.lastTempC = snap.temp_c ?? state.lastTempC;
+          const pSlider = $("ctrl-power-slider");
+          const bounds = Array.isArray(cap.power_bounds_w) && cap.power_bounds_w.length === 2 ? cap.power_bounds_w : null;
+          if (bounds) {
+            pSlider.min = String(Math.ceil(bounds[0]));
+            pSlider.max = String(Math.floor(bounds[1]));
+            $("ctrl-power-bounds").textContent = `NVML bounds: ${bounds[0].toFixed(0)}–${bounds[1].toFixed(0)} W`;
+          } else {
+            $("ctrl-power-bounds").textContent = "NVML bounds: unavailable";
+          }
+          if (!state.powerSliderTouched && snap.power_limit_w != null) {
+            pSlider.value = String(Math.round(snap.power_limit_w));
+            $("ctrl-power-val").textContent = `${Math.round(snap.power_limit_w)} W`;
+          }
+          if (!cap.supports_power_cap) {
+            const pst = $("ctrl-power-status");
+            if (pst.textContent === "STANDBY") {
+              pst.className = "tag tag-warn";
+              pst.textContent = "READ-ONLY";
+            }
+          }
+        }
+      }
+
+      $("ctrl-sm-slider").addEventListener("input", (e) => {
+        const v = Number(e.target.value) || 16;
+        $("ctrl-sm-val").textContent = `${v} SMs`;
+      });
+      $("btn-apply-sm").addEventListener("click", () => {
+        const target = Number($("ctrl-sm-slider").value) || 16;
+        state.urgentTargetSms = target;
+        postSlice(true, target);
+      });
+      $("ctrl-power-slider").addEventListener("input", (e) => {
+        state.powerSliderTouched = true;
+        $("ctrl-power-val").textContent = `${Number(e.target.value).toFixed(0)} W`;
+      });
+      $("btn-apply-power").addEventListener("click", async () => {
+        const btn = $("btn-apply-power");
+        const st = $("ctrl-power-status");
+        const watts = Number($("ctrl-power-slider").value);
+        btn.disabled = true;
+        btn.textContent = "Applying…";
+        try {
+          const res = await fetch("/api/power-cap", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ device_index: state.selectedGpu, watts }),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || "Power cap request failed");
+          if (data.applied) {
+            st.className = "tag tag-pass";
+            st.textContent = `APPLIED ${watts.toFixed(0)} W`;
+            pushEvent(data.message || `Applied ${watts.toFixed(0)} W power cap`, "ok");
+          } else {
+            st.className = "tag tag-warn";
+            st.textContent = "PRIVILEGE / RO";
+            pushEvent(data.message || "Power cap write unsupported or needs admin", "warn");
+          }
+          state.powerSliderTouched = false;
+        } catch (err) {
+          st.className = "tag tag-fail";
+          st.textContent = "ERROR";
+          showError(String(err));
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "Apply cap";
+        }
+      });
+
+      // Hook live controller sync into renderTelemetry & onSmid cleanly
+      const _origRenderTelemetry = renderTelemetry;
+      renderTelemetry = function (frame) {
+        _origRenderTelemetry(frame);
+        if (frame) syncHardwareControllers(frame.capabilities, frame.snapshot);
+      };
+      const _origOnSmid = onSmid;
+      onSmid = function (frame, forceRender = false) {
+        _origOnSmid(frame, forceRender);
+        syncHardwareControllers(null, null);
+      };
+
+      // ===================================================================
+      // INTERACTIVE 3D ENGINE (Right-Handed Look-At Camera + Lambert Shading)
+      // ===================================================================
+      const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const DEG = Math.PI / 180;
+
+      function vNorm(v) {
+        const l = Math.hypot(v[0], v[1], v[2]) || 1;
+        return [v[0] / l, v[1] / l, v[2] / l];
+      }
+      function vCross(a, b) {
+        return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+      }
+      function vDot(a, b) {
+        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+      }
+
+      const KEY_LIGHT = vNorm([0.45, 0.85, 0.35]);
+      const RIM_LIGHT = vNorm([-0.55, 0.35, -0.75]);
+
+      function shadeRgb(rgb, normal) {
+        const key = Math.max(0, vDot(normal, KEY_LIGHT));
+        const rim = Math.max(0, vDot(normal, RIM_LIGHT));
+        const k = Math.min(1.18, 0.38 + 0.62 * key + 0.16 * rim);
+        return `rgb(${Math.round(Math.min(255, rgb[0] * k))},${Math.round(Math.min(255, rgb[1] * k))},${Math.round(Math.min(255, rgb[2] * k))})`;
+      }
+
+      function buildCamera(cam, cw, ch) {
+        const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+        const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw);
+        const eye = [
+          cam.panX + cam.dist * cp * sy,
+          cam.panY + cam.dist * sp,
+          cam.panZ + cam.dist * cp * cy,
+        ];
+        const target = [cam.panX, cam.panY, cam.panZ];
+        const f = vNorm([target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]]);
+        const r = vNorm(vCross(f, [0, 1, 0]));
+        const u = vCross(r, f);
+        const focal = Math.min(cw, ch) * cam.fovScale * cam.zoom;
+        return {
+          eye, r, u, f,
+          project(x, y, z) {
+            const dx = x - eye[0], dy = y - eye[1], dz = z - eye[2];
+            const cx = dx * r[0] + dy * r[1] + dz * r[2];
+            const cy2 = dx * u[0] + dy * u[1] + dz * u[2];
+            const cz = dx * f[0] + dy * f[1] + dz * f[2];
+            const s = focal / Math.max(0.25, cz);
+            return { sx: cw * 0.5 + cx * s, sy: ch * 0.5 - cy2 * s, depth: cz, scale: s };
+          },
+          dist2(x, y, z) {
+            const dx = x - eye[0], dy = y - eye[1], dz = z - eye[2];
+            return dx * dx + dy * dy + dz * dz;
+          },
+        };
+      }
+
+      function isFrontFacing(pts) {
+        const cross2d = (pts[1].sx - pts[0].sx) * (pts[2].sy - pts[0].sy)
+          - (pts[1].sy - pts[0].sy) * (pts[2].sx - pts[0].sx);
+        return cross2d < -0.5;
+      }
+
+      function drawPoly(ctx, pts, fill, stroke, lw = 1) {
+        ctx.beginPath();
+        ctx.moveTo(pts[0].sx, pts[0].sy);
+        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].sx, pts[i].sy);
+        ctx.closePath();
+        if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+        if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.stroke(); }
+      }
+
+      function pointInPoly(px, py, pts) {
+        let inside = false;
+        for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+          const xi = pts[i].sx, yi = pts[i].sy, xj = pts[j].sx, yj = pts[j].sy;
+          if (((yi > py) !== (yj > py)) && (px < ((xj - xi) * (py - yi)) / ((yj - yi) || 1e-6) + xi)) {
+            inside = !inside;
+          }
+        }
+        return inside;
+      }
+
+      function drawLitBox(ctx, proj, x0, x1, y0, y1, z0, z1, baseRgb, edgeStroke, edgeLw = 0.8) {
+        const b0 = proj.project(x0, y0, z0);
+        const b1 = proj.project(x1, y0, z0);
+        const b2 = proj.project(x1, y0, z1);
+        const b3 = proj.project(x0, y0, z1);
+        const t0 = proj.project(x0, y1, z0);
+        const t1 = proj.project(x1, y1, z0);
+        const t2 = proj.project(x1, y1, z1);
+        const t3 = proj.project(x0, y1, z1);
+
+        // Strictly outward-CCW quads: only front-facing faces render (zero clipping/inversion).
+        const quads = [
+          { pts: [t3, b3, b2, t2], n: [0, 0, 1] },   // +Z front
+          { pts: [t1, b1, b0, t0], n: [0, 0, -1] },  // -Z back
+          { pts: [t2, b2, b1, t1], n: [1, 0, 0] },   // +X right
+          { pts: [t0, b0, b3, t3], n: [-1, 0, 0] },  // -X left
+          { pts: [t0, t3, t2, t1], n: [0, 1, 0] },   // +Y top
+        ];
+        for (const q of quads) {
+          if (isFrontFacing(q.pts)) {
+            const isTop = q.n[1] > 0.5;
+            drawPoly(
+              ctx,
+              q.pts,
+              shadeRgb(baseRgb, q.n),
+              isTop ? edgeStroke : "rgba(0,0,0,0.28)",
+              isTop ? edgeLw : 0.65
+            );
+          }
+        }
+        return [t0, t3, t2, t1];
+      }
+
+      function drawAxisGizmo(ctx, proj, cw, ch) {
+        const ox = cw - 42, oy = ch - 36, len = 20;
+        const axes = [
+          { v: [1, 0, 0], col: "#f87171", lbl: "X" },
+          { v: [0, 1, 0], col: "#34d399", lbl: "Y" },
+          { v: [0, 0, 1], col: "#38bdf8", lbl: "Z" },
+        ];
+        ctx.font = "600 9px var(--font-mono), monospace";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        for (const a of axes) {
+          const sx = ox + vDot(a.v, proj.r) * len;
+          const sy = oy - vDot(a.v, proj.u) * len;
+          ctx.strokeStyle = a.col;
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.moveTo(ox, oy);
+          ctx.lineTo(sx, sy);
+          ctx.stroke();
+          ctx.fillStyle = a.col;
+          ctx.fillText(a.lbl, ox + vDot(a.v, proj.r) * (len + 8), oy - vDot(a.v, proj.u) * (len + 8));
+        }
+        ctx.textBaseline = "alphabetic";
+      }
+
+      function wrapDeg(rad) {
+        let d = Math.round((rad / DEG) % 360);
+        if (d > 180) d -= 360;
+        if (d < -180) d += 360;
+        return d;
+      }
+
+      function wireOrbitCanvas(canvas, cam, onMove, onClick, onChanged, onReset) {
+        let mode = null, moved = false, lx = 0, ly = 0;
+        canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+        canvas.addEventListener("dblclick", () => { if (onReset) onReset(); });
+        canvas.addEventListener("pointerdown", (e) => {
+          mode = (e.button === 2 || e.button === 1 || e.shiftKey) ? "pan" : "orbit";
+          moved = false;
+          lx = e.clientX;
+          ly = e.clientY;
+          canvas.classList.add("dragging");
+          canvas.setPointerCapture(e.pointerId);
+        });
+        canvas.addEventListener("pointermove", (e) => {
+          const rect = canvas.getBoundingClientRect();
+          const mx = e.clientX - rect.left;
+          const my = e.clientY - rect.top;
+          if (mode) {
+            const dx = e.clientX - lx;
+            const dy = e.clientY - ly;
+            if (Math.abs(dx) + Math.abs(dy) > 2) moved = true;
+            if (mode === "orbit") {
+              cam.yaw -= dx * 0.0085;
+              cam.pitch = Math.max(5 * DEG, Math.min(88 * DEG, cam.pitch + dy * 0.0075));
+            } else {
+              const panScale = (cam.dist / (320 * cam.zoom));
+              const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw);
+              cam.panX = Math.max(-5, Math.min(5, cam.panX - dx * cy * panScale));
+              cam.panZ = Math.max(-5, Math.min(5, cam.panZ + dx * sy * panScale));
+              cam.panY = Math.max(-3, Math.min(3, cam.panY + dy * panScale));
+            }
+            lx = e.clientX;
+            ly = e.clientY;
+            if (onChanged) onChanged();
+          } else if (onMove) {
+            onMove(mx, my);
+          }
+        });
+        const endDrag = (e) => {
+          if (!mode) return;
+          const wasOrbit = mode === "orbit";
+          mode = null;
+          canvas.classList.remove("dragging");
+          if (wasOrbit && !moved && onClick) {
+            const rect = canvas.getBoundingClientRect();
+            onClick(e.clientX - rect.left, e.clientY - rect.top);
+          }
+        };
+        canvas.addEventListener("pointerup", endDrag);
+        canvas.addEventListener("pointercancel", () => { mode = null; canvas.classList.remove("dragging"); });
+        canvas.addEventListener("pointerleave", () => { if (!mode && onMove) onMove(-999, -999); });
+        canvas.addEventListener("wheel", (e) => {
+          e.preventDefault();
+          cam.zoom = Math.max(0.5, Math.min(2.4, cam.zoom * (e.deltaY > 0 ? 0.92 : 1.085)));
+          if (onChanged) onChanged();
+        }, { passive: false });
+        canvas.addEventListener("keydown", (e) => {
+          let handled = true;
+          if (e.key === "ArrowLeft") cam.yaw -= 0.12;
+          else if (e.key === "ArrowRight") cam.yaw += 0.12;
+          else if (e.key === "ArrowUp") cam.pitch = Math.min(88 * DEG, cam.pitch + 0.10);
+          else if (e.key === "ArrowDown") cam.pitch = Math.max(5 * DEG, cam.pitch - 0.10);
+          else if (e.key === "+" || e.key === "=") cam.zoom = Math.min(2.4, cam.zoom * 1.12);
+          else if (e.key === "-" || e.key === "_") cam.zoom = Math.max(0.5, cam.zoom * 0.89);
+          else handled = false;
+          if (handled) { e.preventDefault(); if (onChanged) onChanged(); }
+        });
+      }
+
+      // --- 3D SM Silicon Die Topology (Tab 1) ---
+      const dieCam = {
+        yaw: 36 * DEG,
+        pitch: 34 * DEG,
+        zoom: 1.0,
+        dist: 13.5,
+        fovScale: 1.65,
+        panX: 0,
+        panY: 0.35,
+        panZ: 0,
+        heightScale: 1.0,
+        autoOrbit: false,
+      };
+      let dieHoverSm = -1;
+      let dieHitZones = [];
+      let dieHeights = new Float32Array(144);
+
+      function syncDieSliders() {
+        const yDeg = wrapDeg(dieCam.yaw);
+        const pDeg = Math.round(dieCam.pitch / DEG);
+        const zPct = Math.round(dieCam.zoom * 100);
+        const hPct = Math.round(dieCam.heightScale * 100);
+        $("die-yaw-slider").value = String(yDeg);
+        $("die-yaw-val").textContent = `${yDeg}°`;
+        $("die-pitch-slider").value = String(pDeg);
+        $("die-pitch-val").textContent = `${pDeg}°`;
+        $("die-zoom-slider").value = String(zPct);
+        $("die-zoom-val").textContent = `${dieCam.zoom.toFixed(2)}×`;
+        $("die-hscale-slider").value = String(hPct);
+        $("die-hscale-val").textContent = `${dieCam.heightScale.toFixed(2)}×`;
+      }
+
+      function setDiePreset(yawDeg, pitchDeg, zoom = 1.0) {
+        dieCam.yaw = yawDeg * DEG;
+        dieCam.pitch = pitchDeg * DEG;
+        dieCam.zoom = zoom;
+        dieCam.panX = 0;
+        dieCam.panY = 0.35;
+        dieCam.panZ = 0;
+        dieCam.autoOrbit = false;
+        $("btn-die-orbit").setAttribute("aria-pressed", "false");
+        syncDieSliders();
+      }
+
+      function renderDie3D() {
+        const canvas = $("die-3d-canvas");
+        if (!canvas || state.dieViewMode !== "3d" || !$("panel-live").classList.contains("active")) return;
+        const rect = canvas.getBoundingClientRect();
+        if (rect.width < 10 || rect.height < 10) return;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const cw = rect.width, ch = rect.height;
+        if (canvas.width !== Math.round(cw * dpr) || canvas.height !== Math.round(ch * dpr)) {
+          canvas.width = Math.round(cw * dpr);
+          canvas.height = Math.round(ch * dpr);
+        }
+        const ctx = canvas.getContext("2d");
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, cw, ch);
+
+        const frame = state.smidFrame;
+        const total = Math.max(8, Math.min(144, (frame && frame.total_sms) || state.totalSms || 60));
+        const cols = total <= 16 ? 4 : (total <= 36 ? 6 : (total <= 60 ? 10 : 12));
+        const rows = Math.ceil(total / cols);
+
+        const uSet = new Set((frame && frame.urgent_smids) || []);
+        const bSet = new Set((frame && frame.bg_smids) || []);
+        const cSet = new Set((frame && frame.collision_smids) || []);
+        const loadBoost = 0.25 + 0.75 * Math.min(1, (state.lastGpuUtil || 20) / 100);
+
+        const spacing = 0.88;
+        const halfW = ((cols - 1) * spacing) * 0.5 + 0.72;
+        const halfD = ((rows - 1) * spacing) * 0.5 + 0.72;
+        const proj = buildCamera(dieCam, cw, ch);
+
+        // Subtle perspective ground reference grid under the package
+        const gridR = Math.max(halfW, halfD) + 1.4;
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.045)";
+        ctx.lineWidth = 1;
+        for (let g = -Math.ceil(gridR); g <= Math.ceil(gridR); g += 1.5) {
+          let a = proj.project(g, -0.34, -gridR), b = proj.project(g, -0.34, gridR);
+          ctx.beginPath(); ctx.moveTo(a.sx, a.sy); ctx.lineTo(b.sx, b.sy); ctx.stroke();
+          a = proj.project(-gridR, -0.34, g); b = proj.project(gridR, -0.34, g);
+          ctx.beginPath(); ctx.moveTo(a.sx, a.sy); ctx.lineTo(b.sx, b.sy); ctx.stroke();
+        }
+
+        // BGA interposer + silicon die bed (proper outward-facing shaded box)
+        drawLitBox(ctx, proj, -halfW - 0.24, halfW + 0.24, -0.34, -0.10, -halfD - 0.24, halfD + 0.24, [24, 30, 38], "rgba(255,255,255,0.10)", 0.8);
+        drawLitBox(ctx, proj, -halfW, halfW, -0.10, 0.0, -halfD, halfD, [30, 36, 46], "rgba(255,255,255,0.18)", 1.0);
+
+        // Pin-1 corner triangle marker on substrate
+        const m0 = proj.project(-halfW + 0.08, 0.005, -halfD + 0.08);
+        const m1 = proj.project(-halfW + 0.42, 0.005, -halfD + 0.08);
+        const m2 = proj.project(-halfW + 0.08, 0.005, -halfD + 0.42);
+        drawPoly(ctx, [m0, m2, m1], "#10b981", null);
+
+        // Compute heights and sort SM pillars strictly far -> near from eye
+        const hScale = dieCam.heightScale;
+        const pillars = [];
+        for (let i = 0; i < total; i++) {
+          const r = Math.floor(i / cols);
+          const c = i % cols;
+          const cx = (c - (cols - 1) * 0.5) * spacing;
+          const cz = (r - (rows - 1) * 0.5) * spacing;
+          let role = "shared";
+          let baseH = 0.42;
+          if (frame) {
+            if (cSet.has(i)) { role = "collision"; baseH = 0.85 + 0.25 * loadBoost; }
+            else if (uSet.has(i)) { role = "urgent"; baseH = 1.25 + 0.45 * loadBoost; }
+            else if (bSet.has(i)) { role = "bg"; baseH = 0.62 + 0.25 * loadBoost; }
+            else { role = "idle"; baseH = 0.22; }
+          }
+          const targetH = Math.max(0.12, baseH * hScale);
+          dieHeights[i] += (targetH - dieHeights[i]) * (reducedMotion ? 1.0 : 0.2);
+          const h = dieHeights[i];
+          pillars.push({ i, cx, cz, h, role, d2: proj.dist2(cx, h * 0.5, cz) });
+        }
+        pillars.sort((a, b) => b.d2 - a.d2);
+
+        const roleRgb = {
+          urgent:    { rgb: [18, 198, 138], edge: "rgba(167,243,208,0.6)" },
+          bg:        { rgb: [56, 189, 248], edge: "rgba(186,230,253,0.5)" },
+          collision: { rgb: [224, 82, 82],  edge: "rgba(254,202,202,0.55)" },
+          shared:    { rgb: [72, 84, 100],  edge: "rgba(255,255,255,0.22)" },
+          idle:      { rgb: [45, 52, 64],   edge: "rgba(255,255,255,0.14)" },
+        };
+
+        const hw = 0.30;
+        const showIds = dieCam.zoom >= 1.15 || dieCam.pitch > 58 * DEG;
+        dieHitZones = [];
+
+        for (const p of pillars) {
+          const st = roleRgb[p.role] || roleRgb.shared;
+          const isHov = p.i === dieHoverSm;
+          const topPts = drawLitBox(
+            ctx,
+            proj,
+            p.cx - hw,
+            p.cx + hw,
+            0.0,
+            p.h,
+            p.cz - hw,
+            p.cz + hw,
+            isHov ? [Math.min(255, st.rgb[0] + 40), Math.min(255, st.rgb[1] + 40), Math.min(255, st.rgb[2] + 40)] : st.rgb,
+            isHov ? "#ffffff" : st.edge,
+            isHov ? 2.0 : 0.75
+          );
+          dieHitZones.push({ sm: p.i, topPts });
+
+          if (showIds || isHov) {
+            const cTop = proj.project(p.cx, p.h + 0.02, p.cz);
+            ctx.font = `${isHov ? "700 11px" : "600 9px"} var(--font-mono), monospace`;
+            ctx.fillStyle = isHov ? "#ffffff" : "rgba(255,255,255,0.88)";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(isHov ? `SM ${p.i}` : String(p.i), cTop.sx, cTop.sy - (isHov ? 10 : 0));
+            ctx.textBaseline = "alphabetic";
+          }
+        }
+        drawAxisGizmo(ctx, proj, cw, ch);
+      }
+
+      wireOrbitCanvas(
+        $("die-3d-canvas"),
+        dieCam,
+        (mx, my) => {
+          let hit = -1;
+          for (let i = dieHitZones.length - 1; i >= 0; i--) {
+            if (pointInPoly(mx, my, dieHitZones[i].topPts)) {
+              hit = dieHitZones[i].sm;
+              break;
+            }
+          }
+          if (hit !== dieHoverSm) {
+            dieHoverSm = hit;
+            $("sm-hover-detail").textContent = hit >= 0
+              ? describeSmRole(hit)
+              : "Hover or focus any SM pillar/tile to inspect assignment";
+          }
+        },
+        null,
+        () => {
+          dieCam.autoOrbit = false;
+          $("btn-die-orbit").setAttribute("aria-pressed", "false");
+          syncDieSliders();
+        },
+        () => setDiePreset(36, 34, 1.0)
+      );
+
+      $("die-yaw-slider").addEventListener("input", (e) => {
+        dieCam.autoOrbit = false;
+        $("btn-die-orbit").setAttribute("aria-pressed", "false");
+        dieCam.yaw = Number(e.target.value) * DEG;
+        $("die-yaw-val").textContent = `${e.target.value}°`;
+      });
+      $("die-pitch-slider").addEventListener("input", (e) => {
+        dieCam.pitch = Number(e.target.value) * DEG;
+        $("die-pitch-val").textContent = `${e.target.value}°`;
+      });
+      $("die-zoom-slider").addEventListener("input", (e) => {
+        dieCam.zoom = Number(e.target.value) / 100;
+        $("die-zoom-val").textContent = `${dieCam.zoom.toFixed(2)}×`;
+      });
+      $("die-hscale-slider").addEventListener("input", (e) => {
+        dieCam.heightScale = Number(e.target.value) / 100;
+        $("die-hscale-val").textContent = `${dieCam.heightScale.toFixed(2)}×`;
+      });
+
+      $("btn-die-iso").addEventListener("click", () => setDiePreset(36, 34, 1.0));
+      $("btn-die-top").addEventListener("click", () => setDiePreset(0, 86, 1.08));
+      $("btn-die-front").addEventListener("click", () => setDiePreset(0, 12, 1.05));
+      $("btn-die-side").addEventListener("click", () => setDiePreset(90, 18, 1.05));
+      $("btn-die-orbit").addEventListener("click", () => {
+        dieCam.autoOrbit = !dieCam.autoOrbit;
+        $("btn-die-orbit").setAttribute("aria-pressed", String(dieCam.autoOrbit));
+      });
+      $("btn-die-expand").addEventListener("click", () => {
+        const exp = $("die-3d-canvas").classList.toggle("expanded");
+        $("btn-die-expand").setAttribute("aria-pressed", String(exp));
+        $("btn-die-expand").textContent = exp ? "Compact" : "Expand";
+      });
+      $("btn-die-reset").addEventListener("click", () => {
+        dieCam.heightScale = 1.0;
+        setDiePreset(36, 34, 1.0);
+      });
+
+      function setDieViewMode(mode) {
+        state.dieViewMode = mode;
+        $("btn-die-mode-3d").setAttribute("aria-pressed", String(mode === "3d"));
+        $("btn-die-mode-2d").setAttribute("aria-pressed", String(mode === "2d"));
+        $("sm-die-3d-wrap").style.display = mode === "3d" ? "flex" : "none";
+        $("sm-die-grid").style.display = mode === "2d" ? "grid" : "none";
+      }
+      $("btn-die-mode-3d").addEventListener("click", () => setDieViewMode("3d"));
+      $("btn-die-mode-2d").addEventListener("click", () => setDieViewMode("2d"));
+
+      // --- 3D Pareto & Roofline Cube (Tab 2 Benchmarks) ---
+      const paretoCam = {
+        yaw: 40 * DEG,
+        pitch: 26 * DEG,
+        zoom: 1.0,
+        dist: 10.2,
+        fovScale: 1.55,
+        panX: 0,
+        panY: 0.1,
+        panZ: 0,
+      };
+      let paretoHitPts = [];
+      let paretoHoverKey = null;
+
+      function syncParetoSliders() {
+        const yDeg = wrapDeg(paretoCam.yaw);
+        const pDeg = Math.round(paretoCam.pitch / DEG);
+        const zPct = Math.round(paretoCam.zoom * 100);
+        $("pareto-yaw-slider").value = String(yDeg);
+        $("pareto-yaw-val").textContent = `${yDeg}°`;
+        $("pareto-pitch-slider").value = String(pDeg);
+        $("pareto-pitch-val").textContent = `${pDeg}°`;
+        $("pareto-zoom-slider").value = String(zPct);
+        $("pareto-zoom-val").textContent = `${paretoCam.zoom.toFixed(2)}×`;
+      }
+
+      function setParetoPreset(yawDeg, pitchDeg, zoom = 1.0) {
+        paretoCam.yaw = yawDeg * DEG;
+        paretoCam.pitch = pitchDeg * DEG;
+        paretoCam.zoom = zoom;
+        paretoCam.panX = 0;
+        paretoCam.panY = 0.1;
+        paretoCam.panZ = 0;
+        syncParetoSliders();
+        renderPareto3D();
+      }
+
+      function renderPareto3D() {
+        const canvas = $("pareto-3d-canvas");
+        if (!canvas || state.paretoViewMode !== "3d" || !$("panel-bench").classList.contains("active")) return;
+        const rows = currentBenchRows();
+        const rect = canvas.getBoundingClientRect();
+        if (rect.width < 10 || rect.height < 10) return;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const cw = rect.width, ch = rect.height;
+        if (canvas.width !== Math.round(cw * dpr) || canvas.height !== Math.round(ch * dpr)) {
+          canvas.width = Math.round(cw * dpr);
+          canvas.height = Math.round(ch * dpr);
+        }
+        const ctx = canvas.getContext("2d");
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, cw, ch);
+
+        const S = 2.4;
+        const yMin = -1.35, yMax = 1.65;
+        const proj = buildCamera(paretoCam, cw, ch);
+        const P = (x, y, z) => proj.project(x, y, z);
+        const mapX = (bg) => -S + ((Math.max(55, Math.min(105, bg)) - 55) / 50) * (2 * S);
+        const mapZ = (sla) => -S + (Math.max(0, Math.min(100, sla)) / 100) * (2 * S);
+        const maxEta = Math.max(...rows.map((r) => r.m.eta_cw || 0), 1);
+        const mapY = (eta) => yMin + (Math.max(0, eta) / maxEta) * (yMax - yMin);
+
+        // Floor plane (BG x SLA) + shaded safe zone (BG >= 80%, SLA >= 80%)
+        const floorPts = [P(-S, yMin, -S), P(-S, yMin, S), P(S, yMin, S), P(S, yMin, -S)];
+        drawPoly(ctx, floorPts, "rgba(18, 22, 28, 0.90)", "rgba(255,255,255,0.16)", 1);
+
+        const x80 = mapX(80), z80 = mapZ(80);
+        const safePts = [P(x80, yMin + 0.01, z80), P(x80, yMin + 0.01, S), P(S, yMin + 0.01, S), P(S, yMin + 0.01, z80)];
+        drawPoly(ctx, safePts, "rgba(16, 185, 129, 0.16)", "rgba(16, 185, 129, 0.50)", 1);
+
+        // Floor grid + 3D wireframe corner uprights
+        ctx.strokeStyle = "rgba(255,255,255,0.07)";
+        ctx.lineWidth = 1;
+        for (let k = 1; k < 4; k++) {
+          const g = -S + (k / 4) * (2 * S);
+          let a = P(g, yMin, -S), b = P(g, yMin, S);
+          ctx.beginPath(); ctx.moveTo(a.sx, a.sy); ctx.lineTo(b.sx, b.sy); ctx.stroke();
+          a = P(-S, yMin, g); b = P(S, yMin, g);
+          ctx.beginPath(); ctx.moveTo(a.sx, a.sy); ctx.lineTo(b.sx, b.sy); ctx.stroke();
+        }
+        ctx.strokeStyle = "rgba(255,255,255,0.14)";
+        for (const [cx, cz] of [[-S, -S], [S, -S], [-S, S]]) {
+          const b = P(cx, yMin, cz), t = P(cx, yMax, cz);
+          ctx.beginPath(); ctx.moveTo(b.sx, b.sy); ctx.lineTo(t.sx, t.sy); ctx.stroke();
+        }
+        // Top back rails for depth framing
+        const topA = P(-S, yMax, -S), topB = P(S, yMax, -S), topC = P(-S, yMax, S);
+        ctx.beginPath();
+        ctx.moveTo(topB.sx, topB.sy); ctx.lineTo(topA.sx, topA.sy); ctx.lineTo(topC.sx, topC.sy);
+        ctx.stroke();
+
+        // Axis labels & ticks
+        ctx.font = "500 10px var(--font-mono), monospace";
+        ctx.fillStyle = "#98a3af";
+        ctx.textAlign = "center";
+        const lblX = P(0, yMin - 0.25, S + 0.45);
+        ctx.fillText("BG Retained (%)", lblX.sx, lblX.sy);
+        const lblZ = P(S + 0.55, yMin - 0.25, 0);
+        ctx.fillText("Urgent SLA (%)", lblZ.sx, lblZ.sy);
+        ctx.fillText(`η_CW (${maxEta.toFixed(1)} U/J)`, topA.sx, topA.sy - 8);
+
+        const activeKey = paretoHoverKey || state.pinnedCond;
+        const pts3d = rows.map(({ key, m }) => {
+          const bg = m.bg_throughput_retention_pct ?? 100;
+          const sla = 100 * m.sla_compliance_rate;
+          const eta = m.eta_cw || 0;
+          const wx = mapX(bg), wy = mapY(eta), wz = mapZ(sla);
+          const top = P(wx, wy, wz);
+          const foot = P(wx, yMin, wz);
+          const col = key === "unpartitioned" ? "#ef4444" : (key === "adaptive_roofline" ? "#38bdf8" : "#10b981");
+          return { key, m, bg, sla, eta, top, foot, col, d2: proj.dist2(wx, wy, wz) };
+        });
+        pts3d.sort((a, b) => b.d2 - a.d2);
+
+        paretoHitPts = [];
+        for (const pt of pts3d) {
+          const isAct = activeKey === pt.key;
+          ctx.strokeStyle = isAct ? pt.col : "rgba(255,255,255,0.22)";
+          ctx.lineWidth = isAct ? 1.8 : 1;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(pt.foot.sx, pt.foot.sy);
+          ctx.lineTo(pt.top.sx, pt.top.sy);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          ctx.fillStyle = pt.col;
+          ctx.beginPath();
+          ctx.arc(pt.foot.sx, pt.foot.sy, 2.8, 0, Math.PI * 2);
+          ctx.fill();
+
+          const r = isAct ? 9 : 7;
+          const grad = ctx.createRadialGradient(pt.top.sx - r * 0.35, pt.top.sy - r * 0.35, 1, pt.top.sx, pt.top.sy, r);
+          grad.addColorStop(0, "#ffffff");
+          grad.addColorStop(0.35, pt.col);
+          grad.addColorStop(1, "#0b0c0e");
+          ctx.fillStyle = grad;
+          ctx.beginPath();
+          ctx.arc(pt.top.sx, pt.top.sy, r, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = isAct ? "#ffffff" : pt.col;
+          ctx.lineWidth = isAct ? 2 : 1.2;
+          ctx.stroke();
+
+          const shortLbl = pt.key === "unpartitioned" ? "Unpart" : (pt.key === "adaptive_roofline" ? "Adaptive" : labelPolicy(pt.key, null));
+          ctx.font = `${isAct ? "700" : "500"} 11px var(--font-mono), monospace`;
+          ctx.fillStyle = isAct ? "#ffffff" : pt.col;
+          ctx.textAlign = "center";
+          ctx.fillText(shortLbl, pt.top.sx, pt.top.sy - r - 6);
+          if (isAct) {
+            ctx.font = "500 10px var(--font-mono), monospace";
+            ctx.fillStyle = "#e8eef4";
+            ctx.fillText(`SLA ${pt.sla.toFixed(1)}% · BG ${pt.bg.toFixed(1)}% · ${pt.eta.toFixed(1)} U/J`, pt.top.sx, pt.top.sy + r + 13);
+          }
+          paretoHitPts.push({ key: pt.key, x: pt.top.sx, y: pt.top.sy, r: r + 7 });
+        }
+        drawAxisGizmo(ctx, proj, cw, ch);
+      }
+
+      wireOrbitCanvas(
+        $("pareto-3d-canvas"),
+        paretoCam,
+        (mx, my) => {
+          let hit = null;
+          for (let i = paretoHitPts.length - 1; i >= 0; i--) {
+            const hp = paretoHitPts[i];
+            if (Math.hypot(mx - hp.x, my - hp.y) <= hp.r) { hit = hp.key; break; }
+          }
+          if (hit !== paretoHoverKey) {
+            paretoHoverKey = hit;
+            setHighlight(hit);
+            renderPareto3D();
+          }
+        },
+        (mx, my) => {
+          for (let i = paretoHitPts.length - 1; i >= 0; i--) {
+            const hp = paretoHitPts[i];
+            if (Math.hypot(mx - hp.x, my - hp.y) <= hp.r) {
+              state.pinnedCond = state.pinnedCond === hp.key ? null : hp.key;
+              setHighlight(null);
+              renderPareto3D();
+              return;
+            }
+          }
+        },
+        () => { syncParetoSliders(); renderPareto3D(); },
+        () => setParetoPreset(40, 26, 1.0)
+      );
+
+      $("pareto-yaw-slider").addEventListener("input", (e) => {
+        paretoCam.yaw = Number(e.target.value) * DEG;
+        $("pareto-yaw-val").textContent = `${e.target.value}°`;
+        renderPareto3D();
+      });
+      $("pareto-pitch-slider").addEventListener("input", (e) => {
+        paretoCam.pitch = Number(e.target.value) * DEG;
+        $("pareto-pitch-val").textContent = `${e.target.value}°`;
+        renderPareto3D();
+      });
+      $("pareto-zoom-slider").addEventListener("input", (e) => {
+        paretoCam.zoom = Number(e.target.value) / 100;
+        $("pareto-zoom-val").textContent = `${paretoCam.zoom.toFixed(2)}×`;
+        renderPareto3D();
+      });
+
+      $("btn-pareto-iso").addEventListener("click", () => setParetoPreset(40, 26, 1.0));
+      $("btn-pareto-top").addEventListener("click", () => setParetoPreset(0, 86, 1.05));
+      $("btn-pareto-front").addEventListener("click", () => setParetoPreset(0, 12, 1.05));
+      $("btn-pareto-expand").addEventListener("click", () => {
+        const exp = $("pareto-3d-canvas").classList.toggle("expanded");
+        $("btn-pareto-expand").setAttribute("aria-pressed", String(exp));
+        $("btn-pareto-expand").textContent = exp ? "Compact" : "Expand";
+        setTimeout(renderPareto3D, 200);
+      });
+      $("btn-pareto-reset").addEventListener("click", () => setParetoPreset(40, 26, 1.0));
+
+      function setParetoViewMode(mode) {
+        state.paretoViewMode = mode;
+        $("btn-pareto-3d").setAttribute("aria-pressed", String(mode === "3d"));
+        $("btn-pareto-2d").setAttribute("aria-pressed", String(mode === "2d"));
+        $("pareto-3d-wrap").style.display = mode === "3d" ? "flex" : "none";
+        $("pareto-svg").style.display = mode === "2d" ? "block" : "none";
+        if (mode === "3d") renderPareto3D();
+      }
+      $("btn-pareto-3d").addEventListener("click", () => setParetoViewMode("3d"));
+      $("btn-pareto-2d").addEventListener("click", () => setParetoViewMode("2d"));
+
+      const _origRenderBench = renderBench;
+      renderBench = function () {
+        _origRenderBench();
+        renderPareto3D();
+      };
+      const _origSetHighlight = setHighlight;
+      setHighlight = function (condKey) {
+        _origSetHighlight(condKey);
+        if (state.paretoViewMode === "3d") renderPareto3D();
+      };
+
+      syncDieSliders();
+      syncParetoSliders();
+
+      // Smooth 3D animation loop (renders only when visible tab uses 3D)
+      function tick3D() {
+        if (!reducedMotion && dieCam.autoOrbit && $("panel-live").classList.contains("active") && state.dieViewMode === "3d") {
+          dieCam.yaw += 0.0055;
+          syncDieSliders();
+        }
+        renderDie3D();
+        requestAnimationFrame(tick3D);
+      }
+      requestAnimationFrame(tick3D);
 
       // Restore initial tab from ?tab= query parameter if present
       try {

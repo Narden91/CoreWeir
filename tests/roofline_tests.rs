@@ -504,3 +504,45 @@ fn controller_mid_epoch_all_optional_telemetry_drop_preserves_epoch_and_unit() {
     assert!((d2.p95_kcycles - d2.observed_p95_ms * 2200.0).abs() < 1e-6);
     assert_eq!(ctrl.regime_epoch(), epoch_before);
 }
+
+#[test]
+fn cbf_admission_gate_hysteresis_blocks_jitter_thrashing() {
+    let mut gate = CbfAdmissionGate::new(1.0, 3, 2, 1, 0.5, 4)
+        .unwrap()
+        .with_hysteresis(3, 3);
+    gate.observe_exec(1, 0.25);
+    gate.observe_exec(2, 0.15);
+
+    // Single or double mild queue-slack jitter (0.65 + 0.25 = 0.90 > 0.85, < 1.0) must hold.
+    let d1 = gate.evaluate(1, 0, 0.65);
+    assert_eq!(d1.action, CbfAction::Hold);
+    let d2 = gate.evaluate(1, 0, 0.65);
+    assert_eq!(d2.action, CbfAction::Hold);
+
+    // Reset streak on clean arrival, then trigger on 3rd consecutive mild breach.
+    assert_eq!(gate.evaluate(1, 0, 0.05).action, CbfAction::Hold);
+    assert_eq!(gate.evaluate(1, 0, 0.65).action, CbfAction::Hold);
+    assert_eq!(gate.evaluate(1, 0, 0.65).action, CbfAction::Hold);
+    let d3 = gate.evaluate(1, 0, 0.65);
+    assert_eq!(d3.action, CbfAction::FallbackSwitch);
+    assert_eq!(d3.next_idx, 2);
+
+    // Must dwell on fallback for min_dwell_evals (3) before counting safe_return_streak.
+    for _ in 0..3 {
+        let d = gate.evaluate(2, 0, 0.0);
+        assert_eq!(d.action, CbfAction::Hold);
+        assert_eq!(d.safe_return_streak, 0);
+    }
+    for _ in 0..3 {
+        assert_eq!(gate.evaluate(2, 0, 0.0).action, CbfAction::Hold);
+    }
+    let ret = gate.evaluate(2, 0, 0.0);
+    assert_eq!(ret.action, CbfAction::SafeReturnSwitch);
+    assert_eq!(ret.next_idx, 1);
+
+    // Hard GPU execution barrier breach (h = 1.0 - (4 + 1) * 0.25 = -0.25 < 0) bypasses dwell/confirm immediately.
+    gate.observe_exec(1, 0.25);
+    let hard = gate.evaluate(1, 4, 0.0);
+    assert_eq!(hard.action, CbfAction::FallbackSwitch);
+    assert_eq!(hard.next_idx, 2);
+}
