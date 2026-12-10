@@ -1,10 +1,10 @@
 # CoreWeir
 
-CoreWeir is a Rust runtime, CLI, C ABI, and Python `ctypes` binding for hardware GPU SM slicing, live OS/NVML telemetry, and adaptive roofline control under one shared objective: SLA-compliant urgent completions per Joule ($\eta_{\mathrm{CW}}$).
+CoreWeir is a Rust runtime, CLI, C ABI, and Python `ctypes` binding for hardware GPU SM slicing, live OS/NVML telemetry, and adaptive roofline control. The objective is SLA-compliant urgent completions per Joule ($\eta_{\mathrm{CW}}$).
 
 $$\eta_{\mathrm{CW}} = \frac{\text{SLA-compliant urgent completions (fixed offered arrival rate)}}{\text{Total board energy consumed (Joules)}}$$
 
-Raw chip utilization is easy to push to 100% if you ignore tail latency or wasted reruns. CoreWeir isolates urgent inference or latency-critical kernels on dedicated streaming multiprocessors (`CUgreenCtx`) alongside background training or batch work, then pairs that `L0` silicon runtime with [coreweir-cluster](crates/coreweir-cluster/Cargo.toml) (`L1`–`L3`) for live OS NIC/loopback fabric routing (`microlp`), measured NVML/OS State-of-Health (`SoH`) placement, deterministic `SafetyTwin` verification, and 4-tier hierarchical GPU control.
+Chip utilization can reach 100% with high tail latency or wasted reruns. CoreWeir runs urgent inference or latency-critical kernels and background training or batch work on disjoint streaming multiprocessors (`CUgreenCtx`), in one process. The `L0` silicon runtime is `coreweir`. [coreweir-cluster](crates/coreweir-cluster/Cargo.toml) is `L1`–`L3`: live OS NIC/loopback fabric routing (`microlp`), measured NVML/OS State-of-Health (`SoH`) placement, deterministic `SafetyTwin` verification, and 4-tier hierarchical GPU control.
 
 ## Glossary
 
@@ -14,7 +14,7 @@ Raw chip utilization is easy to push to 100% if you ignore tail latency or waste
 - **Safety-Twin:** A deterministic pre-execution check in `coreweir-cluster` (`verify_plan`) that rejects any cluster placement or routing plan violating thermal, link-capacity, or SLA invariants before execution.
 - **Zero-`nvcc` default:** Default builds (`cli,driver,nvml`) dynamically load `nvcuda.dll` / `libcuda.so.1` and `nvml.dll` / `libnvidia-ml.so.1` plus embedded `.fatbin`/`.ptx` kernels (`cuda/prebuilt/`) so all hardware tools and benchmarks execute without a CUDA toolkit (`nvcc`) on `PATH`.
 
-## Prerequisites & Quick Start
+## Prerequisites and quick start
 
 **Prerequisites:**
 - **Required:** Rust toolchain (`1.80+`, tested on `1.94.1`). No `nvcc` and no Python are needed for default builds or zero-`nvcc` NVIDIA GPU execution.
@@ -22,13 +22,13 @@ Raw chip utilization is easy to push to 100% if you ignore tail latency or waste
 - **Optional (`--features cuda` / `--features full`):** CUDA Toolkit (`nvcc` `12.4+`, `13.1+` recommended) plus MSVC on Windows or GCC/Clang on Linux.
 - **Optional (PyTorch demo):** Python `3.10+` with CUDA-enabled PyTorch (`torch`) and the shared library built via `cargo build --release --features cuda`.
 
-### Choose Your Path
+### Setups
 
-| Path | Hardware / Toolchain Needed | Start Here |
+| Setup | Hardware and toolchain | Commands |
 | :--- | :--- | :--- |
-| **1. Pure-Rust Math & OS Fabric Planning** | Rust only (Linux, Windows, macOS) | `cargo test --no-default-features --lib` and `cargo run -p coreweir-cluster -- plan --burst` |
-| **2. NVIDIA GPU (Zero-`nvcc` Runtime, X-Ray, Bench & Dashboard)** | Rust + NVIDIA driver `>= 12.4` | `cargo run -- doctor`, `cargo run -- xray --svg card.svg --json gpu.json`, `cargo run -p coreweir-cluster -- monitor` |
-| **3. Full CUDA Toolkit (`nvcc` Native Tests & PyTorch)** | Rust + CUDA Toolkit (`nvcc`) + optional PyTorch | `cargo test --features full --all-targets` and `python python/dual_workload_demo.py --steps 10000 --untrained-weights` |
+| **1. Pure-Rust math and OS fabric planning** | Rust only (Linux, Windows, macOS) | `cargo test --no-default-features --lib` and `cargo run -p coreweir-cluster -- plan --burst` |
+| **2. NVIDIA GPU (zero-`nvcc` runtime, X-Ray, bench, and dashboard)** | Rust + NVIDIA driver `>= 12.4` | `cargo run -- doctor`, `cargo run -- xray --svg card.svg --json gpu.json`, `cargo run -p coreweir-cluster -- monitor` |
+| **3. Full CUDA toolkit (`nvcc` native tests and PyTorch)** | Rust + CUDA Toolkit (`nvcc`) + optional PyTorch | `cargo test --features full --all-targets` and `python python/dual_workload_demo.py --steps 10000 --untrained-weights` |
 
 ### Quick start
 
@@ -68,7 +68,7 @@ cargo build --release --features cuda
 python python/dual_workload_demo.py --steps 10000 --untrained-weights
 ```
 
-### Cargo feature flags (`coreweir` & `coreweir-cluster`)
+### Cargo feature flags (`coreweir` and `coreweir-cluster`)
 
 | Feature | Default | Requires `nvcc` | Purpose |
 | :--- | :---: | :---: | :--- |
@@ -80,7 +80,7 @@ python python/dual_workload_demo.py --steps 10000 --untrained-weights
 | `live-gpu-tests` | No | No | Enforces live GPU/NVML presence (panics on GPU-less hosts) |
 | `full` | No | Yes | Enables `cli`, `cuda`, `nvml`, and `live-gpu-tests` for full hardware verification |
 
-When built with `--no-default-features`, only pure-Rust mathematical solvers (`RooflineEtaController`, `RegimeClassifier`, `CbfAdmissionGate`, `compute_energy_window`, `os_telemetry` host/NIC/loopback probes, LP routing, `place_min_waste`, Newton-IRLS `LogisticRegression`, and `SafetyTwin`) compile; `discover_telemetry()` and `run_live_hierarchy_benchmark()` fail explicitly with `Err(CoreWeirError::...)` rather than falling back to simulated data.
+With `--no-default-features`, only the pure-Rust solvers compile: `RooflineEtaController`, `RegimeClassifier`, `CbfAdmissionGate`, `compute_energy_window`, `os_telemetry` host/NIC/loopback probes, LP routing, `place_min_waste`, Newton-IRLS `LogisticRegression`, and `SafetyTwin`. `discover_telemetry()` and `run_live_hierarchy_benchmark()` return `Err(CoreWeirError::...)` when the required hardware or OS telemetry is missing. There is no simulated-data fallback.
 
 ## Workspace layout and control layers
 
@@ -93,9 +93,9 @@ flowchart LR
     L1 --> L0["L0 Silicon & Roofline (coreweir: cuda_driver.rs, silicon.rs, controller.rs, roofline.rs, xray.rs)"]
 ```
 
-At L0 (`coreweir`), `CanaryPool` carves 3-way hardware Green Context splits so `RooflineEtaController` tracks clock-normalized latency and SM elasticity per regime epoch without dropping to `unpartitioned`. Before each urgent launch, `CbfAdmissionGate` checks queue slack $h(q_t) = \mathrm{SLA} - (q_t + 1)\hat{\tau}(U) \ge 0$ in $O(1)$ host time and shifts urgent work to a larger SM partition when contention rises, while `GreenGraphPool` keeps per-profile `CUgraphExec` clones so graph replay respects SM masks.
+At L0 (`coreweir`), `CanaryPool` creates a 3-way hardware Green Context split. `RooflineEtaController` tracks clock-normalized latency and SM elasticity per regime epoch on the partitioned profiles. Before each urgent launch, `CbfAdmissionGate` checks queue slack $h(q_t) = \mathrm{SLA} - (q_t + 1)\hat{\tau}(U) \ge 0$ in $O(1)$ host time. When contention rises, the gate moves urgent work to a larger SM partition. `GreenGraphPool` keeps one `CUgraphExec` clone per profile. Replay uses that profile's SM mask.
 
-For C, C++, or Python callers, [include/coreweir.h](include/coreweir.h) is the single public ABI header (`cuda/coreweir_cuda.h` forwards to it) and [python/coreweir.py](python/coreweir.py) wraps it with zero-dependency `ctypes`. On the Rust side, [src/silicon.rs](src/silicon.rs) wraps raw handles behind borrowed `StreamRef<'a>`, `!Sync` markers, and a sealed `CudaPod` trait so safe Rust cannot use a closed stream or race a shared cuBLAS handle.
+[include/coreweir.h](include/coreweir.h) is the single public ABI header for C, C++, and Python (`cuda/coreweir_cuda.h` forwards to it). [python/coreweir.py](python/coreweir.py) wraps it with zero-dependency `ctypes`. [src/silicon.rs](src/silicon.rs) wraps raw handles in a borrowed `StreamRef<'a>`, a `!Sync` marker, and a sealed `CudaPod` trait. Safe Rust cannot use a closed stream or race a shared cuBLAS handle.
 
 ## Zero-`nvcc` Silicon X-Ray and live SM die map
 
@@ -105,19 +105,47 @@ Run a ~20-second non-destructive hardware check on any NVIDIA GPU with driver `>
 cargo run -- xray --svg card.svg --json gpu.json
 ```
 
-`coreweir xray` queries driver capabilities (`cw_query_capabilities`), checks 2-way and 3-way `%smid` disjointness across concurrent kernels, measures FMA and cuBLAS FP16 GEMM speedups, and reports the shared-DRAM Triad cliff. It writes a standalone dark-palette SVG card and an anonymized JSON report (omitting hostnames, usernames, UUIDs, serial numbers, and PCI bus IDs).
+`coreweir xray` queries driver capabilities (`cw_query_capabilities`), checks 2-way and 3-way `%smid` disjointness across concurrent kernels, measures FMA and cuBLAS FP16 GEMM speedups, and reports the shared-DRAM Triad cliff. It writes a standalone dark-palette SVG card and an anonymized JSON report. The JSON omits hostnames, usernames, UUIDs, serial numbers, and PCI bus IDs.
 
 Start the local monitoring server (`127.0.0.1:7878`, pure `std::net::TcpListener` with zero external web dependencies):
 
 ```powershell
-cargo run -p coreweir-cluster -- monitor
+cargo run -- monitor
 ```
 
-The dashboard (`assets/dashboard.html`) receives live GPU telemetry over `GET /api/stream`, reads saved benchmark JSON over `GET /api/bench`, streams live `%smid` residency frames over `GET /api/smid`, sends `POST /api/slice` from a `SLICE ON/OFF` toggle so physical SM tiles switch between colliding and disjoint in real time, and runs live cluster planning (`POST /api/plan`) and live 4-tier hardware ablation (`POST /api/hierarchy`) in Tab 3.
+`cargo run -p coreweir-cluster -- monitor` serves the same page and also enables Tab 3 (`POST /api/plan`, `POST /api/hierarchy`). The dashboard (`assets/dashboard.html`) receives live GPU telemetry on `GET /api/stream`, reads saved benchmark JSON on `GET /api/bench`, and streams live `%smid` residency frames on `GET /api/smid`. **Enable SM Slicing** sends `POST /api/slice`.
+
+### Test the SM split in the dashboard
+
+The dashboard does not run the PyTorch GPT-2 demo. It shows two things: whether the urgent and background probes land on different SMs, and the saved `coreweir bench` table. The GPT-2 `p99` numbers later in this file come from `python python/dual_workload_demo.py --steps 10000 --untrained-weights`.
+
+Needs an NVIDIA driver `>= 12.4`. No `nvcc` on `PATH`.
+
+**1. Watch the die map.** Leave this terminal running:
+
+```powershell
+cargo run -- monitor
+```
+
+Open `http://127.0.0.1:7878`. Stay on **GPU Live**, card **Live SM isolation (`%smid`)**.
+
+- Slicing off: the status pill reads `COLLIDING`, the subtitle reads `unpartitioned shared streams`, and overlapping tiles are red. Hover a red tile: both probes executed on that SM.
+- Click **24**, then **Apply Split** (or **Enable SM Slicing**). The toast should say `SM slicing enabled (24 urgent / … bg SMs · DISJOINT)`. The pill reads `DISJOINT`, the subtitle reads `Green Context active`, urgent tiles are green, and background tiles are blue. Hover a tile to read `Urgent slice` or `Background remainder`.
+- **8** and **16** are the other presets. The slider step is the device alignment (8 SMs on the RTX 5080).
+
+**2. Read the latency table.** The monitor does not start the benchmark. In a second terminal:
+
+```powershell
+cargo run --release -- bench --rounds 4 --window-s 1.6
+```
+
+That writes `outputs/rtx5080_silicon_bench.json` (the path `coreweir monitor` loads by default). On **Benchmarks**, click **Reload**.
+
+Compare `Unpartitioned (60/60)` with `24 / 36 SMs` on **Compute FMA** and **FP16 Tensor GEMM**. Lower `p99` and higher `SLA%` on the split row is the improvement. **Memory Triad (Control)** stays at `0.0%` SLA: slicing does not split the memory bus. On the recorded RTX 5080 run in the table below, Compute FMA `p99` went from `24.875 ms` to `0.169 ms`, and FP16 GEMM SLA went from `0.1%` to `96.0%`. A new run will not match those numbers exactly.
 
 ## In-process PyTorch `ExternalStream` (`python/coreweir.py`)
 
-[python/coreweir.py](python/coreweir.py) binds [include/coreweir.h](include/coreweir.h) via Python `ctypes` and exports `GreenContextSplit.to_pytorch_streams(torch)` so an urgent inference stream and a background training stream run on disjoint SMs inside one Python process on both Windows and Linux. Keeping each tenant bound to its own fixed `torch.cuda.ExternalStream` avoids stranding blocks in PyTorch's stream-keyed `CUDACachingAllocator`.
+[python/coreweir.py](python/coreweir.py) binds [include/coreweir.h](include/coreweir.h) with Python `ctypes` and exports `GreenContextSplit.to_pytorch_streams(torch)`. The urgent inference stream and the background training stream run on disjoint SMs in one Python process, on Windows and Linux. Each tenant uses a fixed `torch.cuda.ExternalStream`. PyTorch's stream-keyed `CUDACachingAllocator` then keeps that tenant's blocks on that stream.
 
 Running [python/dual_workload_demo.py](python/dual_workload_demo.py) (`python python/dual_workload_demo.py --steps 10000 --untrained-weights`) on an RTX 5080 Laptop GPU (co-running a 12-layer/12-head/768-dim FP16 GPT-2 KV-cached decode loop alongside a compute-bound FP16 `4096x4096` MLP trainer with `24u/36b` SM slicing):
 
@@ -149,11 +177,11 @@ Each run used pre-registered open-loop arrival timestamps across 4 mirrored ABBA
 | | `green_16u_44b` | 16 / 44 | 0.543 | 0.721 [0.674, 0.771] | 100.0% | 0.0% | 295.37 GB/s (80.0%) | 45.2 | 0.00 [0.00, 0.00] |
 | | `green_24u_36b` | 24 / 36 | 0.277 | 0.504 [0.441, 0.843] | 100.0% | 0.0% | 298.99 GB/s (81.0%) | 46.2 | 0.00 [0.00, 0.00] |
 
-Compute-bound FMA and FP16 Tensor Core GEMM respond strongly to SM slicing. On `compute_bound_fma`, `green_8u_52b` cuts `p99` from `24.875 ms` to `0.143 ms`, raises SLA compliance from `15.6%` to `96.9%`, and keeps `89.3%` of background throughput (`14.95 TFLOP/s`). On `fp16_gemm`, `unpartitioned` completes only `58.8%` of offered work (`p99 = 661.613 ms`, `SLA = 0.1%`), whereas `green_24u_36b` completes `99.8%` at `p99 = 1.113 ms`, `96.0%` SLA, and `83.8%` background retention (`18.91 TFLOP/s`). `memory_bound_triad` is the negative control: streaming `384 MiB` saturates shared GDDR7 channels and leaves every split at `0.0%` SLA.
+On `compute_bound_fma`, `green_8u_52b` cuts `p99` from `24.875 ms` to `0.143 ms`, raises SLA compliance from `15.6%` to `96.9%`, and keeps `89.3%` of background throughput (`14.95 TFLOP/s`). On `fp16_gemm`, `unpartitioned` completes only `58.8%` of offered work (`p99 = 661.613 ms`, `SLA = 0.1%`), whereas `green_24u_36b` completes `99.8%` at `p99 = 1.113 ms`, `96.0%` SLA, and `83.8%` background retention (`18.91 TFLOP/s`). `memory_bound_triad` is the negative control: streaming `384 MiB` saturates shared GDDR7 channels and leaves every split at `0.0%` SLA.
 
 ### Dynamic `phase_shift_mixed`: 3-way `CanaryPool` + `CbfAdmissionGate` (`outputs/rtx5080_phase3_gate.json`)
 
-In `v0.3.0`, `adaptive_roofline` hit `32.969 ms` `p99` (`72.1%` SLA, `88.1%` BG retention) on `phase_shift_mixed` because starting `unpartitioned` and running `probe_unpart` let arrivals queue behind `60`-SM waves. In `v0.4.0`, `CanaryPool` plus per-launch `CbfAdmissionGate` fixes that queue buildup across 4 ABBA rounds (`1.6 s` window, `13,568` offered arrivals: `12,800` `compute_bound_fma` + `768` `memory_bound_triad`; solo FMA SLA `0.115 ms`, solo Triad SLA `0.137 ms`):
+In `v0.3.0`, `adaptive_roofline` hit `32.969 ms` `p99` (`72.1%` SLA, `88.1%` BG retention) on `phase_shift_mixed` because starting `unpartitioned` and running `probe_unpart` let arrivals queue behind `60`-SM waves. In `v0.4.0`, `CanaryPool` plus per-launch `CbfAdmissionGate` cuts that queue across 4 ABBA rounds (`1.6 s` window, `13,568` offered arrivals: `12,800` `compute_bound_fma` + `768` `memory_bound_triad`; solo FMA SLA `0.115 ms`, solo Triad SLA `0.137 ms`):
 
 | Condition | Urgent `p50` (ms) | Urgent `p99` [95% CI] (ms) | `SLA%` | `BG Rate` (`ops/s`) | `BG%` | $\eta_{\mathrm{CW}}$ (SLA hits/J) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -167,7 +195,7 @@ In `v0.3.0`, `adaptive_roofline` hit `32.969 ms` `p99` (`72.1%` SLA, `88.1%` BG 
 
 ### CUDA Graph-on-Green-Context (`GreenGraphPool`, `outputs/cuda_graph_spike.json`)
 
-Cross-stream replay of a captured `CUgraphExec` (`kernel_probe_smids`, `256` blocks, `3,000,000` spin cycles, `50` timed launches per pair) returned `CW_OK` (`driver_error = null`) across `green_8sm`, `green_16sm`, and `full_60sm`, **but every `CUgraphExec` statically kept its capture-time SM mask**: launching a `green_8sm` graph onto `full_60sm` ran on `8` SMs, and launching a `full_60sm` graph onto `green_8sm` ran on `60` SMs (`shadow_cloner_needed = true`).
+Cross-stream replay of a captured `CUgraphExec` (`kernel_probe_smids`, `256` blocks, `3,000,000` spin cycles, `50` timed launches per pair) returned `CW_OK` (`driver_error = null`) across `green_8sm`, `green_16sm`, and `full_60sm`, but every `CUgraphExec` statically kept its capture-time SM mask: launching a `green_8sm` graph onto `full_60sm` ran on `8` SMs, and launching a `full_60sm` graph onto `green_8sm` ran on `60` SMs (`shadow_cloner_needed = true`).
 
 Because cross-stream replay leaks capture-time SM masks, `GreenGraphPool` captures one clone per pool profile and reached `100%` mask compliance (`shadow_cloner_verified = true`) across `unpartitioned` (`60/60`, mean `6.86 us`, `p99 = 17.86 us`), `green_8u_52b` (`8/8`, mean `11.99 us`, `p99 = 26.18 us`), and `green_16u_44b` (`16/16`, mean `6.96 us`, `p99 = 25.12 us`).
 
@@ -194,7 +222,7 @@ Running `cargo run -p coreweir-cluster -- hierarchy --workers 2 --rounds 2 --win
 ## Known hardware and modeling limits
 
 - `cuGreenCtxCreate` isolates SMs (`min = 8`, `8`-SM alignment on RTX 5080's `60` SMs) and balanced workqueues on CUDA `13.1+` (`#if CUDA_VERSION >= 13010`; CUDA `12.4–13.0` falls back to iterative SM-only splits). It does not isolate the shared `48 MiB` L2 cache, GDDR7 memory channels, or PCIe bus, and `CUgraphExec` binds statically to its capture-time SM mask so graph workloads require per-profile clones (`GreenGraphPool`).
-- `NvmlMonitor::set_power_limit_w` reads the original management power limit before the first write and restores it on `Drop`. On laptop VBIOSes where `nvmlDeviceGetPowerManagementLimit` is `[N/A]` (e.g., RTX 5080 Laptop GPU: enforced `55 W`, default `80 W`, bounds `[5, 130] W`), CoreWeir uses `enforced_power_limit_w` for read telemetry and disables dynamic writes cleanly when `set_power_limit_w` returns `Ok(false)`.
+- `NvmlMonitor::set_power_limit_w` reads the original management power limit before the first write and restores it on `Drop`. On laptop VBIOSes where `nvmlDeviceGetPowerManagementLimit` is `[N/A]` (e.g., RTX 5080 Laptop GPU: enforced `55 W`, default `80 W`, bounds `[5, 130] W`), CoreWeir uses `enforced_power_limit_w` for read telemetry and disables dynamic writes when `set_power_limit_w` returns `Ok(false)`.
 - `RiskModel::calibrated_prior()` supplies explicit logistic prior weights (`auroc_holdout = None`, `ece_holdout = None`) until trained on real labeled failure logs via `RiskModel::fit_from_records` / `RiskModel::fit_from_jsonl`.
 - `SiteImpact` marks site-wide extrapolations (`reference_gpus = 1024`) with `is_reference_projection = true` and records `measured_kw_per_gpu` from NVML when present. Speed-of-light fiber latency (`~5 ms / 1,000 km`) keeps synchronous training inside a single data center or metro ring (`< 100 km`), so geographic shifting applies only to asynchronous training, inference, and batch jobs.
 
