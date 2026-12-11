@@ -88,6 +88,17 @@ fn cli_headless_check_bounded_rss_and_diagnostics() {
         .as_str()
         .expect("diagnostics.summary");
     assert!(!summary.is_empty());
+    assert!(
+        json["savings"].is_object(),
+        "headless-check JSON must include savings object"
+    );
+    if gpu_available {
+        assert_eq!(
+            json["savings"]["app_gpu_vram_bytes"].as_u64(),
+            Some(0),
+            "idle NVML-only desktop app should allocate 0 bytes of GPU VRAM"
+        );
+    }
 }
 
 #[test]
@@ -159,6 +170,27 @@ fn cli_bench_continuity_if_gpu_available() {
             assert!(
                 switches >= 1,
                 "expected switch_count >= 1 when Green Context is supported, got {switches}"
+            );
+            let ab = json
+                .get("savings")
+                .and_then(|v| v.as_object())
+                .expect("expected paired A/B savings object when Green Context is supported");
+            assert!(
+                ab.get("baseline_urgent_p99_ms")
+                    .and_then(|v| v.as_f64())
+                    .is_some_and(|v| v > 0.0),
+                "expected positive baseline_urgent_p99_ms: {ab:?}"
+            );
+            assert!(
+                ab.get("optimized_urgent_p99_ms")
+                    .and_then(|v| v.as_f64())
+                    .is_some_and(|v| v > 0.0),
+                "expected positive optimized_urgent_p99_ms: {ab:?}"
+            );
+            assert_eq!(
+                ab.get("smid_disjoint_verified").and_then(|v| v.as_bool()),
+                Some(true),
+                "expected verified %smid disjointness: {ab:?}"
             );
         }
     } else {

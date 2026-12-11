@@ -12,8 +12,8 @@ use coreweir::roofline::WorkloadRegime;
 
 use coreweir_desktop::diagnostics::SystemDiagnostics;
 use coreweir_desktop::engine::{
-    DesktopConfig, DesktopEngine, DesktopSnapshot, GpuAvailability,
-    ObservedGpuProcess, OptimizerMode, TargetSmChoice, TelemetrySample, DECISION_LOG_CAP,
+    DesktopConfig, DesktopEngine, DesktopSnapshot, GpuAvailability, ObservedGpuProcess,
+    OptimizerMode, SavingsSummary, TargetSmChoice, TelemetrySample, DECISION_LOG_CAP,
     PROCESS_TABLE_CAP, TELEMETRY_HISTORY_CAP,
 };
 use coreweir_desktop::font::MAX_GLYPH_CACHE_ENTRIES;
@@ -70,6 +70,7 @@ fn challenger_rss_layer_breakdown_and_ui_render_stress() {
         probe_policy: ProbePolicy::AllowMinimal,
         last_smid_probe: None,
         last_continuity: None,
+        savings: SavingsSummary::default(),
         background_running: false,
         tick_count: 1,
         last_error: None,
@@ -374,6 +375,7 @@ fn challenger_bitmap_fallback_resolutions_and_auto_optimize_adaptation() {
         probe_policy: ProbePolicy::PauseBusy,
         last_smid_probe: None,
         last_continuity: None,
+        savings: SavingsSummary::default(),
         background_running: true,
         tick_count: 100,
         last_error: None,

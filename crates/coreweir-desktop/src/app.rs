@@ -213,6 +213,9 @@ struct SnapshotKey {
     active_profile_idx: Option<usize>,
     last_smid_probe_ts: Option<u64>,
     last_continuity_ops: Option<u64>,
+    has_ab_savings: bool,
+    app_vram_bytes: Option<u64>,
+    reclaimed_vram_bytes: Option<u64>,
     decisions_len: usize,
     alerts_len: usize,
     processes_len: usize,
@@ -230,6 +233,9 @@ impl SnapshotKey {
             active_profile_idx: s.active_profile.as_ref().map(|p| p.index),
             last_smid_probe_ts: s.last_smid_probe.as_ref().map(|p| p.timestamp_ms),
             last_continuity_ops: s.last_continuity.as_ref().map(|c| c.urgent_ops),
+            has_ab_savings: s.savings.last_ab.is_some(),
+            app_vram_bytes: s.savings.app_gpu_vram_bytes,
+            reclaimed_vram_bytes: s.savings.lazy_cuda_vram_reclaimed_bytes,
             decisions_len: s.decisions.len(),
             alerts_len: s.alerts.len(),
             processes_len: s.processes.len(),
@@ -478,7 +484,7 @@ impl DesktopApp {
                 }
             }
             ControlId::RunIntegrityCheck => {
-                self.start_integrity_check_async(600);
+                self.start_integrity_check_async(1_000);
             }
         }
         if let Some(ref win) = self.window {
@@ -1000,6 +1006,7 @@ mod tests {
             probe_policy: ProbePolicy::AllowMinimal,
             last_smid_probe: None,
             last_continuity: None,
+            savings: crate::engine::SavingsSummary::default(),
             background_running: false,
             tick_count: 0,
             last_error: None,

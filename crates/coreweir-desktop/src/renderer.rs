@@ -748,27 +748,57 @@ impl SoftwareRenderer {
                         Some(b) => write_bytes_short(&mut self.frame_text_buf, b),
                         None => self.frame_text_buf.push_str("N/A"),
                     }
-                    self.frame_text_buf.push_str(" · ");
-                    match gpu.and_then(|g| g.mem_used_bytes) {
+                    self.frame_text_buf.push_str(" · UI ");
+                    match snapshot.savings.app_gpu_vram_bytes {
+                        Some(0) => self.frame_text_buf.push_str("0 MiB"),
                         Some(b) => write_bytes_short(&mut self.frame_text_buf, b),
                         None => self.frame_text_buf.push_str("N/A"),
                     }
 
-                    match (snapshot.soh_score, caps.total_memory_bytes) {
-                        (Some(soh), total) if total > 0 => {
+                    match (
+                        gpu.and_then(|g| g.mem_used_bytes),
+                        caps.total_memory_bytes,
+                        snapshot.soh_score,
+                    ) {
+                        (Some(used), total, Some(soh)) if total > 0 => {
+                            self.aux_text_buf.push_str("VRAM ");
+                            write_bytes_short(&mut self.aux_text_buf, used);
+                            self.aux_text_buf.push('/');
+                            write_bytes_short(&mut self.aux_text_buf, total);
+                            let _ = write!(&mut self.aux_text_buf, " · SoH {soh:.0}");
+                            let max_w = cell.w - 2.0 * SPACE_12;
+                            if self.fonts.ui.measure_width(&self.aux_text_buf, 9.0) > max_w {
+                                self.aux_text_buf.clear();
+                                self.aux_text_buf.push_str("VRAM ");
+                                write_bytes_short(&mut self.aux_text_buf, used);
+                                let _ = write!(&mut self.aux_text_buf, " · SoH {soh:.0}");
+                            }
+                        }
+                        (Some(used), _, Some(soh)) => {
+                            self.aux_text_buf.push_str("VRAM ");
+                            write_bytes_short(&mut self.aux_text_buf, used);
+                            let _ = write!(&mut self.aux_text_buf, " · SoH {soh:.0}");
+                        }
+                        (None, total, Some(soh)) if total > 0 => {
                             self.aux_text_buf.push_str("VRAM cap ");
                             write_bytes_short(&mut self.aux_text_buf, total);
                             let _ = write!(&mut self.aux_text_buf, " · SoH {soh:.0}");
                         }
-                        (Some(soh), _) => {
+                        (_, _, Some(soh)) => {
                             let _ = write!(&mut self.aux_text_buf, "SoH {soh:.0}/100");
                         }
-                        (None, total) if total > 0 => {
+                        (Some(used), total, None) if total > 0 => {
+                            self.aux_text_buf.push_str("VRAM ");
+                            write_bytes_short(&mut self.aux_text_buf, used);
+                            self.aux_text_buf.push('/');
+                            write_bytes_short(&mut self.aux_text_buf, total);
+                        }
+                        (None, total, None) if total > 0 => {
                             self.aux_text_buf.push_str("VRAM cap ");
                             write_bytes_short(&mut self.aux_text_buf, total);
                             self.aux_text_buf.push_str(" · SoH N/A");
                         }
-                        (None, _) => {
+                        _ => {
                             self.aux_text_buf.push_str("SoH N/A");
                         }
                     }
@@ -780,7 +810,7 @@ impl SoftwareRenderer {
                 &self.fonts.mono,
                 &self.frame_text_buf,
                 16.0,
-                11.5,
+                10.5,
                 max_cell_text_w,
             );
             self.draw_frame_buf(
@@ -795,7 +825,7 @@ impl SoftwareRenderer {
                 &self.fonts.ui,
                 &self.aux_text_buf,
                 11.5,
-                10.0,
+                9.0,
                 max_cell_text_w,
             );
             self.draw_aux_buf(
@@ -1247,8 +1277,8 @@ impl SoftwareRenderer {
         );
         cy = notice_rect.bottom() + SPACE_8;
 
-        // 5-signal Misuse Alerts (bounded height so Decision Log always has room)
-        let max_alerts_bottom = panel.y + panel.h * 0.50;
+        // 5-signal Misuse Alerts (bounded height so Measured Savings + Decision Log always fit)
+        let max_alerts_bottom = panel.y + panel.h * 0.36;
         if snapshot.alerts.is_empty() {
             let ok_rect = Rect::new(panel.x + SPACE_16, cy, panel.w - 32.0, 34.0);
             if ok_rect.bottom() <= max_alerts_bottom {
@@ -1332,27 +1362,35 @@ impl SoftwareRenderer {
             }
         }
 
-        // Divider + Decision log header + Run Integrity Check button
-        let log_header_y = cy.max(max_alerts_bottom + 4.0);
+        // Divider + Measured savings header + Measure savings CTA button
+        let sav_div_y = cy + 2.0;
         fill_rounded_rect(
             &mut self.pixmap,
-            Rect::new(panel.x + SPACE_16, log_header_y, panel.w - 32.0, 1.0),
+            Rect::new(panel.x + SPACE_16, sav_div_y, panel.w - 32.0, 1.0),
             0.0,
             BORDER_HAIRLINE,
         );
 
-        let btn_row_y = log_header_y + SPACE_8;
+        let btn_row_y = sav_div_y + SPACE_8;
+        let check_w = 136.0_f32;
+        let sav_hdr_max_w = (panel.w - 32.0 - check_w - SPACE_8).max(80.0);
+        let sav_hdr_size = fit_font_size(
+            &self.fonts.ui,
+            "Measured savings",
+            13.5,
+            11.0,
+            sav_hdr_max_w,
+        );
         self.draw_text(
             FontRole::Ui,
             panel.x + SPACE_16,
             btn_row_y + 5.0,
-            13.5,
-            "Decision log",
+            sav_hdr_size,
+            "Measured savings",
             TEXT_PRIMARY,
-            120.0,
+            sav_hdr_max_w,
         );
 
-        let check_w = 158.0_f32;
         let check_btn = Rect::new(
             panel.right() - SPACE_16 - check_w,
             btn_row_y,
@@ -1368,17 +1406,24 @@ impl SoftwareRenderer {
             check_style,
             check_st,
         );
-        let check_lbl = "Run integrity check";
-        let check_text_w = self.fonts.ui.measure_width(check_lbl, 12.0);
-        let check_lx = check_btn.x + ((check_btn.w - check_text_w) * 0.5).max(8.0);
+        let check_lbl = "Measure savings";
+        let check_lbl_size = fit_font_size(
+            &self.fonts.ui,
+            check_lbl,
+            12.0,
+            10.0,
+            check_btn.w - 14.0,
+        );
+        let check_text_w = self.fonts.ui.measure_width(check_lbl, check_lbl_size);
+        let check_lx = check_btn.x + ((check_btn.w - check_text_w) * 0.5).max(7.0);
         self.draw_text(
             FontRole::Ui,
             check_lx,
             check_btn.y + 7.0,
-            12.0,
+            check_lbl_size,
             check_lbl,
             check_style.fg,
-            check_btn.w - 16.0,
+            check_btn.w - 14.0,
         );
         self.ui_tree.push_interactive(
             ControlId::RunIntegrityCheck,
@@ -1390,64 +1435,345 @@ impl SoftwareRenderer {
         );
 
         let mut ly = check_btn.bottom() + SPACE_8;
-        if let Some(rep) = snapshot.last_continuity.as_ref() {
-            let rep_rect = Rect::new(panel.x + SPACE_16, ly, panel.w - 32.0, 28.0);
-            if rep_rect.bottom() <= panel.bottom() - SPACE_8 {
-                fill_rounded_rect(
-                    &mut self.pixmap,
-                    rep_rect,
-                    RADIUS_CONTROL,
-                    if rep.output_crc_verified && !rep.stalled {
-                        rgba(0x10, 0xB9, 0x81, 0x22)
+
+        // Compact 3-row Measured Savings card (real A/B latency, efficiency/power, VRAM/CRC)
+        let sav_card_h = 74.0_f32;
+        let sav_card = Rect::new(panel.x + SPACE_16, ly, panel.w - 32.0, sav_card_h);
+        if sav_card.bottom() <= panel.bottom() - SPACE_8 {
+            let ab_opt = snapshot
+                .savings
+                .last_ab
+                .as_ref()
+                .or_else(|| snapshot.last_continuity.as_ref().and_then(|c| c.savings.as_ref()));
+            let crc_ok = snapshot
+                .last_continuity
+                .as_ref()
+                .map_or(true, |c| c.output_crc_verified && !c.stalled);
+
+            let (card_bg, card_border) = match ab_opt {
+                Some(_) if !crc_ok => (STATUS_CRIMSON_SUBTLE, STATUS_CRIMSON),
+                Some(ab) if ab.p99_latency_saved_pct > 0.0 => {
+                    (rgba(0x10, 0xB9, 0x81, 0x16), ACCENT_PRIMARY)
+                }
+                Some(_) => (STATUS_AMBER_SUBTLE, STATUS_AMBER),
+                None if snapshot
+                    .savings
+                    .active_power_cap_delta_w
+                    .is_some_and(|w| w > 0.1) =>
+                {
+                    (rgba(0x10, 0xB9, 0x81, 0x14), ACCENT_PRIMARY)
+                }
+                None => (BG_CANVAS, BORDER_HAIRLINE),
+            };
+            fill_rounded_rect(&mut self.pixmap, sav_card, RADIUS_CONTROL, card_bg);
+            stroke_rounded_rect(&mut self.pixmap, sav_card, RADIUS_CONTROL, 1.0, card_border);
+
+            let row_max_w = (sav_card.w - 2.0 * SPACE_8).max(80.0);
+
+            // Row 1: Paired A/B urgent p99 tail-latency saving & SM isolation
+            self.frame_text_buf.clear();
+            let row1_color = match ab_opt {
+                Some(ab) => {
+                    let disj = if ab.smid_disjoint_verified {
+                        "disjoint"
                     } else {
-                        STATUS_CRIMSON_SUBTLE
-                    },
-                );
-                stroke_rounded_rect(
-                    &mut self.pixmap,
-                    rep_rect,
-                    RADIUS_CONTROL,
-                    1.0,
-                    if rep.output_crc_verified && !rep.stalled {
+                        "shared"
+                    };
+                    if ab.p99_latency_saved_pct >= 0.0 {
+                        let _ = write!(
+                            &mut self.frame_text_buf,
+                            "p99 {:.2}->{:.2}ms (-{:.0}%) · {}u/{}b {disj}",
+                            ab.baseline_urgent_p99_ms,
+                            ab.optimized_urgent_p99_ms,
+                            ab.p99_latency_saved_pct,
+                            ab.urgent_sms_isolated,
+                            ab.background_sms_isolated,
+                        );
+                        if self.fonts.mono.measure_width(&self.frame_text_buf, 9.0) > row_max_w {
+                            self.frame_text_buf.clear();
+                            let _ = write!(
+                                &mut self.frame_text_buf,
+                                "p99 {:.2}->{:.2}ms (-{:.0}%) {}u/{}b",
+                                ab.baseline_urgent_p99_ms,
+                                ab.optimized_urgent_p99_ms,
+                                ab.p99_latency_saved_pct,
+                                ab.urgent_sms_isolated,
+                                ab.background_sms_isolated,
+                            );
+                        }
                         ACCENT_PRIMARY
                     } else {
-                        STATUS_CRIMSON
-                    },
-                );
-                let rep_max_w = rep_rect.w - 2.0 * SPACE_8;
-                let crc_s = if rep.output_crc_verified { "ok" } else { "fail" };
-                self.frame_text_buf.clear();
-                let _ = write!(
-                    &mut self.frame_text_buf,
-                    "Integrity: p50 {:.2}ms p99 {:.2}ms · {} sw · CRC {crc_s}",
-                    rep.urgent_p50_ms, rep.urgent_p99_ms, rep.switch_count,
-                );
-                if self.fonts.mono.measure_width(&self.frame_text_buf, 11.5) > rep_max_w {
-                    self.frame_text_buf.clear();
-                    let _ = write!(
-                        &mut self.frame_text_buf,
-                        "p50 {:.2}ms p99 {:.2}ms · {}sw · CRC {crc_s}",
-                        rep.urgent_p50_ms, rep.urgent_p99_ms, rep.switch_count,
-                    );
+                        let _ = write!(
+                            &mut self.frame_text_buf,
+                            "p99 {:.2}->{:.2}ms (+{:.0}%) · unpart better",
+                            ab.baseline_urgent_p99_ms,
+                            ab.optimized_urgent_p99_ms,
+                            -ab.p99_latency_saved_pct,
+                        );
+                        if self.fonts.mono.measure_width(&self.frame_text_buf, 9.0) > row_max_w {
+                            self.frame_text_buf.clear();
+                            let _ = write!(
+                                &mut self.frame_text_buf,
+                                "p99 {:.2}->{:.2}ms (+{:.0}%)",
+                                ab.baseline_urgent_p99_ms,
+                                ab.optimized_urgent_p99_ms,
+                                -ab.p99_latency_saved_pct,
+                            );
+                        }
+                        STATUS_AMBER
+                    }
                 }
-                let rep_size = fit_font_size(
-                    &self.fonts.mono,
-                    &self.frame_text_buf,
-                    11.5,
-                    10.0,
-                    rep_max_w,
-                );
-                self.draw_frame_buf(
-                    FontRole::Mono,
-                    rep_rect.x + SPACE_8,
-                    rep_rect.y + 7.0,
-                    rep_size,
-                    TEXT_PRIMARY,
-                    rep_max_w,
-                );
-                ly = rep_rect.bottom() + 6.0;
+                None => {
+                    if let Some(rep) = snapshot.last_continuity.as_ref() {
+                        let crc_s = if rep.output_crc_verified { "ok" } else { "fail" };
+                        let _ = write!(
+                            &mut self.frame_text_buf,
+                            "p50 {:.2}ms p99 {:.2}ms · {} sw · CRC {crc_s}",
+                            rep.urgent_p50_ms, rep.urgent_p99_ms, rep.switch_count,
+                        );
+                        TEXT_PRIMARY
+                    } else {
+                        self.frame_text_buf
+                            .push_str("Click Measure savings for live A/B SM check");
+                        if self.fonts.mono.measure_width(&self.frame_text_buf, 9.0) > row_max_w {
+                            self.frame_text_buf.clear();
+                            self.frame_text_buf.push_str("Run Measure savings for A/B check");
+                        }
+                        TEXT_SECONDARY
+                    }
+                }
+            };
+            let r1_sz = fit_font_size(
+                &self.fonts.mono,
+                &self.frame_text_buf,
+                11.5,
+                9.0,
+                row_max_w,
+            );
+            self.draw_frame_buf(
+                FontRole::Mono,
+                sav_card.x + SPACE_8,
+                sav_card.y + 8.0,
+                r1_sz,
+                row1_color,
+                row_max_w,
+            );
+
+            // Row 2: Energy efficiency (eta_CW) & live Power Tailor cap savings
+            self.frame_text_buf.clear();
+            self.aux_text_buf.clear();
+            match snapshot.power_tailor_mode {
+                PowerTailorMode::AutoCap => {
+                    if let Some(dw) = snapshot.savings.active_power_cap_delta_w {
+                        let _ = write!(
+                            &mut self.aux_text_buf,
+                            "Cap -{dw:.1}W ({:.2}Wh)",
+                            snapshot.savings.cumulative_power_cap_saved_wh
+                        );
+                    } else {
+                        self.aux_text_buf.push_str("Auto-Cap active");
+                    }
+                }
+                PowerTailorMode::Advisory => {
+                    if let Some(dw) = snapshot.savings.advisory_power_cap_delta_w {
+                        let _ = write!(&mut self.aux_text_buf, "Adv -{dw:.1}W");
+                    } else {
+                        self.aux_text_buf.push_str("Pwr Advisory");
+                    }
+                }
+                PowerTailorMode::Off => {
+                    if let Some((bp, op)) =
+                        ab_opt.and_then(|ab| ab.baseline_power_w.zip(ab.optimized_power_w))
+                    {
+                        let delta_w = op - bp;
+                        let _ = write!(&mut self.aux_text_buf, "{delta_w:+.1}W");
+                    } else {
+                        self.aux_text_buf.push_str("Pwr Off");
+                    }
+                }
             }
+            match ab_opt {
+                Some(ab) => {
+                    match (ab.baseline_eta_cw, ab.optimized_eta_cw, ab.energy_per_op_saved_pct) {
+                        (Some(be), Some(oe), Some(esav)) => {
+                            if esav >= 0.0 {
+                                let _ = write!(
+                                    &mut self.frame_text_buf,
+                                    "Eff {be:.1}->{oe:.1} U/J (-{esav:.0}% E/op) · {}",
+                                    self.aux_text_buf
+                                );
+                            } else {
+                                let _ = write!(
+                                    &mut self.frame_text_buf,
+                                    "Eff {be:.1}->{oe:.1} U/J (+{:.0}% E/op) · {}",
+                                    -esav, self.aux_text_buf
+                                );
+                            }
+                            if self.fonts.mono.measure_width(&self.frame_text_buf, 9.0) > row_max_w
+                            {
+                                self.frame_text_buf.clear();
+                                if esav >= 0.0 {
+                                    let _ = write!(
+                                        &mut self.frame_text_buf,
+                                        "Eff -{esav:.0}% E/op · {}",
+                                        self.aux_text_buf
+                                    );
+                                } else {
+                                    let _ = write!(
+                                        &mut self.frame_text_buf,
+                                        "Eff +{:.0}% E/op · {}",
+                                        -esav, self.aux_text_buf
+                                    );
+                                }
+                            }
+                        }
+                        _ => {
+                            let _ = write!(
+                                &mut self.frame_text_buf,
+                                "SLA {:.0}%->{:.0}% · {}",
+                                ab.baseline_sla_pct, ab.optimized_sla_pct, self.aux_text_buf
+                            );
+                        }
+                    }
+                }
+                None => match snapshot.power_tailor_mode {
+                    PowerTailorMode::AutoCap => {
+                        if let (Some(dw), Some(pct)) = (
+                            snapshot.savings.active_power_cap_delta_w,
+                            snapshot.savings.active_power_cap_delta_pct,
+                        ) {
+                            let _ = write!(
+                                &mut self.frame_text_buf,
+                                "Power cap: -{dw:.1}W (-{pct:.0}%) · {:.2}Wh saved",
+                                snapshot.savings.cumulative_power_cap_saved_wh
+                            );
+                            if self.fonts.mono.measure_width(&self.frame_text_buf, 9.0) > row_max_w
+                            {
+                                self.frame_text_buf.clear();
+                                let _ = write!(
+                                    &mut self.frame_text_buf,
+                                    "Cap -{dw:.1}W (-{pct:.0}%) · {:.2}Wh",
+                                    snapshot.savings.cumulative_power_cap_saved_wh
+                                );
+                            }
+                        } else {
+                            self.frame_text_buf
+                                .push_str("Power Tailor: Auto-Cap active (at nominal)");
+                        }
+                    }
+                    PowerTailorMode::Advisory => {
+                        if let Some(dw) = snapshot.savings.advisory_power_cap_delta_w {
+                            let _ = write!(
+                                &mut self.frame_text_buf,
+                                "Power cap: Advisory -{dw:.1}W est. (read-only)"
+                            );
+                            if self.fonts.mono.measure_width(&self.frame_text_buf, 9.0) > row_max_w
+                            {
+                                self.frame_text_buf.clear();
+                                let _ = write!(
+                                    &mut self.frame_text_buf,
+                                    "Power: Advisory -{dw:.1}W est."
+                                );
+                            }
+                        } else {
+                            self.frame_text_buf.push_str("Power Tailor: Advisory (read-only)");
+                        }
+                    }
+                    PowerTailorMode::Off => {
+                        self.frame_text_buf.push_str("Power cap: Off (enable to trim TDP)");
+                        if self.fonts.mono.measure_width(&self.frame_text_buf, 9.0) > row_max_w {
+                            self.frame_text_buf.clear();
+                            self.frame_text_buf.push_str("Power cap: Off");
+                        }
+                    }
+                },
+            }
+            let r2_sz = fit_font_size(
+                &self.fonts.mono,
+                &self.frame_text_buf,
+                11.0,
+                9.0,
+                row_max_w,
+            );
+            self.draw_frame_buf(
+                FontRole::Mono,
+                sav_card.x + SPACE_8,
+                sav_card.y + 30.0,
+                r2_sz,
+                TEXT_PRIMARY,
+                row_max_w,
+            );
+
+            // Row 3: App GPU VRAM overhead (0 MiB idle + reclaimed) & BG retention / CRC
+            self.frame_text_buf.clear();
+            self.frame_text_buf.push_str("UI VRAM ");
+            match snapshot.savings.app_gpu_vram_bytes {
+                Some(0) => self.frame_text_buf.push_str("0 MiB"),
+                Some(b) => write_bytes_short(&mut self.frame_text_buf, b),
+                None => self.frame_text_buf.push_str("N/A"),
+            }
+            if let Some(rec_b) = snapshot.savings.lazy_cuda_vram_reclaimed_bytes {
+                self.frame_text_buf.push_str(" (+");
+                write_bytes_short(&mut self.frame_text_buf, rec_b);
+                self.frame_text_buf.push_str(" freed)");
+            }
+            if let Some(ab) = ab_opt {
+                if let Some(bg_ret) = ab.bg_throughput_retained_pct {
+                    let _ = write!(&mut self.frame_text_buf, " · BG {bg_ret:.0}%");
+                }
+                let crc_s = if crc_ok { "CRC ok" } else { "CRC fail" };
+                let _ = write!(&mut self.frame_text_buf, " · {crc_s}");
+            } else {
+                self.frame_text_buf.push_str(" · lazy CUDA idle");
+            }
+            if self.fonts.mono.measure_width(&self.frame_text_buf, 9.0) > row_max_w {
+                self.frame_text_buf.clear();
+                self.frame_text_buf.push_str("UI VRAM ");
+                match snapshot.savings.app_gpu_vram_bytes {
+                    Some(0) => self.frame_text_buf.push_str("0 MiB"),
+                    Some(b) => write_bytes_short(&mut self.frame_text_buf, b),
+                    None => self.frame_text_buf.push_str("N/A"),
+                }
+                if let Some(ab) = ab_opt {
+                    if let Some(bg_ret) = ab.bg_throughput_retained_pct {
+                        let _ = write!(&mut self.frame_text_buf, " · BG {bg_ret:.0}%");
+                    }
+                    let crc_s = if crc_ok { "ok" } else { "fail" };
+                    let _ = write!(&mut self.frame_text_buf, " · CRC {crc_s}");
+                } else {
+                    self.frame_text_buf.push_str(" · lazy CUDA");
+                }
+            }
+            let r3_sz = fit_font_size(
+                &self.fonts.mono,
+                &self.frame_text_buf,
+                11.0,
+                9.0,
+                row_max_w,
+            );
+            self.draw_frame_buf(
+                FontRole::Mono,
+                sav_card.x + SPACE_8,
+                sav_card.y + 51.0,
+                r3_sz,
+                TEXT_SECONDARY,
+                row_max_w,
+            );
+
+            ly = sav_card.bottom() + SPACE_8;
         }
+
+        // Decision log heading
+        self.draw_text(
+            FontRole::Ui,
+            panel.x + SPACE_16,
+            ly,
+            12.5,
+            "Decision log",
+            TEXT_SECONDARY,
+            panel.w - 32.0,
+        );
+        ly += 19.0;
 
         let log_area = Rect::new(
             panel.x + SPACE_16,

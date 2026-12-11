@@ -14,7 +14,8 @@ use coreweir::os_telemetry::read_current_proc_rss_bytes;
 use coreweir_desktop::diagnostics::SystemDiagnostics;
 use coreweir_desktop::engine::{
     ContinuityReport, DesktopConfig, DesktopEngine, DesktopSnapshot, GpuAvailability,
-    OptimizerMode, TargetSmChoice, DECISION_LOG_CAP, PROCESS_TABLE_CAP, TELEMETRY_HISTORY_CAP,
+    OptimizerMode, SavingsSummary, TargetSmChoice, DECISION_LOG_CAP, PROCESS_TABLE_CAP,
+    TELEMETRY_HISTORY_CAP,
 };
 use coreweir_desktop::misuse::{PowerTailorMode, ProbePolicy};
 use coreweir_desktop::renderer::SoftwareRenderer;
@@ -67,6 +68,10 @@ struct Cli {
     #[arg(long, default_value_t = 800)]
     height: u32,
 
+    /// Run a paired A/B SM savings benchmark before rendering `--render-png`.
+    #[arg(long)]
+    measure_savings: bool,
+
     /// Run the live dual-stream CUDA continuity and output-CRC integrity benchmark.
     #[arg(long)]
     bench_continuity: bool,
@@ -103,6 +108,7 @@ struct HeadlessCheckReport {
     rss_initial_mib: Option<f64>,
     rss_steady_mib: Option<f64>,
     rss_delta_mib: Option<f64>,
+    savings: SavingsSummary,
     diagnostics: SystemDiagnostics,
 }
 
@@ -206,6 +212,7 @@ fn run_headless_check(cli: &Cli) -> ExitCode {
         rss_initial_mib,
         rss_steady_mib,
         rss_delta_mib,
+        savings: snap.savings.clone(),
         diagnostics: snap.diagnostics.clone(),
     };
 
@@ -268,6 +275,10 @@ fn run_render_png(cli: &Cli, png_path: &PathBuf) -> ExitCode {
         let mut engine = DesktopEngine::new(cfg);
         engine.tick();
         engine.tick();
+        if cli.measure_savings {
+            let _ = engine.run_continuity_integrity_check(cli.duration_ms);
+            engine.tick();
+        }
         engine.snapshot()
     };
 
@@ -349,6 +360,20 @@ fn run_bench_continuity(cli: &Cli) -> ExitCode {
                     report.output_crc_verified,
                     report.stalled
                 );
+                if let Some(ref ab) = report.savings {
+                    println!(
+                        "A/B Savings ({} vs {}): p99 {:.3} -> {:.3} ms ({:+.1}%), SLA {:.1}% -> {:.1}%, bg retained={:.1}%, smid_disjoint={}",
+                        ab.baseline_profile,
+                        ab.optimized_profile,
+                        ab.baseline_urgent_p99_ms,
+                        ab.optimized_urgent_p99_ms,
+                        -ab.p99_latency_saved_pct,
+                        ab.baseline_sla_pct,
+                        ab.optimized_sla_pct,
+                        ab.bg_throughput_retained_pct.unwrap_or(0.0),
+                        ab.smid_disjoint_verified
+                    );
+                }
             }
             ExitCode::SUCCESS
         }
@@ -481,6 +506,7 @@ fn build_unsupported_snapshot() -> DesktopSnapshot {
         probe_policy: ProbePolicy::AllowMinimal,
         last_smid_probe: None,
         last_continuity: None,
+        savings: SavingsSummary::default(),
         background_running: false,
         tick_count: 0,
         last_error: None,

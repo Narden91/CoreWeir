@@ -10,8 +10,9 @@ use coreweir::roofline::WorkloadRegime;
 
 use coreweir_desktop::diagnostics::SystemDiagnostics;
 use coreweir_desktop::engine::{
-    ContinuityReport, DecisionEntry, DesktopSnapshot, GpuAvailability, ObservedGpuProcess,
-    OptimizerMode, SmidProbeSnapshot, TargetSmChoice, TelemetrySample, DECISION_LOG_CAP,
+    AbSavingsMetrics, ContinuityReport, DecisionEntry, DesktopSnapshot, GpuAvailability,
+    ObservedGpuProcess, OptimizerMode, SavingsSummary, SmidProbeSnapshot, TargetSmChoice,
+    TelemetrySample, DECISION_LOG_CAP,
 };
 use coreweir_desktop::font::{
     CachedGlyph, FontBank, FontRole, GlyphCache, GlyphCacheKey, TextRasterizer,
@@ -215,7 +216,75 @@ fn sample_available_snapshot() -> DesktopSnapshot {
             probe_paused_during_busy: true,
             spin_probes_during_busy: 0,
             partition_mechanism: "HardwareGreenContext".to_string(),
+            savings: Some(AbSavingsMetrics {
+                baseline_profile: "unpartitioned".to_string(),
+                optimized_profile: "green_16u_44b".to_string(),
+                baseline_urgent_p50_ms: 0.35,
+                baseline_urgent_p99_ms: 14.20,
+                optimized_urgent_p50_ms: 0.04,
+                optimized_urgent_p99_ms: 0.19,
+                p99_latency_saved_pct: 98.66,
+                p99_speedup_x: Some(74.7),
+                sla_ms: 0.25,
+                baseline_sla_pct: 22.0,
+                optimized_sla_pct: 99.2,
+                baseline_bg_ops_per_s: 1650.0,
+                optimized_bg_ops_per_s: 1480.0,
+                bg_throughput_retained_pct: Some(89.7),
+                baseline_power_w: Some(46.2),
+                optimized_power_w: Some(45.1),
+                baseline_energy_j: Some(18.5),
+                optimized_energy_j: Some(18.0),
+                baseline_eta_cw: Some(14.0),
+                optimized_eta_cw: Some(86.0),
+                eta_cw_gain_pct: Some(514.3),
+                energy_per_op_saved_pct: Some(83.7),
+                urgent_sms_isolated: 16,
+                background_sms_isolated: 44,
+                total_sms: 60,
+                smid_disjoint_verified: true,
+                cuda_vram_reclaimed_bytes: Some(184 * 1024 * 1024),
+            }),
         }),
+        savings: SavingsSummary {
+            baseline_power_limit_w: Some(150.0),
+            active_power_cap_delta_w: Some(15.0),
+            active_power_cap_delta_pct: Some(10.0),
+            advisory_power_cap_delta_w: None,
+            cumulative_power_cap_saved_wh: 0.42,
+            active_cap_seconds: 100.8,
+            app_gpu_vram_bytes: Some(0),
+            lazy_cuda_vram_reclaimed_bytes: Some(184 * 1024 * 1024),
+            last_ab: Some(AbSavingsMetrics {
+                baseline_profile: "unpartitioned".to_string(),
+                optimized_profile: "green_16u_44b".to_string(),
+                baseline_urgent_p50_ms: 0.35,
+                baseline_urgent_p99_ms: 14.20,
+                optimized_urgent_p50_ms: 0.04,
+                optimized_urgent_p99_ms: 0.19,
+                p99_latency_saved_pct: 98.66,
+                p99_speedup_x: Some(74.7),
+                sla_ms: 0.25,
+                baseline_sla_pct: 22.0,
+                optimized_sla_pct: 99.2,
+                baseline_bg_ops_per_s: 1650.0,
+                optimized_bg_ops_per_s: 1480.0,
+                bg_throughput_retained_pct: Some(89.7),
+                baseline_power_w: Some(46.2),
+                optimized_power_w: Some(45.1),
+                baseline_energy_j: Some(18.5),
+                optimized_energy_j: Some(18.0),
+                baseline_eta_cw: Some(14.0),
+                optimized_eta_cw: Some(86.0),
+                eta_cw_gain_pct: Some(514.3),
+                energy_per_op_saved_pct: Some(83.7),
+                urgent_sms_isolated: 16,
+                background_sms_isolated: 44,
+                total_sms: 60,
+                smid_disjoint_verified: true,
+                cuda_vram_reclaimed_bytes: Some(184 * 1024 * 1024),
+            }),
+        },
         background_running: true,
         tick_count: 240,
         last_error: None,
@@ -254,6 +323,7 @@ fn sample_unavailable_snapshot() -> DesktopSnapshot {
         probe_policy: ProbePolicy::AllowMinimal,
         last_smid_probe: None,
         last_continuity: None,
+        savings: SavingsSummary::default(),
         background_running: false,
         tick_count: 1,
         last_error: None,
@@ -551,6 +621,23 @@ fn zero_text_clipping_across_views_resolutions_and_both_rasterizers() {
     avail_paused.mode = OptimizerMode::Paused;
     avail_paused.power_tailor_mode = PowerTailorMode::Advisory;
     avail_paused.target_sm_choice = TargetSmChoice::Unpartitioned;
+    avail_paused.savings.active_power_cap_delta_w = None;
+    avail_paused.savings.active_power_cap_delta_pct = None;
+    avail_paused.savings.advisory_power_cap_delta_w = Some(12.5);
+    if let Some(ref mut ab) = avail_paused.savings.last_ab {
+        ab.baseline_urgent_p99_ms = 1.20;
+        ab.optimized_urgent_p99_ms = 1.56;
+        ab.p99_latency_saved_pct = -30.0;
+        ab.energy_per_op_saved_pct = Some(-18.0);
+    }
+
+    let mut avail_unmeasured = avail_auto.clone();
+    avail_unmeasured.last_continuity = None;
+    avail_unmeasured.savings = SavingsSummary {
+        app_gpu_vram_bytes: Some(0),
+        ..SavingsSummary::default()
+    };
+    avail_unmeasured.power_tailor_mode = PowerTailorMode::Off;
 
     let unavail = sample_unavailable_snapshot();
 
@@ -565,7 +652,8 @@ fn zero_text_clipping_across_views_resolutions_and_both_rasterizers() {
         for &(w, h) in &viewports {
             for (snap_tag, snap) in [
                 ("avail_auto", &avail_auto),
-                ("avail_paused", &avail_paused),
+                ("avail_paused_regressed", &avail_paused),
+                ("avail_unmeasured", &avail_unmeasured),
                 ("unavailable", &unavail),
             ] {
                 for view in [AppView::Live, AppView::Processes, AppView::Diagnostics] {

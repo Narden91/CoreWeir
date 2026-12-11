@@ -7,8 +7,9 @@ use coreweir::os_telemetry::OsTelemetryProvider;
 
 use coreweir_desktop::diagnostics::SystemDiagnostics;
 use coreweir_desktop::engine::{
-    DesktopConfig, DesktopEngine, GpuAvailability, OptimizerMode, TargetSmChoice,
-    DECISION_LOG_CAP, PROCESS_TABLE_CAP, TELEMETRY_HISTORY_CAP,
+    AbSavingsMetrics, DesktopConfig, DesktopEngine, GpuAvailability, OptimizerMode,
+    PairedArmInput, SavingsSummary, TargetSmChoice, DECISION_LOG_CAP, PROCESS_TABLE_CAP,
+    TELEMETRY_HISTORY_CAP,
 };
 use coreweir_desktop::misuse::{
     MisuseDetector, MisuseKind, PowerTailorAdvisor, PowerTailorMode, ProbeGuard, ProbePolicy,
@@ -509,6 +510,114 @@ fn ensure_live_gpu() -> bool {
     cuda_ok && nvml_ok
 }
 
+#[test]
+fn savings_math_handles_improvements_regressions_and_honest_power_tailor() {
+    // 1. Verified improvement: p99 drops 20ms -> 0.2ms (-99%), eta_CW rises 10 -> 80 U/J.
+    let base = PairedArmInput {
+        profile_label: "unpartitioned".to_string(),
+        urgent_p50_ms: 0.40,
+        urgent_p99_ms: 20.0,
+        urgent_ops: 100,
+        sla_compliant_ops: 20,
+        bg_ops_per_s: 1000.0,
+        power_w: Some(50.0),
+        energy_j: Some(2.0),
+    };
+    let opt = PairedArmInput {
+        profile_label: "green_8u_52b".to_string(),
+        urgent_p50_ms: 0.03,
+        urgent_p99_ms: 0.20,
+        urgent_ops: 100,
+        sla_compliant_ops: 96,
+        bg_ops_per_s: 880.0,
+        power_w: Some(48.0),
+        energy_j: Some(1.2),
+    };
+    let ab = AbSavingsMetrics::from_paired_arms(
+        &base,
+        &opt,
+        0.25,
+        8,
+        52,
+        60,
+        true,
+        Some(128 * 1024 * 1024),
+    );
+    assert!((ab.p99_latency_saved_pct - 99.0).abs() < 1e-6);
+    assert!((ab.p99_speedup_x.unwrap() - 100.0).abs() < 1e-6);
+    assert!((ab.bg_throughput_retained_pct.unwrap() - 88.0).abs() < 1e-6);
+    assert!((ab.baseline_eta_cw.unwrap() - 10.0).abs() < 1e-6);
+    assert!((ab.optimized_eta_cw.unwrap() - 80.0).abs() < 1e-6);
+    assert!((ab.eta_cw_gain_pct.unwrap() - 700.0).abs() < 1e-6);
+    assert!((ab.energy_per_op_saved_pct.unwrap() - 87.5).abs() < 1e-6);
+    assert!(ab.smid_disjoint_verified);
+    assert_eq!(ab.cuda_vram_reclaimed_bytes, Some(128 * 1024 * 1024));
+
+    // 2. Honest negative regression when slicing hurts latency (e.g. DRAM-bound case).
+    let regressed_opt = PairedArmInput {
+        profile_label: "green_8u_52b".to_string(),
+        urgent_p50_ms: 1.5,
+        urgent_p99_ms: 25.0,
+        urgent_ops: 100,
+        sla_compliant_ops: 10,
+        bg_ops_per_s: 700.0,
+        power_w: None,
+        energy_j: None,
+    };
+    let ab_reg = AbSavingsMetrics::from_paired_arms(&base, &regressed_opt, 0.25, 8, 52, 60, false, None);
+    assert!((ab_reg.p99_latency_saved_pct - (-25.0)).abs() < 1e-6);
+    assert!(ab_reg.optimized_eta_cw.is_none());
+    assert!(ab_reg.energy_per_op_saved_pct.is_none());
+
+    // 3. Honest Power Tailor Wh accounting: idle GPU must NOT accumulate fake energy savings!
+    let mut summary = SavingsSummary::default();
+    let idle_gpu = GpuSnapshot {
+        power_w: Some(9.5),
+        ..GpuSnapshot::default()
+    };
+    summary.update_power_tailor(
+        PowerTailorMode::AutoCap,
+        Some(150.0),
+        Some(130.0),
+        Some(130.0),
+        Some(&idle_gpu),
+        60.0,
+    );
+    assert_eq!(summary.active_power_cap_delta_w, Some(20.0));
+    assert!((summary.active_power_cap_delta_pct.unwrap() - (20.0 / 150.0 * 100.0)).abs() < 1e-6);
+    assert_eq!(summary.cumulative_power_cap_saved_wh, 0.0);
+    assert_eq!(summary.active_cap_seconds, 0.0);
+
+    // Loaded GPU hitting the 130 W cap integrates real Wh saved.
+    let loaded_gpu = GpuSnapshot {
+        power_w: Some(128.0), // >= 130 * 0.92
+        ..GpuSnapshot::default()
+    };
+    summary.update_power_tailor(
+        PowerTailorMode::AutoCap,
+        Some(150.0),
+        Some(130.0),
+        Some(130.0),
+        Some(&loaded_gpu),
+        180.0,
+    );
+    assert!((summary.active_cap_seconds - 180.0).abs() < 1e-6);
+    assert!((summary.cumulative_power_cap_saved_wh - 1.0).abs() < 1e-6); // 20W * 180s / 3600 = 1.0 Wh
+
+    // Advisory mode must never populate active cap delta or integrate Wh.
+    summary.update_power_tailor(
+        PowerTailorMode::Advisory,
+        Some(150.0),
+        None,
+        Some(135.0),
+        Some(&loaded_gpu),
+        180.0,
+    );
+    assert_eq!(summary.active_power_cap_delta_w, None);
+    assert_eq!(summary.advisory_power_cap_delta_w, Some(15.0));
+    assert!((summary.cumulative_power_cap_saved_wh - 1.0).abs() < 1e-6);
+}
+
 #[cfg(all(feature = "driver", feature = "nvml"))]
 #[test]
 fn live_nvml_and_cuda_telemetry_accuracy() {
@@ -626,6 +735,15 @@ fn active_workload_sm_optimization_preserves_continuity_and_crc() {
             "expected >= 1 Green Context switch, got {}",
             report.switch_count
         );
+        let ab = report
+            .savings
+            .as_ref()
+            .expect("paired A/B savings must be reported when Green Context is supported");
+        assert!(ab.baseline_urgent_p99_ms > 0.0);
+        assert!(ab.optimized_urgent_p99_ms > 0.0);
+        assert!(ab.smid_disjoint_verified, "expected verified %smid disjointness");
+        let after_snap = engine.snapshot();
+        assert!(after_snap.savings.last_ab.is_some());
     }
     assert!(report.probe_paused_during_busy);
     assert_eq!(report.spin_probes_during_busy, 0);
