@@ -29,8 +29,8 @@ pub use live::NvmlMonitor;
 pub use sampler::PowerSampler;
 pub use snapshot::{
     compute_energy_window, compute_energy_window_with_bounds, compute_energy_window_with_source,
-    decode_throttle_reasons, EnergyWindow, GpuSnapshot, HW_SLOWDOWN_MASK, POWER_THROTTLE_MASK,
-    THERMAL_THROTTLE_MASK,
+    decode_throttle_reasons, EnergyWindow, GpuProcessInfo, GpuProcessKind, GpuSnapshot,
+    NvmlSystemInfo, HW_SLOWDOWN_MASK, POWER_THROTTLE_MASK, THERMAL_THROTTLE_MASK,
 };
 
 #[cfg(test)]
@@ -205,6 +205,21 @@ mod tests {
         assert!(snap.temp_c.is_some());
         assert!(snap.power_limit_w.is_some());
         assert!(snap.soh_score().is_some());
+
+        let sys_info = mon.system_info();
+        assert!(
+            sys_info.driver_version.as_deref().is_some_and(|s| !s.is_empty()),
+            "expected live NVML driver_version, got {sys_info:?}"
+        );
+        assert!(
+            sys_info.nvml_version.as_deref().is_some_and(|s| !s.is_empty()),
+            "expected live NVML nvml_version, got {sys_info:?}"
+        );
+        let procs = mon.running_processes().expect("live running_processes");
+        for proc_info in &procs {
+            assert!(proc_info.pid > 0);
+            assert_ne!(proc_info.used_gpu_memory_bytes, Some(u64::MAX));
+        }
 
         // Invalid power limits must be rejected cleanly before FFI call.
         assert!(mon.set_power_limit_w(f64::NAN).is_err());

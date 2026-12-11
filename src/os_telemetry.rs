@@ -290,6 +290,16 @@ pub fn probe_loopback_fabric(payload_bytes: usize, rtt_iters: usize) -> Result<L
     })
 }
 
+/// Resolves an OS process basename for `pid` when accessible to the current user.
+pub fn resolve_process_name(pid: u32) -> Option<String> {
+    platform::resolve_process_name(pid)
+}
+
+/// Reads the current process resident set size (working set) in bytes.
+pub fn read_current_proc_rss_bytes() -> Result<u64> {
+    platform::read_proc_rss_bytes()
+}
+
 #[cfg(target_os = "windows")]
 mod platform {
     use std::ffi::c_void;
@@ -458,6 +468,33 @@ mod platform {
             lp_kernel_time: *mut FileTime,
             lp_user_time: *mut FileTime,
         ) -> i32;
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn QueryFullProcessImageNameW(
+            h_process: *mut c_void,
+            dw_flags: u32,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut u32,
+        ) -> i32;
+    }
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    struct HandleGuard(*mut c_void);
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Valid Win32 `HANDLE` opened by `OpenProcess`.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
     }
 
     #[link(name = "psapi")]
@@ -629,6 +666,43 @@ mod platform {
             });
         }
         Ok(nics)
+    }
+
+    pub fn resolve_process_name(pid: u32) -> Option<String> {
+        if pid == 0 {
+            return None;
+        }
+        // SAFETY: `OpenProcess` returns NULL on failure or a handle closed via `HandleGuard`.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let _guard = HandleGuard(handle);
+
+        let mut buf = [0u16; 1024];
+        let mut size = buf.len() as u32;
+        // SAFETY: `handle` is valid and `buf` holds `size` UTF-16 code units.
+        let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size) };
+        if ok == 0 || size == 0 {
+            return None;
+        }
+        let n = (size as usize).min(buf.len());
+        let path_str = String::from_utf16_lossy(&buf[..n]);
+        let trimmed = path_str.trim_end_matches('\0').trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let name = std::path::Path::new(trimmed)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(trimmed)
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
     }
 }
 
@@ -820,6 +894,19 @@ mod platform {
         }
         Ok(nics)
     }
+
+    pub fn resolve_process_name(pid: u32) -> Option<String> {
+        if pid == 0 {
+            return None;
+        }
+        let raw = fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+        let name = raw.trim().to_string();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
+    }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
@@ -857,6 +944,10 @@ mod platform {
 
     pub fn read_active_nics() -> Result<Vec<NicSnapshot>> {
         Err(unsupported())
+    }
+
+    pub fn resolve_process_name(_pid: u32) -> Option<String> {
+        None
     }
 }
 
@@ -911,5 +1002,28 @@ mod tests {
         assert!(snap2.timestamp_s > snap1.timestamp_s);
         assert!((0.0..=100.0).contains(&snap2.cpu_util_pct));
         assert!((0.0..=100.0).contains(&snap2.proc_cpu_pct));
+    }
+
+    #[test]
+    fn resolve_process_name_and_current_proc_rss_match_host_contract() {
+        assert_eq!(resolve_process_name(0), None);
+        let self_pid = std::process::id();
+
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            let name = resolve_process_name(self_pid).expect("current process name");
+            assert!(!name.is_empty());
+            let rss = read_current_proc_rss_bytes().expect("current process RSS");
+            assert!(rss > 0);
+        }
+
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            assert_eq!(resolve_process_name(self_pid), None);
+            assert!(matches!(
+                read_current_proc_rss_bytes(),
+                Err(CoreWeirError::TelemetryUnavailable(_))
+            ));
+        }
     }
 }

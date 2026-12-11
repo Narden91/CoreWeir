@@ -25,7 +25,7 @@ use crate::error::{CoreWeirError, Result};
 #[cfg(all(feature = "nvml", any(feature = "cuda", feature = "driver")))]
 use crate::_internal::pci::normalize_pci_bus_id;
 use crate::nvml::{
-    compute_energy_window_with_bounds, EnergyWindow, GpuSnapshot,
+    compute_energy_window_with_bounds, EnergyWindow, GpuProcessInfo, GpuSnapshot, NvmlSystemInfo,
 };
 
 /// Thread-safe telemetry and power-control interface across physical GPU vendors.
@@ -55,6 +55,16 @@ pub trait TelemetryProvider: Send + Sync {
     /// Attempts to set the power management cap in Watts (`Ok(false)` if unsupported/unprivileged).
     fn set_power_limit_w(&self, _device_index: u32, _watts: f64) -> Result<bool> {
         Ok(false)
+    }
+
+    /// Active compute and graphics GPU processes on `device_index`.
+    fn running_processes(&self, _device_index: u32) -> Result<Vec<GpuProcessInfo>> {
+        Ok(Vec::new())
+    }
+
+    /// Driver, NVML, and device compute-mode metadata for `device_index`.
+    fn system_info(&self, _device_index: u32) -> NvmlSystemInfo {
+        NvmlSystemInfo::default()
     }
 }
 
@@ -241,6 +251,17 @@ impl TelemetryProvider for NvmlTelemetryProvider {
 
     fn set_power_limit_w(&self, device_index: u32, watts: f64) -> Result<bool> {
         self.monitor(device_index)?.set_power_limit_w(watts)
+    }
+
+    fn running_processes(&self, device_index: u32) -> Result<Vec<GpuProcessInfo>> {
+        self.monitor(device_index)?.running_processes()
+    }
+
+    fn system_info(&self, device_index: u32) -> NvmlSystemInfo {
+        self.monitors
+            .get(device_index as usize)
+            .map(crate::nvml::NvmlMonitor::system_info)
+            .unwrap_or_default()
     }
 }
 
@@ -881,6 +902,13 @@ mod tests {
         assert!(snap.power_w.is_some());
         assert!(snap.temp_c.is_some());
         assert!(snap.power_limit_w.is_some());
+
+        let sys_info = prov.system_info(0);
+        assert!(sys_info.driver_version.is_some());
+        let procs = prov.running_processes(0).expect("provider running_processes");
+        for proc_info in &procs {
+            assert!(proc_info.pid > 0);
+        }
 
         let sampler = GenericPowerSampler::start(Arc::clone(&prov), 0, 200, 20)
             .expect("start generic sampler on live NVML");

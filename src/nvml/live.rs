@@ -1,5 +1,6 @@
 //! Live NVIDIA NVML dynamic library bindings and RAII [`NvmlMonitor`].
 
+use std::collections::HashMap;
 use std::ffi::{c_char, c_uint, c_ulonglong, c_void, CStr};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -9,12 +10,20 @@ use libloading::Library;
 use crate::_internal::lib_loader::{load_library_candidates, load_opt_sym, load_sym};
 use crate::_internal::pci::{normalize_pci_bus_id, pci_bus_ids_match};
 use crate::error::{CoreWeirError, Result};
-use crate::nvml::snapshot::{decode_throttle_reasons, GpuSnapshot};
+use crate::nvml::snapshot::{
+    decode_nvml_used_memory, decode_throttle_reasons, merge_gpu_processes, GpuProcessInfo,
+    GpuSnapshot, NvmlSystemInfo, RawProcessUtil,
+};
 
 const NVML_SUCCESS: c_uint = 0;
 const NVML_ERROR_NOT_SUPPORTED: c_uint = 3;
 const NVML_ERROR_NO_PERMISSION: c_uint = 4;
+const NVML_ERROR_NOT_FOUND: c_uint = 6;
+const NVML_ERROR_INSUFFICIENT_SIZE: c_uint = 7;
 const NVML_ERROR_FUNCTION_NOT_FOUND: c_uint = 13;
+
+const MAX_PROCESS_QUERY_ENTRIES: usize = 64;
+const NVML_SYSTEM_VERSION_BUFFER_SIZE: usize = 80;
 
 const NVML_TEMPERATURE_GPU: c_uint = 0;
 const NVML_TEMPERATURE_THRESHOLD_SHUTDOWN: c_uint = 0;
@@ -56,6 +65,38 @@ struct NvmlViolationTime {
     reference_time: c_ulonglong,
     violation_time: c_ulonglong,
 }
+
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+struct NvmlProcessInfoV1 {
+    pid: c_uint,
+    used_gpu_memory: c_ulonglong,
+}
+
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+struct NvmlProcessInfoV2 {
+    pid: c_uint,
+    used_gpu_memory: c_ulonglong,
+    gpu_instance_id: c_uint,
+    compute_instance_id: c_uint,
+}
+
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+struct NvmlProcessUtilizationSample {
+    pid: c_uint,
+    time_stamp: c_ulonglong,
+    sm_util: c_uint,
+    mem_util: c_uint,
+    enc_util: c_uint,
+    dec_util: c_uint,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<NvmlProcessInfoV1>() == 16);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<NvmlProcessInfoV2>() == 24);
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -116,6 +157,24 @@ type FnDeviceGetTotalEccErrors =
     unsafe extern "C" fn(NvmlDevice, c_uint, c_uint, *mut c_ulonglong) -> NvmlReturn;
 type FnDeviceGetViolationStatus =
     unsafe extern "C" fn(NvmlDevice, c_uint, *mut NvmlViolationTime) -> NvmlReturn;
+type FnDeviceGetRunningProcessesV2 =
+    unsafe extern "C" fn(NvmlDevice, *mut c_uint, *mut NvmlProcessInfoV2) -> NvmlReturn;
+type FnDeviceGetRunningProcessesV1 =
+    unsafe extern "C" fn(NvmlDevice, *mut c_uint, *mut NvmlProcessInfoV1) -> NvmlReturn;
+type FnDeviceGetProcessUtilization = unsafe extern "C" fn(
+    NvmlDevice,
+    *mut NvmlProcessUtilizationSample,
+    *mut c_uint,
+    c_ulonglong,
+) -> NvmlReturn;
+type FnSystemGetVersion = unsafe extern "C" fn(*mut c_char, c_uint) -> NvmlReturn;
+type FnDeviceGetComputeMode = unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> NvmlReturn;
+
+#[derive(Copy, Clone)]
+enum ProcessQuerySym {
+    V2(FnDeviceGetRunningProcessesV2),
+    V1(FnDeviceGetRunningProcessesV1),
+}
 
 /// Ensures `nvmlShutdown()` runs on every early-return error path after `nvmlInit_v2()`.
 struct NvmlInitGuard {
@@ -165,6 +224,12 @@ struct NvmlSymbols {
     get_pcie_replay_counter: Option<FnDeviceGetUintQuery>,
     get_total_ecc_errors: Option<FnDeviceGetTotalEccErrors>,
     get_violation_status: Option<FnDeviceGetViolationStatus>,
+    get_compute_running_processes: Option<ProcessQuerySym>,
+    get_graphics_running_processes: Option<ProcessQuerySym>,
+    get_process_utilization: Option<FnDeviceGetProcessUtilization>,
+    system_get_driver_version: Option<FnSystemGetVersion>,
+    system_get_nvml_version: Option<FnSystemGetVersion>,
+    get_compute_mode: Option<FnDeviceGetComputeMode>,
 }
 
 /// Thread-safe RAII NVML reader for a single NVIDIA GPU via `nvml.dll` or `libnvidia-ml.so.1`.
@@ -182,6 +247,7 @@ pub struct NvmlMonitor {
     max_mem_clock_mhz: Option<u32>,
     origin: Instant,
     original_power_limit_mw: Mutex<Option<c_uint>>,
+    last_seen_process_util_ts: Mutex<u64>,
 }
 
 // SAFETY: NVML device handles and query functions are thread-safe after `nvmlInit_v2`.
@@ -321,6 +387,44 @@ impl NvmlMonitor {
             });
             let get_pci_info = load_opt_sym(&lib, b"nvmlDeviceGetPciInfo_v3\0")
                 .or_else(|| load_opt_sym(&lib, b"nvmlDeviceGetPciInfo_v2\0"));
+            let get_compute_running_processes =
+                load_opt_sym::<FnDeviceGetRunningProcessesV2>(
+                    &lib,
+                    b"nvmlDeviceGetComputeRunningProcesses_v3\0",
+                )
+                .or_else(|| {
+                    load_opt_sym::<FnDeviceGetRunningProcessesV2>(
+                        &lib,
+                        b"nvmlDeviceGetComputeRunningProcesses_v2\0",
+                    )
+                })
+                .map(ProcessQuerySym::V2)
+                .or_else(|| {
+                    load_opt_sym::<FnDeviceGetRunningProcessesV1>(
+                        &lib,
+                        b"nvmlDeviceGetComputeRunningProcesses\0",
+                    )
+                    .map(ProcessQuerySym::V1)
+                });
+            let get_graphics_running_processes =
+                load_opt_sym::<FnDeviceGetRunningProcessesV2>(
+                    &lib,
+                    b"nvmlDeviceGetGraphicsRunningProcesses_v3\0",
+                )
+                .or_else(|| {
+                    load_opt_sym::<FnDeviceGetRunningProcessesV2>(
+                        &lib,
+                        b"nvmlDeviceGetGraphicsRunningProcesses_v2\0",
+                    )
+                })
+                .map(ProcessQuerySym::V2)
+                .or_else(|| {
+                    load_opt_sym::<FnDeviceGetRunningProcessesV1>(
+                        &lib,
+                        b"nvmlDeviceGetGraphicsRunningProcesses\0",
+                    )
+                    .map(ProcessQuerySym::V1)
+                });
             NvmlSymbols {
                 shutdown,
                 error_string,
@@ -361,6 +465,15 @@ impl NvmlMonitor {
                 ),
                 get_total_ecc_errors: load_opt_sym(&lib, b"nvmlDeviceGetTotalEccErrors\0"),
                 get_violation_status: load_opt_sym(&lib, b"nvmlDeviceGetViolationStatus\0"),
+                get_compute_running_processes,
+                get_graphics_running_processes,
+                get_process_utilization: load_opt_sym(
+                    &lib,
+                    b"nvmlDeviceGetProcessUtilization\0",
+                ),
+                system_get_driver_version: load_opt_sym(&lib, b"nvmlSystemGetDriverVersion\0"),
+                system_get_nvml_version: load_opt_sym(&lib, b"nvmlSystemGetNVMLVersion\0"),
+                get_compute_mode: load_opt_sym(&lib, b"nvmlDeviceGetComputeMode\0"),
             }
         };
 
@@ -421,6 +534,7 @@ impl NvmlMonitor {
             max_mem_clock_mhz,
             origin: Instant::now(),
             original_power_limit_mw: Mutex::new(None),
+            last_seen_process_util_ts: Mutex::new(0),
         })
     }
 
@@ -740,6 +854,222 @@ impl NvmlMonitor {
         // SAFETY: `self.device` is a valid NVML device handle.
         let rc = unsafe { f(self.device, &mut energy) };
         self.classify_field_rc("nvmlDeviceGetTotalEnergyConsumption", rc, energy)
+    }
+
+    fn query_process_list(
+        &self,
+        op: &str,
+        sym: Option<ProcessQuerySym>,
+    ) -> Result<Vec<(u32, Option<u64>)>> {
+        let Some(sym) = sym else {
+            return Ok(Vec::new());
+        };
+
+        let mut cap = 16usize;
+        for _ in 0..4 {
+            let mut count: c_uint = cap as c_uint;
+            match sym {
+                ProcessQuerySym::V2(f) => {
+                    let mut buf = vec![NvmlProcessInfoV2::default(); cap];
+                    // SAFETY: `self.device` is valid and `buf` has length `count`.
+                    let rc = unsafe { f(self.device, &mut count, buf.as_mut_ptr()) };
+                    if rc == NVML_SUCCESS {
+                        let n = (count as usize).min(buf.len());
+                        return Ok(buf[..n]
+                            .iter()
+                            .map(|p| (p.pid, decode_nvml_used_memory(p.used_gpu_memory)))
+                            .collect());
+                    } else if rc == NVML_ERROR_INSUFFICIENT_SIZE {
+                        let needed = (count as usize)
+                            .max(cap.saturating_mul(2))
+                            .min(MAX_PROCESS_QUERY_ENTRIES);
+                        if needed <= cap {
+                            return Err(CoreWeirError::Nvml(format!(
+                                "{op} requires >{MAX_PROCESS_QUERY_ENTRIES} entries (count={count})"
+                            )));
+                        }
+                        cap = needed;
+                    } else if matches!(
+                        rc,
+                        NVML_ERROR_NOT_SUPPORTED
+                            | NVML_ERROR_NO_PERMISSION
+                            | NVML_ERROR_FUNCTION_NOT_FOUND
+                    ) {
+                        return Ok(Vec::new());
+                    } else {
+                        return Err(CoreWeirError::Nvml(format!(
+                            "{op} failed ({rc}): {}",
+                            format_nvml_err(self.syms.error_string, rc)
+                        )));
+                    }
+                }
+                ProcessQuerySym::V1(f) => {
+                    let mut buf = vec![NvmlProcessInfoV1::default(); cap];
+                    // SAFETY: `self.device` is valid and `buf` has length `count`.
+                    let rc = unsafe { f(self.device, &mut count, buf.as_mut_ptr()) };
+                    if rc == NVML_SUCCESS {
+                        let n = (count as usize).min(buf.len());
+                        return Ok(buf[..n]
+                            .iter()
+                            .map(|p| (p.pid, decode_nvml_used_memory(p.used_gpu_memory)))
+                            .collect());
+                    } else if rc == NVML_ERROR_INSUFFICIENT_SIZE {
+                        let needed = (count as usize)
+                            .max(cap.saturating_mul(2))
+                            .min(MAX_PROCESS_QUERY_ENTRIES);
+                        if needed <= cap {
+                            return Err(CoreWeirError::Nvml(format!(
+                                "{op} requires >{MAX_PROCESS_QUERY_ENTRIES} entries (count={count})"
+                            )));
+                        }
+                        cap = needed;
+                    } else if matches!(
+                        rc,
+                        NVML_ERROR_NOT_SUPPORTED
+                            | NVML_ERROR_NO_PERMISSION
+                            | NVML_ERROR_FUNCTION_NOT_FOUND
+                    ) {
+                        return Ok(Vec::new());
+                    } else {
+                        return Err(CoreWeirError::Nvml(format!(
+                            "{op} failed ({rc}): {}",
+                            format_nvml_err(self.syms.error_string, rc)
+                        )));
+                    }
+                }
+            }
+        }
+
+        Err(CoreWeirError::Nvml(format!(
+            "{op} failed after bounded retries (cap={MAX_PROCESS_QUERY_ENTRIES})"
+        )))
+    }
+
+    fn query_process_utilization(&self) -> HashMap<u32, RawProcessUtil> {
+        let mut out = HashMap::new();
+        let Some(f) = self.syms.get_process_utilization else {
+            return out;
+        };
+
+        let mut cursor = self
+            .last_seen_process_util_ts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let last_seen = *cursor;
+
+        let mut cap = 16usize;
+        for _ in 0..4 {
+            let mut buf = vec![NvmlProcessUtilizationSample::default(); cap];
+            let mut count: c_uint = cap as c_uint;
+            // SAFETY: `self.device` is valid and `buf` has length `count`.
+            let rc = unsafe { f(self.device, buf.as_mut_ptr(), &mut count, last_seen) };
+            if rc == NVML_SUCCESS {
+                let n = (count as usize).min(buf.len());
+                let mut max_ts = last_seen;
+                for sample in &buf[..n] {
+                    max_ts = max_ts.max(sample.time_stamp);
+                    let entry = RawProcessUtil {
+                        time_stamp: sample.time_stamp,
+                        sm_util_pct: (sample.sm_util <= 100).then_some(sample.sm_util),
+                        mem_util_pct: (sample.mem_util <= 100).then_some(sample.mem_util),
+                        enc_util_pct: (sample.enc_util <= 100).then_some(sample.enc_util),
+                        dec_util_pct: (sample.dec_util <= 100).then_some(sample.dec_util),
+                    };
+                    out.entry(sample.pid)
+                        .and_modify(|prev: &mut RawProcessUtil| {
+                            if entry.time_stamp >= prev.time_stamp {
+                                *prev = entry;
+                            }
+                        })
+                        .or_insert(entry);
+                }
+                *cursor = (*cursor).max(max_ts);
+                return out;
+            } else if rc == NVML_ERROR_INSUFFICIENT_SIZE {
+                let needed = (count as usize)
+                    .max(cap.saturating_mul(2))
+                    .min(MAX_PROCESS_QUERY_ENTRIES);
+                if needed <= cap {
+                    return out;
+                }
+                cap = needed;
+            } else if matches!(
+                rc,
+                NVML_ERROR_NOT_FOUND
+                    | NVML_ERROR_NOT_SUPPORTED
+                    | NVML_ERROR_NO_PERMISSION
+                    | NVML_ERROR_FUNCTION_NOT_FOUND
+            ) {
+                return out;
+            } else {
+                return out;
+            }
+        }
+
+        out
+    }
+
+    /// Queries active compute and graphics GPU processes and enriches them with recent NVML
+    /// per-process SM/memory/encoder/decoder utilization when available.
+    pub fn running_processes(&self) -> Result<Vec<GpuProcessInfo>> {
+        let compute = self.query_process_list(
+            "nvmlDeviceGetComputeRunningProcesses",
+            self.syms.get_compute_running_processes,
+        )?;
+        let graphics = self.query_process_list(
+            "nvmlDeviceGetGraphicsRunningProcesses",
+            self.syms.get_graphics_running_processes,
+        )?;
+        let util = self.query_process_utilization();
+        Ok(merge_gpu_processes(&compute, &graphics, &util))
+    }
+
+    /// Queries NVML driver version, NVML library version, and device compute mode.
+    pub fn system_info(&self) -> NvmlSystemInfo {
+        let read_version_str = |sym: Option<FnSystemGetVersion>| -> Option<String> {
+            let f = sym?;
+            let mut buf = [0u8; NVML_SYSTEM_VERSION_BUFFER_SIZE];
+            // SAFETY: `buf` is a stack-allocated writable buffer of length 80.
+            let rc = unsafe { f(buf.as_mut_ptr().cast::<c_char>(), buf.len() as c_uint) };
+            if rc != NVML_SUCCESS {
+                return None;
+            }
+            buf[buf.len() - 1] = 0;
+            // SAFETY: `buf` is guaranteed NUL-terminated.
+            let s = unsafe { CStr::from_ptr(buf.as_ptr().cast::<c_char>()) }
+                .to_string_lossy()
+                .trim()
+                .to_string();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        };
+
+        let driver_version = read_version_str(self.syms.system_get_driver_version);
+        let nvml_version = read_version_str(self.syms.system_get_nvml_version);
+        let compute_mode = self.syms.get_compute_mode.and_then(|f| {
+            let mut mode: c_uint = 0;
+            // SAFETY: `self.device` is valid and `mode` is writable.
+            let rc = unsafe { f(self.device, &mut mode) };
+            if rc != NVML_SUCCESS {
+                return None;
+            }
+            Some(match mode {
+                0 => "Default".to_string(),
+                1 => "ExclusiveThread".to_string(),
+                2 => "Prohibited".to_string(),
+                3 => "ExclusiveProcess".to_string(),
+                other => format!("Unknown({other})"),
+            })
+        });
+
+        NvmlSystemInfo {
+            driver_version,
+            nvml_version,
+            compute_mode,
+        }
     }
 
     /// Captures a single live NVML [`GpuSnapshot`].

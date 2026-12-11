@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "crates/coreweir-cluster"]
-default-members = [".", "crates/coreweir-cluster"]
+members = [".", "crates/coreweir-cluster", "crates/coreweir-desktop"]
+default-members = [".", "crates/coreweir-cluster", "crates/coreweir-desktop"]
 resolver = "2"
 
 [package]

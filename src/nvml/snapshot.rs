@@ -32,6 +32,113 @@ pub fn decode_throttle_reasons(mask: u64) -> Vec<String> {
         .collect()
 }
 
+/// Execution context classification for an active GPU process reported by NVML.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GpuProcessKind {
+    Compute,
+    Graphics,
+    ComputeAndGraphics,
+}
+
+/// Per-process GPU memory and engine utilization metrics reported by NVML.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuProcessInfo {
+    pub pid: u32,
+    pub kind: GpuProcessKind,
+    /// Used GPU memory in bytes (`None` when NVML reports `NVML_VALUE_NOT_AVAILABLE`, e.g. under WDDM).
+    pub used_gpu_memory_bytes: Option<u64>,
+    pub sm_util_pct: Option<u32>,
+    pub mem_util_pct: Option<u32>,
+    pub enc_util_pct: Option<u32>,
+    pub dec_util_pct: Option<u32>,
+}
+
+/// Driver, NVML library, and device compute-mode metadata.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NvmlSystemInfo {
+    pub driver_version: Option<String>,
+    pub nvml_version: Option<String>,
+    pub compute_mode: Option<String>,
+}
+
+#[cfg(any(feature = "nvml", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RawProcessUtil {
+    pub time_stamp: u64,
+    pub sm_util_pct: Option<u32>,
+    pub mem_util_pct: Option<u32>,
+    pub enc_util_pct: Option<u32>,
+    pub dec_util_pct: Option<u32>,
+}
+
+/// Converts NVML `usedGpuMemory` to `Option<u64>`, mapping `NVML_VALUE_NOT_AVAILABLE` (`u64::MAX`) to `None`.
+#[cfg(any(feature = "nvml", test))]
+pub(crate) fn decode_nvml_used_memory(raw_bytes: u64) -> Option<u64> {
+    if raw_bytes == u64::MAX {
+        None
+    } else {
+        Some(raw_bytes)
+    }
+}
+
+#[cfg(any(feature = "nvml", test))]
+fn merge_opt_max_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+/// Merges compute and graphics process lists by PID and attaches optional per-process utilization.
+#[cfg(any(feature = "nvml", test))]
+pub(crate) fn merge_gpu_processes(
+    compute: &[(u32, Option<u64>)],
+    graphics: &[(u32, Option<u64>)],
+    utilization: &std::collections::HashMap<u32, RawProcessUtil>,
+) -> Vec<GpuProcessInfo> {
+    use std::collections::BTreeMap;
+
+    let mut by_pid: BTreeMap<u32, (GpuProcessKind, Option<u64>)> = BTreeMap::new();
+
+    for &(pid, mem) in compute {
+        by_pid
+            .entry(pid)
+            .and_modify(|(_, existing_mem)| {
+                *existing_mem = merge_opt_max_u64(*existing_mem, mem);
+            })
+            .or_insert((GpuProcessKind::Compute, mem));
+    }
+
+    for &(pid, mem) in graphics {
+        by_pid
+            .entry(pid)
+            .and_modify(|(kind, existing_mem)| {
+                if *kind == GpuProcessKind::Compute {
+                    *kind = GpuProcessKind::ComputeAndGraphics;
+                }
+                *existing_mem = merge_opt_max_u64(*existing_mem, mem);
+            })
+            .or_insert((GpuProcessKind::Graphics, mem));
+    }
+
+    by_pid
+        .into_iter()
+        .map(|(pid, (kind, used_gpu_memory_bytes))| {
+            let util = utilization.get(&pid);
+            GpuProcessInfo {
+                pid,
+                kind,
+                used_gpu_memory_bytes,
+                sm_util_pct: util.and_then(|u| u.sm_util_pct),
+                mem_util_pct: util.and_then(|u| u.mem_util_pct),
+                enc_util_pct: util.and_then(|u| u.enc_util_pct),
+                dec_util_pct: util.and_then(|u| u.dec_util_pct),
+            }
+        })
+        .collect()
+}
+
 /// Instantaneous GPU telemetry sample from NVML or AMDGPU sysfs.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GpuSnapshot {
@@ -489,5 +596,110 @@ fn avg_opt(iter: impl Iterator<Item = f64>) -> f64 {
         0.0
     } else {
         sum / (count as f64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    #[test]
+    fn decode_nvml_used_memory_maps_not_available_to_none() {
+        assert_eq!(decode_nvml_used_memory(u64::MAX), None);
+        assert_eq!(decode_nvml_used_memory(0), Some(0));
+        assert_eq!(decode_nvml_used_memory(128 * 1024 * 1024), Some(128 * 1024 * 1024));
+    }
+
+    #[test]
+    fn merge_gpu_processes_combines_compute_and_graphics_by_pid() {
+        let compute = vec![
+            (101, None),
+            (202, Some(512 * 1024 * 1024)),
+            (303, Some(256 * 1024 * 1024)),
+            (404, None),
+        ];
+        let graphics = vec![
+            (101, Some(128 * 1024 * 1024)),
+            (202, Some(1024 * 1024 * 1024)),
+            (404, None),
+            (505, Some(64 * 1024 * 1024)),
+        ];
+        let mut util = HashMap::new();
+        util.insert(
+            202,
+            RawProcessUtil {
+                time_stamp: 1_000_000,
+                sm_util_pct: Some(42),
+                mem_util_pct: Some(15),
+                enc_util_pct: Some(0),
+                dec_util_pct: None,
+            },
+        );
+
+        let merged = merge_gpu_processes(&compute, &graphics, &util);
+        assert_eq!(merged.len(), 5);
+
+        assert_eq!(
+            merged[0],
+            GpuProcessInfo {
+                pid: 101,
+                kind: GpuProcessKind::ComputeAndGraphics,
+                used_gpu_memory_bytes: Some(128 * 1024 * 1024),
+                sm_util_pct: None,
+                mem_util_pct: None,
+                enc_util_pct: None,
+                dec_util_pct: None,
+            }
+        );
+        assert_eq!(
+            merged[1],
+            GpuProcessInfo {
+                pid: 202,
+                kind: GpuProcessKind::ComputeAndGraphics,
+                used_gpu_memory_bytes: Some(1024 * 1024 * 1024),
+                sm_util_pct: Some(42),
+                mem_util_pct: Some(15),
+                enc_util_pct: Some(0),
+                dec_util_pct: None,
+            }
+        );
+        assert_eq!(
+            merged[2],
+            GpuProcessInfo {
+                pid: 303,
+                kind: GpuProcessKind::Compute,
+                used_gpu_memory_bytes: Some(256 * 1024 * 1024),
+                sm_util_pct: None,
+                mem_util_pct: None,
+                enc_util_pct: None,
+                dec_util_pct: None,
+            }
+        );
+        assert_eq!(
+            merged[3],
+            GpuProcessInfo {
+                pid: 404,
+                kind: GpuProcessKind::ComputeAndGraphics,
+                used_gpu_memory_bytes: None,
+                sm_util_pct: None,
+                mem_util_pct: None,
+                enc_util_pct: None,
+                dec_util_pct: None,
+            }
+        );
+        assert_eq!(
+            merged[4],
+            GpuProcessInfo {
+                pid: 505,
+                kind: GpuProcessKind::Graphics,
+                used_gpu_memory_bytes: Some(64 * 1024 * 1024),
+                sm_util_pct: None,
+                mem_util_pct: None,
+                enc_util_pct: None,
+                dec_util_pct: None,
+            }
+        );
     }
 }

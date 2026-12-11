@@ -212,6 +212,45 @@ impl CudaDriver {
         DriverContext::new(Arc::clone(self), device_index)
     }
 
+    /// Probes CUDA device SM geometry and Green Context capability via pure device-handle queries
+    /// without retaining a primary CUDA context, loading any kernel module, or creating a `CUgreenCtx`.
+    pub fn probe_device_info(&self, device_index: i32) -> Result<(DeviceSmInfo, CudaDeviceMeta)> {
+        if device_index < 0 {
+            return Err(CoreWeirError::Cuda {
+                code: -1,
+                message: format!("device_index must be >= 0, got {device_index}"),
+            });
+        }
+        let mut cu_device: CuDevice = 0;
+        // SAFETY: `cu_device` is a valid stack integer.
+        self.check(
+            unsafe { (self.syms.device_get)(&mut cu_device, device_index) },
+            "cuDeviceGet",
+        )?;
+
+        let props = query_device_props(self, device_index, cu_device)?;
+        let supports_green_ctx = self.syms.green_ctx.is_some() && props.split_res.is_some();
+        let supports_balanced_wq = supports_green_ctx
+            && self.driver_version >= 13_010
+            && self
+                .syms
+                .green_ctx
+                .as_ref()
+                .and_then(|g| g.ctx_get_dev_resource)
+                .is_some();
+
+        let meta = CudaDeviceMeta {
+            device_index,
+            sm_info: props.sm_info.clone(),
+            pci_bus_id: props.pci_bus_id,
+            supports_green_ctx,
+            supports_balanced_wq,
+            stream_priority_least: 0,
+            stream_priority_greatest: 0,
+        };
+        Ok((props.sm_info, meta))
+    }
+
     /// Queries whether `dev_a` can directly access peer memory on `dev_b` via NVLink/PCIe P2P.
     pub fn can_access_peer(&self, dev_a: i32, dev_b: i32) -> Result<bool> {
         if dev_a < 0 || dev_b < 0 {
@@ -462,12 +501,17 @@ pub(super) fn query_wq_template(
     Some(wq)
 }
 
-pub(super) fn query_meta_on_ctx(
+struct DevicePropsProbe {
+    sm_info: DeviceSmInfo,
+    pci_bus_id: String,
+    split_res: Option<CuDevResource>,
+}
+
+fn query_device_props(
     driver: &CudaDriver,
     device_index: i32,
     cu_device: CuDevice,
-    ctx: CuContext,
-) -> Result<(DeviceSmInfo, CudaDeviceMeta)> {
+) -> Result<DevicePropsProbe> {
     let mut name_buf = [0u8; 256];
     // SAFETY: `name_buf` is a writable stack buffer.
     driver.check(
@@ -508,14 +552,6 @@ pub(super) fn query_meta_on_ctx(
     let cc_major = get_attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
     let cc_minor = get_attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
 
-    let mut prio_least: c_int = 0;
-    let mut prio_greatest: c_int = 0;
-    // SAFETY: `prio_least` and `prio_greatest` are valid stack integers.
-    driver.check(
-        unsafe { (driver.syms.ctx_get_stream_priority_range)(&mut prio_least, &mut prio_greatest) },
-        "cuCtxGetStreamPriorityRange",
-    )?;
-
     let mut pci_buf = [0u8; 64];
     // SAFETY: `pci_buf` is a writable stack buffer.
     let rc_pci = unsafe {
@@ -538,8 +574,7 @@ pub(super) fn query_meta_on_ctx(
     let mut total_sms = attr_sms;
     let mut min_partition = 0i32;
     let mut cosched_align = 0i32;
-    let mut supports_green_ctx = false;
-    let mut supports_balanced_wq = false;
+    let mut split_res: Option<CuDevResource> = None;
 
     if let Some(gc) = &driver.syms.green_ctx {
         let mut full_sm = CuDevResource::default();
@@ -595,48 +630,7 @@ pub(super) fn query_meta_on_ctx(
                     && b_res.type_ == CU_DEV_RESOURCE_TYPE_SM
                     && b_res.as_sm().sm_count > 0
                 {
-                    let mut desc_sm: CuDevResourceDesc = std::ptr::null_mut();
-                    let mut probe_gctx: CuGreenCtx = std::ptr::null_mut();
-                    // SAFETY: Empirically verify `cuGreenCtxCreate` succeeds on this GPU/driver.
-                    unsafe {
-                        if (gc.resource_generate_desc)(&mut desc_sm, &mut u_res, 1) == CUDA_SUCCESS
-                            && (gc.green_ctx_create)(
-                                &mut probe_gctx,
-                                desc_sm,
-                                cu_device,
-                                CU_GREEN_CTX_DEFAULT_STREAM,
-                            ) == CUDA_SUCCESS
-                        {
-                            supports_green_ctx = true;
-                            let _ = (gc.green_ctx_destroy)(probe_gctx);
-                        }
-                    }
-
-                    if supports_green_ctx {
-                        if let Some(wq_res) = query_wq_template(driver, gc, cu_device, ctx) {
-                            let mut pair_res = [u_res, wq_res];
-                            let mut desc_wq: CuDevResourceDesc = std::ptr::null_mut();
-                            let mut probe_wq: CuGreenCtx = std::ptr::null_mut();
-                            // SAFETY: Empirically probe balanced workqueue Green Context creation.
-                            unsafe {
-                                if (gc.resource_generate_desc)(
-                                    &mut desc_wq,
-                                    pair_res.as_mut_ptr(),
-                                    2,
-                                ) == CUDA_SUCCESS
-                                    && (gc.green_ctx_create)(
-                                        &mut probe_wq,
-                                        desc_wq,
-                                        cu_device,
-                                        CU_GREEN_CTX_DEFAULT_STREAM,
-                                    ) == CUDA_SUCCESS
-                                {
-                                    supports_balanced_wq = true;
-                                    let _ = (gc.green_ctx_destroy)(probe_wq);
-                                }
-                            }
-                        }
-                    }
+                    split_res = Some(u_res);
                 }
             }
         } else if r_sm != CUDA_ERROR_NOT_SUPPORTED && r_sm != CUDA_ERROR_INVALID_VALUE {
@@ -655,15 +649,83 @@ pub(super) fn query_meta_on_ctx(
         total_memory_mb: (total_mem_bytes as f64) / (1024.0 * 1024.0),
     };
 
+    Ok(DevicePropsProbe {
+        sm_info,
+        pci_bus_id,
+        split_res,
+    })
+}
+
+pub(super) fn query_meta_on_ctx(
+    driver: &CudaDriver,
+    device_index: i32,
+    cu_device: CuDevice,
+    ctx: CuContext,
+) -> Result<(DeviceSmInfo, CudaDeviceMeta)> {
+    let props = query_device_props(driver, device_index, cu_device)?;
+
+    let mut prio_least: c_int = 0;
+    let mut prio_greatest: c_int = 0;
+    // SAFETY: `prio_least` and `prio_greatest` are valid stack integers.
+    driver.check(
+        unsafe { (driver.syms.ctx_get_stream_priority_range)(&mut prio_least, &mut prio_greatest) },
+        "cuCtxGetStreamPriorityRange",
+    )?;
+
+    let mut supports_green_ctx = false;
+    let mut supports_balanced_wq = false;
+
+    if let (Some(gc), Some(mut u_res)) = (&driver.syms.green_ctx, props.split_res) {
+        let mut desc_sm: CuDevResourceDesc = std::ptr::null_mut();
+        let mut probe_gctx: CuGreenCtx = std::ptr::null_mut();
+        // SAFETY: Empirically verify `cuGreenCtxCreate` succeeds on this GPU/driver.
+        unsafe {
+            if (gc.resource_generate_desc)(&mut desc_sm, &mut u_res, 1) == CUDA_SUCCESS
+                && (gc.green_ctx_create)(
+                    &mut probe_gctx,
+                    desc_sm,
+                    cu_device,
+                    CU_GREEN_CTX_DEFAULT_STREAM,
+                ) == CUDA_SUCCESS
+            {
+                supports_green_ctx = true;
+                let _ = (gc.green_ctx_destroy)(probe_gctx);
+            }
+        }
+
+        if supports_green_ctx {
+            if let Some(wq_res) = query_wq_template(driver, gc, cu_device, ctx) {
+                let mut pair_res = [u_res, wq_res];
+                let mut desc_wq: CuDevResourceDesc = std::ptr::null_mut();
+                let mut probe_wq: CuGreenCtx = std::ptr::null_mut();
+                // SAFETY: Empirically probe balanced workqueue Green Context creation.
+                unsafe {
+                    if (gc.resource_generate_desc)(&mut desc_wq, pair_res.as_mut_ptr(), 2)
+                        == CUDA_SUCCESS
+                        && (gc.green_ctx_create)(
+                            &mut probe_wq,
+                            desc_wq,
+                            cu_device,
+                            CU_GREEN_CTX_DEFAULT_STREAM,
+                        ) == CUDA_SUCCESS
+                    {
+                        supports_balanced_wq = true;
+                        let _ = (gc.green_ctx_destroy)(probe_wq);
+                    }
+                }
+            }
+        }
+    }
+
     let meta = CudaDeviceMeta {
         device_index,
-        sm_info: sm_info.clone(),
-        pci_bus_id,
+        sm_info: props.sm_info.clone(),
+        pci_bus_id: props.pci_bus_id,
         supports_green_ctx,
         supports_balanced_wq,
         stream_priority_least: prio_least,
         stream_priority_greatest: prio_greatest,
     };
 
-    Ok((sm_info, meta))
+    Ok((props.sm_info, meta))
 }

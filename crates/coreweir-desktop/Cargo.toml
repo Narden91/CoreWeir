@@ -1,0 +1,35 @@
+[package]
+name = "coreweir-desktop"
+version = "0.4.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Cross-platform low-RSS CPU-rendered desktop GPU & SM optimizer for CoreWeir"
+readme = "../../README.md"
+repository = "https://github.com/coreweir/coreweir"
+keywords = ["gpu", "cuda", "scheduler", "desktop", "telemetry"]
+categories = ["hardware-support", "gui", "command-line-utilities"]
+
+[features]
+default = ["cli", "gui", "driver", "nvml"]
+cli = ["dep:clap", "coreweir/cli"]
+gui = ["dep:winit", "dep:softbuffer"]
+driver = ["coreweir/driver"]
+nvml = ["coreweir/nvml"]
+cuda = ["driver", "coreweir/cuda"]
+live-gpu-tests = ["coreweir/live-gpu-tests"]
+full = ["cli", "gui", "driver", "nvml", "cuda", "live-gpu-tests", "coreweir/full"]
+
+[dependencies]
+coreweir = { path = "../..", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd", "png-format"] }
+ab_glyph = "0.2"
+clap = { version = "4.6", features = ["derive"], optional = true }
+winit = { version = "0.30", optional = true }
+softbuffer = { version = "0.4", optional = true }
+
+[[bin]]
+name = "coreweir_desktop"
+path = "src/bin/coreweir_desktop.rs"
+required-features = ["cli"]
