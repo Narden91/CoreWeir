@@ -5,13 +5,13 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use crate::error::{CoreWeirError, Result};
-use crate::silicon::CudaPod;
+use crate::types::CudaPod;
 
 use super::abi::{
     CuDevicePtr, CuEvent, CuGraphExec, CuGreenCtx, CuResult, CuStream, CUDA_ERROR_NOT_READY,
     CUDA_SUCCESS,
 };
-use super::loader::{format_cu_err, DriverContextInner, NotSync};
+use super::loader::{format_cu_err, DriverContextInner, NotSync, ScopedContextGuard};
 
 /// Converts an opaque driver handle pointer to `u64` without truncation on 64-bit targets.
 #[inline]
@@ -133,8 +133,8 @@ impl DriverStream {
         if h.is_null() {
             return Ok(());
         }
-        // SAFETY: Bind owning CUDA context before synchronizing and destroying stream once.
-        let r_ctx = unsafe { (self.inner.driver.syms.ctx_set_current)(self.inner.ctx) };
+        // SAFETY: Temporarily bind owning CUDA context (restoring prior thread context on drop).
+        let (_ctx_guard, r_ctx) = ScopedContextGuard::enter(&self.inner);
         let r_sync = unsafe { (self.inner.driver.syms.stream_synchronize)(h) };
         let r_dest = unsafe { (self.inner.driver.syms.stream_destroy)(h) };
         self.inner.driver.check(r_ctx, "cuCtxSetCurrent")?;
@@ -242,9 +242,9 @@ impl Drop for DriverEvent {
     fn drop(&mut self) {
         let h = std::mem::replace(&mut self.handle, std::ptr::null_mut());
         if !h.is_null() {
-            // SAFETY: Bind owning context and destroy event once on drop.
+            let (_ctx_guard, _) = ScopedContextGuard::enter(&self.inner);
+            // SAFETY: Owning context bound by guard; destroy event once on drop.
             unsafe {
-                let _ = (self.inner.driver.syms.ctx_set_current)(self.inner.ctx);
                 let _ = (self.inner.driver.syms.event_destroy)(h);
             }
         }
@@ -267,9 +267,9 @@ impl Drop for DriverBufferAlloc {
     fn drop(&mut self) {
         let ptr = std::mem::replace(&mut self.ptr, 0);
         if ptr != 0 {
-            // SAFETY: Bind context and free device pointer once when no buffer or captured graph retains it.
+            let (_ctx_guard, _) = ScopedContextGuard::enter(&self.inner);
+            // SAFETY: Owning context bound by guard; free pointer once when final Arc drops.
             unsafe {
-                let _ = (self.inner.driver.syms.ctx_set_current)(self.inner.ctx);
                 let _ = (self.inner.driver.syms.mem_free)(ptr);
             }
         }
@@ -521,12 +521,10 @@ impl DriverGreenSplit {
             }
         };
 
-        // SAFETY: Bind owning context and synchronize before destroying streams & Green Contexts.
+        // SAFETY: Temporarily bind owning context (restoring prior context on drop).
+        let (_ctx_guard, r_ctx) = ScopedContextGuard::enter(&self.inner);
+        record(r_ctx, "cuCtxSetCurrent");
         unsafe {
-            record(
-                (self.inner.driver.syms.ctx_set_current)(self.inner.ctx),
-                "cuCtxSetCurrent",
-            );
             if !s_u.is_null() {
                 record(
                     (self.inner.driver.syms.stream_synchronize)(s_u),
@@ -674,12 +672,10 @@ impl DriverGreenNwaySplit {
             }
         };
 
-        // SAFETY: Bind owning context and synchronize all partition streams before destroying streams & Green Contexts.
+        // SAFETY: Temporarily bind owning context (restoring prior context on drop).
+        let (_ctx_guard, r_ctx) = ScopedContextGuard::enter(&self.inner);
+        record(r_ctx, "cuCtxSetCurrent");
         unsafe {
-            record(
-                (self.inner.driver.syms.ctx_set_current)(self.inner.ctx),
-                "cuCtxSetCurrent",
-            );
             for &raw_s in &streams {
                 if raw_s != 0 {
                     let s = u64_to_cu_stream_unchecked(raw_s);
@@ -810,10 +806,8 @@ impl DriverGraphExec {
                 code: -5,
                 message: "Driver does not export CUDA Graph API symbols".to_string(),
             })?;
-        // SAFETY: Bind owning context and destroy `CUgraphExec` before releasing captured buffer allocations.
-        unsafe {
-            let _ = (self.inner.driver.syms.ctx_set_current)(self.inner.ctx);
-        }
+        // SAFETY: Temporarily bind owning context (restoring prior context on drop) before destroying graph.
+        let (_ctx_guard, _) = ScopedContextGuard::enter(&self.inner);
         let res = self.inner.driver.check(
             unsafe { (g.graph_exec_destroy)(handle) },
             "cuGraphExecDestroy",

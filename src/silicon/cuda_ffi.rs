@@ -274,6 +274,10 @@ pub fn set_device(device_index: i32) -> Result<()> {
     check_cw(unsafe { cw_set_device(device_index) })
 }
 
+/// No-op under static `--features cuda` (CUDA Runtime owns the primary context lifecycle);
+/// provided for API parity with the zero-`nvcc` `driver` backend.
+pub fn release_thread_driver_contexts() {}
+
 /// Queries the supported `(least_priority, greatest_priority)` stream priority bounds on `device_index`.
 ///
 /// Note: CUDA defines numerically smaller values as higher scheduling priority (e.g. `(0, -5)`).
@@ -467,10 +471,19 @@ struct CudaBufferAlloc {
 impl Drop for CudaBufferAlloc {
     fn drop(&mut self) {
         if self.ptr != 0 {
-            // SAFETY: Selects owning device and frees device pointer once when no buffer or captured graph retains it.
+            // SAFETY: Temporarily select owning device (restoring prior device on multi-GPU threads)
+            // and free device pointer once when no buffer or captured graph retains it.
             unsafe {
-                let _ = cw_set_device(self.device_index);
+                let mut prev_dev = -1i32;
+                let had_prev = cw_current_device(&mut prev_dev) == 0;
+                let switched = !had_prev || prev_dev != self.device_index;
+                if switched {
+                    let _ = cw_set_device(self.device_index);
+                }
                 let _ = cw_free(self.ptr);
+                if had_prev && switched {
+                    let _ = cw_set_device(prev_dev);
+                }
             }
             self.ptr = 0;
         }
@@ -720,11 +733,22 @@ impl CudaGraphExec {
         }
         self.closed = true;
         let handle = std::mem::replace(&mut self.handle, 0);
-        // SAFETY: Selects owning device and destroys `CUgraphExec` before freeing captured buffers.
-        unsafe {
-            let _ = cw_set_device(self.device_index);
+        // SAFETY: Temporarily select owning device (restoring prior device on multi-GPU threads)
+        // before destroying `CUgraphExec` and freeing retained buffers.
+        let mut prev_dev = -1i32;
+        let had_prev = unsafe { cw_current_device(&mut prev_dev) == 0 };
+        let switched = !had_prev || prev_dev != self.device_index;
+        if switched {
+            unsafe {
+                let _ = cw_set_device(self.device_index);
+            }
         }
         let res = check_cw(unsafe { cw_graph_exec_destroy(handle) });
+        if had_prev && switched {
+            unsafe {
+                let _ = cw_set_device(prev_dev);
+            }
+        }
         self.retained_buffers.clear();
         res
     }

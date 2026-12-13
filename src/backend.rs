@@ -10,99 +10,11 @@
 //!    for GPUs/drivers without Green Context support (honestly reports
 //!    `is_hardware_isolated() == false`).
 
-use serde::{Deserialize, Serialize};
-
 use crate::error::Result;
-
-/// Physical GPU hardware vendor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum GpuVendor {
-    /// NVIDIA GPU (CUDA / NVML).
-    Nvidia,
-    /// AMD GPU (ROCm / AMDGPU sysfs).
-    Amd,
-    /// Apple Silicon GPU (Metal).
-    Apple,
-    /// Intel GPU (Level Zero / SYCL).
-    Intel,
-    /// Unidentified GPU vendor.
-    Unknown,
-}
-
-/// Hardware or logical execution-partitioning capability exposed by a device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PartitionCapability {
-    /// Hardware SM partitioning via CUDA Green Contexts (`CUgreenCtx`).
-    HardwareGreenContext,
-    /// Stream-priority queue scheduling without hard SM partitioning.
-    StreamPriority,
-    /// Software host-side dispatch gating.
-    SoftwareQueue,
-    /// No partitioning capability detected.
-    None,
-}
-
-/// Honest hardware capability descriptor for a single physical GPU device.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DeviceCapabilities {
-    /// Zero-based device ordinal within the active provider/backend.
-    pub device_index: u32,
-    /// Human-readable GPU product name.
-    pub name: String,
-    /// GPU hardware vendor.
-    pub vendor: GpuVendor,
-    /// Optional architecture / compute capability string (e.g. `"12.0"`).
-    pub compute_capability: Option<String>,
-    /// Total compute units (NVIDIA SMs, AMD CUs, etc.). `0` if unavailable.
-    pub total_compute_units: u32,
-    /// Minimum hardware compute-unit partition size (`0` if unsupported).
-    pub min_partition_size: u32,
-    /// Hardware compute-unit alignment granularity (`0` if unsupported).
-    pub partition_alignment: u32,
-    /// Shared L2 cache capacity in bytes (`0` if unavailable).
-    pub l2_cache_bytes: u64,
-    /// Total device VRAM capacity in bytes (`0` if unavailable).
-    pub total_memory_bytes: u64,
-    /// PCI bus address string if discoverable (e.g. `"00000000:01:00.0"`).
-    pub pci_bus_id: Option<String>,
-    /// Strongest partitioning capability verified on this device.
-    pub partition_capability: PartitionCapability,
-    /// `true` iff hardware balanced workqueue isolation is supported.
-    pub supports_balanced_wq: bool,
-    /// `true` iff dynamic power limit capping is supported.
-    pub supports_power_cap: bool,
-    /// `true` iff a cumulative hardware energy counter is readable.
-    pub supports_hw_energy: bool,
-    /// Supported `(min_w, max_w)` power management limit bounds in Watts (`None` if unsupported).
-    #[serde(default)]
-    pub power_bounds_w: Option<(f64, f64)>,
-    /// VBIOS default power management limit in Watts (`None` if unsupported).
-    #[serde(default)]
-    pub power_default_limit_w: Option<f64>,
-}
-
-/// Single selectable partition state exposed by a [`GpuPartitionBackend`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PartitionProfile {
-    /// Zero-based index inside the backend's profile slice (`0` is unpartitioned).
-    pub index: usize,
-    /// Human-readable profile label (e.g. `"unpartitioned"`, `"green_16u_44b"`).
-    pub label: String,
-    /// Compute-unit allocation per workload class (`[urgent, background, ...]`).
-    pub compute_units_per_class: Vec<u32>,
-    /// Compute units available to urgent latency-sensitive work.
-    pub urgent_units: u32,
-    /// Compute units available to background throughput work.
-    pub background_units: u32,
-    /// `true` when partitioned / prioritized relative to the unpartitioned baseline.
-    pub is_partitioned: bool,
-    /// Isolation mechanism backing this profile.
-    pub capability: PartitionCapability,
-    /// Opaque raw urgent stream handle (`0` when not bound to a CUDA stream).
-    pub urgent_stream: u64,
-    /// Opaque raw background stream handle (`0` when not bound to a CUDA stream).
-    pub background_stream: u64,
-}
+pub use crate::types::{
+    default_stream_priority_profiles, DeviceCapabilities, GpuVendor, PartitionCapability,
+    PartitionProfile,
+};
 
 /// Portable control-plane interface for switching GPU execution partitions.
 pub trait GpuPartitionBackend: Send {
@@ -385,58 +297,11 @@ mod cuda_backends {
                 PartitionCapability::StreamPriority,
                 telemetry,
             );
-            let total = caps.total_compute_units.max(1);
-
-            let u25 = (total / 4).max(1).min(total);
-            let u50 = (total / 2).max(1).min(total);
-            let u75 = ((total * 3) / 4).max(1).min(total);
-
-            let profiles = vec![
-                PartitionProfile {
-                    index: 0,
-                    label: "unpartitioned".to_string(),
-                    compute_units_per_class: vec![total, total],
-                    urgent_units: total,
-                    background_units: total,
-                    is_partitioned: false,
-                    capability: PartitionCapability::StreamPriority,
-                    urgent_stream: unpart_urgent.raw(),
-                    background_stream: unpart_bg.raw(),
-                },
-                PartitionProfile {
-                    index: 1,
-                    label: "prio_25pct".to_string(),
-                    compute_units_per_class: vec![u25, total.saturating_sub(u25).max(1)],
-                    urgent_units: u25,
-                    background_units: total.saturating_sub(u25).max(1),
-                    is_partitioned: true,
-                    capability: PartitionCapability::StreamPriority,
-                    urgent_stream: prio_urgent.raw(),
-                    background_stream: prio_bg.raw(),
-                },
-                PartitionProfile {
-                    index: 2,
-                    label: "prio_50pct".to_string(),
-                    compute_units_per_class: vec![u50, total.saturating_sub(u50).max(1)],
-                    urgent_units: u50,
-                    background_units: total.saturating_sub(u50).max(1),
-                    is_partitioned: true,
-                    capability: PartitionCapability::StreamPriority,
-                    urgent_stream: prio_urgent.raw(),
-                    background_stream: prio_bg.raw(),
-                },
-                PartitionProfile {
-                    index: 3,
-                    label: "prio_75pct".to_string(),
-                    compute_units_per_class: vec![u75, total.saturating_sub(u75).max(1)],
-                    urgent_units: u75,
-                    background_units: total.saturating_sub(u75).max(1),
-                    is_partitioned: true,
-                    capability: PartitionCapability::StreamPriority,
-                    urgent_stream: prio_urgent.raw(),
-                    background_stream: prio_bg.raw(),
-                },
-            ];
+            let profiles = default_stream_priority_profiles(
+                caps.total_compute_units,
+                (unpart_urgent.raw(), unpart_bg.raw()),
+                (prio_urgent.raw(), prio_bg.raw()),
+            );
 
             Ok(Self {
                 _unpart_urgent: unpart_urgent,
@@ -486,12 +351,15 @@ mod cuda_backends {
             }
             let t0 = Instant::now();
             if index != self.active_idx {
-                if self.active_idx == 0 {
-                    self._unpart_urgent.synchronize()?;
-                    self._unpart_bg.synchronize()?;
-                } else {
-                    self._prio_urgent.synchronize()?;
-                    self._prio_bg.synchronize()?;
+                let switching_stream_pair = (self.active_idx == 0) != (index == 0);
+                if switching_stream_pair {
+                    if self.active_idx == 0 {
+                        self._unpart_urgent.synchronize()?;
+                        self._unpart_bg.synchronize()?;
+                    } else {
+                        self._prio_urgent.synchronize()?;
+                        self._prio_bg.synchronize()?;
+                    }
                 }
                 self.active_idx = index;
             }

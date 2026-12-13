@@ -267,7 +267,24 @@ CW_EXPORT int32_t cw_set_device(int32_t device_index) {
     if (device_index < 0) {
         return CW_ERR_INVALID_ARG;
     }
-    return wrap_runtime(cudaSetDevice(device_index));
+    int prev_dev = -1;
+    const cudaError_t prev_err = cudaGetDevice(&prev_dev);
+    const cudaError_t rt_set = cudaSetDevice(device_index);
+    if (rt_set != cudaSuccess) {
+        return wrap_runtime(rt_set);
+    }
+    // Materialize/push the primary CUcontext on fresh threads or device switches so raw
+    // CUDA Driver calls (`cuGraph*`, `cuStreamSetAttribute`, `cuGreenCtx*`) never hit
+    // `CUDA_ERROR_INVALID_CONTEXT`.
+    CUcontext cur = nullptr;
+    if (prev_err != cudaSuccess || prev_dev != device_index ||
+        cuCtxGetCurrent(&cur) != CUDA_SUCCESS || cur == nullptr) {
+        const cudaError_t rt_ctx = cudaFree(nullptr);
+        if (rt_ctx != cudaSuccess) {
+            return wrap_runtime(rt_ctx);
+        }
+    }
+    return CW_OK;
 }
 
 CW_EXPORT int32_t cw_current_device(int32_t* out_device_index) {
@@ -1803,7 +1820,12 @@ CW_EXPORT int32_t cw_cublas_destroy(uint64_t handle, uint64_t workspace) {
 
     if (handle != 0) {
         CwCublasContext* ctx = reinterpret_cast<CwCublasContext*>(handle);
-        (void)cudaSetDevice(ctx->device_index);
+        int prev_dev = -1;
+        const bool had_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+        const bool switched_dev = (!had_prev || prev_dev != ctx->device_index);
+        if (switched_dev) {
+            (void)cudaSetDevice(ctx->device_index);
+        }
         if (ctx->handle != nullptr) {
             const cublasStatus_t st = cublasDestroy(ctx->handle);
             if (st != CUBLAS_STATUS_SUCCESS) {
@@ -1818,6 +1840,9 @@ CW_EXPORT int32_t cw_cublas_destroy(uint64_t handle, uint64_t workspace) {
             }
         }
         delete ctx;
+        if (had_prev && switched_dev) {
+            (void)cudaSetDevice(prev_dev);
+        }
     }
 
     if (workspace != 0 && reinterpret_cast<void*>(workspace) != freed_ws) {
@@ -1856,14 +1881,14 @@ CW_EXPORT int32_t cw_cublas_gemm_f16(
         return wrap_runtime(dev_err);
     }
 
+    // Unconditionally bind stream + workspace to avoid ABA stream-pointer reuse
+    // and partial-failure workspace desync (cublasSetStream resets workspace).
     const cublasStatus_t st_stream =
         cublasSetStream(ctx->handle, reinterpret_cast<cudaStream_t>(stream));
     if (st_stream != CUBLAS_STATUS_SUCCESS) {
         return wrap_cublas(st_stream);
     }
 
-    // Re-bind the pre-allocated workspace because cublasSetStream() resets the
-    // handle workspace back to cuBLAS's default internal pool.
     if (ctx->workspace != nullptr && ctx->workspace_bytes > 0) {
         const cublasStatus_t st_ws =
             cublasSetWorkspace(ctx->handle, ctx->workspace, ctx->workspace_bytes);

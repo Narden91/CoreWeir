@@ -12,6 +12,8 @@ The current scheduler defers training when its queue is full. On the RTX 5080 La
 
 ## 1. Predict usable GPU gaps
 
+**Status:** Implemented in `python/dual_workload_demo.py` (`GapPredictor`, `--scheduler gap-predict`, `--arrival-trace {closed-loop,periodic,bursty}`, `--arrival-period-ms`, with separate host arrival and CUDA-event background duration clocks, adaptive miss backoff, and in-window vs. tail training reporting). Directions #2 and #3 remain open research.
+
 **Hypothesis.** When foreground arrivals have predictable gaps, CoreWeir can complete more training during service than the current queue policy while meeting the foreground latency limit.
 
 The existing scheduler responds when a queue slot is full. A gap predictor makes the decision earlier. It estimates when the foreground next needs the GPU and how long a candidate background unit could occupy resources. Use application timestamps for arrivals and CUDA events for GPU completion. Keep the two clocks separate when computing elapsed times.

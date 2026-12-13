@@ -1,83 +1,9 @@
-//! Pure-Rust POD markers, hardware SM geometry metadata, and deterministic split safety checks.
+//! Deterministic pre-partition silicon safety checks.
 
 use serde::{Deserialize, Serialize};
 
 use crate::nvml::GpuSnapshot;
-
-/// Maximum disjoint hardware Green Context SM partitions supported by `cw_create_green_n_split`.
-pub const MAX_GREEN_PARTITIONS: usize = 8;
-
-mod pod_sealed {
-    pub trait Sealed {}
-}
-
-/// Sealed marker trait for plain-old-data (`Copy`, zero-padding, all-bit-patterns-valid)
-/// numeric element types safe for raw host-device `cudaMemcpy` transfers.
-///
-/// Prevents writing arbitrary GPU bytes into `bool`, `char`, enums, `NonZero*`, or references
-/// in safe Rust.
-///
-/// # Safety
-/// Implementing types must be `Copy + 'static`, contain no padding or interior mutability,
-/// and accept every bit pattern of `size_of::<Self>()` bytes as a valid initialized value.
-pub unsafe trait CudaPod: Copy + 'static + pod_sealed::Sealed {}
-
-macro_rules! impl_cuda_pod {
-    ($($t:ty),* $(,)?) => {
-        $(
-            impl pod_sealed::Sealed for $t {}
-            // SAFETY: Primitive numeric type with no padding where every bit pattern is valid.
-            unsafe impl CudaPod for $t {}
-        )*
-    };
-}
-
-impl_cuda_pod!(u8, i8, u16, i16, u32, i32, u64, i64, usize, isize, f32, f64);
-
-impl<T: CudaPod, const N: usize> pod_sealed::Sealed for [T; N] {}
-// SAFETY: `[T; N]` has layout identical to `N` contiguous `T` values with zero padding.
-unsafe impl<T: CudaPod, const N: usize> CudaPod for [T; N] {}
-
-/// Hardware SM partitioning capabilities and memory topology for a CUDA device.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DeviceSmInfo {
-    /// CUDA device ordinal.
-    pub device_index: i32,
-    /// Device name reported by the CUDA runtime.
-    pub device_name: String,
-    /// Compute capability string (e.g. `"12.0"`).
-    pub compute_capability: String,
-    /// Total streaming multiprocessors on the device.
-    pub total_sms: i32,
-    /// Minimum SM partition size enforced by the driver (`0` when Green Contexts are unsupported).
-    pub min_partition_size: i32,
-    /// Co-scheduled SM alignment granularity (`0` when Green Contexts are unsupported).
-    pub coscheduled_alignment: i32,
-    /// Shared L2 cache capacity in MiB.
-    pub l2_cache_mb: f64,
-    /// Total GDDR7/HBM device memory in MiB.
-    pub total_memory_mb: f64,
-}
-
-/// Extended CUDA device capability metadata including Green Context, workqueue,
-/// stream-priority range, and PCI topology.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CudaDeviceMeta {
-    /// CUDA device ordinal.
-    pub device_index: i32,
-    /// Hardware SM partitioning geometry and cache/memory sizes.
-    pub sm_info: DeviceSmInfo,
-    /// PCI domain:bus:device.function identifier (empty on non-PCI/SoC platforms).
-    pub pci_bus_id: String,
-    /// `true` iff hardware `CUgreenCtx` SM partitioning is empirically supported.
-    pub supports_green_ctx: bool,
-    /// `true` iff `CU_WORKQUEUE_SCOPE_GREEN_CTX_BALANCED` is empirically supported.
-    pub supports_balanced_wq: bool,
-    /// Numerically largest value (lowest scheduling priority) for CUDA stream priority.
-    pub stream_priority_least: i32,
-    /// Numerically smallest value (highest scheduling priority) for CUDA stream priority.
-    pub stream_priority_greatest: i32,
-}
+pub use crate::types::{CudaDeviceMeta, CudaPod, DeviceSmInfo, MAX_GREEN_PARTITIONS};
 
 /// Result of deterministic pre-partition safety validation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

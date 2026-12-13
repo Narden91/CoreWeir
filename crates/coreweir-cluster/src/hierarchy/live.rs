@@ -188,8 +188,7 @@ mod live_impl {
     use coreweir::os_telemetry::{probe_loopback_fabric, OsTelemetryProvider};
     use coreweir::roofline::RooflineConfig;
     use coreweir::silicon::{
-        device_count, CudaBuffer, CudaEvent, CudaStream, GreenContextNwaySplit, SiliconController,
-        StreamRef,
+        device_count, CudaBuffer, CudaEvent, CudaStream, SiliconController, StreamRef,
     };
     use coreweir::telemetry::{discover_telemetry, GenericPowerSampler, TelemetryProvider};
 
@@ -449,7 +448,7 @@ mod live_impl {
     struct WindowStreams<'a> {
         urgent: StreamRef<'a>,
         bg: StreamRef<'a>,
-        extra_workers: &'a [StreamRef<'a>],
+        extra_bg_workers: usize,
     }
 
     fn run_gpu_window(
@@ -461,7 +460,20 @@ mod live_impl {
         window_s: f64,
     ) -> Result<(Vec<f64>, u64, f64, f64, f64)> {
         ctrl.bind_device()?;
-        bufs.ensure_extra_worker_buffers(ctrl, streams.extra_workers.len())?;
+        bufs.ensure_extra_worker_buffers(ctrl, streams.extra_bg_workers)?;
+
+        // Allocate events BEFORE opening the power sampler so fresh worker threads initialize
+        // thread-local CUDA Driver contexts outside the timed energy measurement window.
+        let ev_s = CudaEvent::new(true)?;
+        let ev_e = CudaEvent::new(true)?;
+        // Cap in-flight background launches per stream so work stays bounded inside `target_dur`.
+        let bg_events = [CudaEvent::new(false)?, CudaEvent::new(false)?];
+        let mut bg_in_flight = [false, false];
+        let mut extra_events = Vec::with_capacity(streams.extra_bg_workers);
+        for _ in 0..streams.extra_bg_workers {
+            extra_events.push(CudaEvent::new(false)?);
+        }
+        let mut extra_in_flight = vec![false; streams.extra_bg_workers];
 
         // Warmup 2 urgent + 1 bg launch before opening sampler window.
         for _ in 0..2 {
@@ -491,16 +503,6 @@ mod live_impl {
             25,
         )?;
 
-        let ev_s = CudaEvent::new(true)?;
-        let ev_e = CudaEvent::new(true)?;
-        // Cap in-flight background launches per stream so work stays bounded inside `target_dur`.
-        let bg_events = [CudaEvent::new(false)?, CudaEvent::new(false)?];
-        let mut bg_in_flight = [false, false];
-        let mut extra_events = Vec::with_capacity(streams.extra_workers.len());
-        for _ in streams.extra_workers {
-            extra_events.push(CudaEvent::new(false)?);
-        }
-        let mut extra_in_flight = vec![false; streams.extra_workers.len()];
         let target_dur = Duration::from_secs_f64(window_s);
         let t_start = Instant::now();
 
@@ -526,20 +528,20 @@ mod live_impl {
                 }
             }
 
-            if !streams.extra_workers.is_empty() {
-                let w_idx = step_idx % streams.extra_workers.len();
-                let ws = streams.extra_workers[w_idx];
+            if streams.extra_bg_workers > 0 {
+                let w_idx = step_idx % streams.extra_bg_workers;
                 let ready = !extra_in_flight[w_idx] || extra_events[w_idx].query()?;
                 if ready {
-                    // Each extra worker writes to its own dedicated buffer (no cross-stream write-write race).
+                    // Launch extra worker background FMA on the arm's own `streams.bg` so
+                    // partitioned arms never bleed background work onto urgent Green Context SMs.
                     ctrl.launch_fma_compute(
-                        ws,
+                        streams.bg,
                         &mut bufs.extra_bg_fma[w_idx],
                         bufs.bg_fma_n,
                         160,
                         (bufs.bg_fma_blocks / 2).max(8),
                     )?;
-                    extra_events[w_idx].record(ws)?;
+                    extra_events[w_idx].record(streams.bg)?;
                     extra_in_flight[w_idx] = true;
                     bg_launches += 1;
                 }
@@ -563,9 +565,6 @@ mod live_impl {
         // Drain ALL active streams before stopping power sampler so tail energy is captured.
         ctrl.stream_synchronize(streams.urgent)?;
         ctrl.stream_synchronize(streams.bg)?;
-        for &ws in streams.extra_workers {
-            ctrl.stream_synchronize(ws)?;
-        }
 
         let energy_win = sampler.stop()?;
         let urgent_ops = latencies_ms.len() as u64;
@@ -635,7 +634,7 @@ mod live_impl {
     fn run_arm_across_devices(
         devices: &mut [LiveGpuDevice],
         stream_pairs: &[(u64, u64)],
-        extra_streams_dev0: &[u64],
+        extra_bg_workers_dev0: usize,
         telemetry: &Arc<dyn TelemetryProvider>,
         window_s: f64,
     ) -> Result<Vec<ArmGpuOutput>> {
@@ -653,11 +652,6 @@ mod live_impl {
             let urgent = unsafe { StreamRef::from_raw_unchecked(u_raw) };
             // SAFETY: Streams live inside the active backend for the duration of this window.
             let bg = unsafe { StreamRef::from_raw_unchecked(bg_raw) };
-            let extra_refs: Vec<StreamRef<'_>> = extra_streams_dev0
-                .iter()
-                // SAFETY: Streams live inside `GreenContextNwaySplit` for the duration of this window.
-                .map(|&h| unsafe { StreamRef::from_raw_unchecked(h) })
-                .collect();
             let (latencies_ms, urgent_ops, bg_progress, energy_j, duration_s) = run_gpu_window(
                 &dev.ctrl,
                 telemetry,
@@ -665,7 +659,7 @@ mod live_impl {
                 WindowStreams {
                     urgent,
                     bg,
-                    extra_workers: &extra_refs,
+                    extra_bg_workers: extra_bg_workers_dev0,
                 },
                 &mut dev.bufs,
                 window_s,
@@ -696,7 +690,7 @@ mod live_impl {
                             WindowStreams {
                                 urgent,
                                 bg,
-                                extra_workers: &[],
+                                extra_bg_workers: 0,
                             },
                             &mut dev.bufs,
                             window_s,
@@ -737,7 +731,7 @@ mod live_impl {
     fn run_arm_and_aggregate(
         devices: &mut [LiveGpuDevice],
         backends: &[Box<dyn GpuPartitionBackend>],
-        extra_raw_dev0: &[u64],
+        extra_bg_workers_dev0: usize,
         telemetry: &Arc<dyn TelemetryProvider>,
         window_s: f64,
         base_sla_ms: f64,
@@ -752,7 +746,7 @@ mod live_impl {
         let outs = run_arm_across_devices(
             devices,
             &streams,
-            extra_raw_dev0,
+            extra_bg_workers_dev0,
             telemetry,
             window_s,
         )?;
@@ -926,7 +920,6 @@ mod live_impl {
             });
         }
 
-        let mut nway_split: Option<GreenContextNwaySplit> = None;
         let (n_workers, hardware_mode) = if multi_gpu {
             let nw = devices.len();
             (nw, format!("multi_gpu_{nw}_devices"))
@@ -939,7 +932,9 @@ mod live_impl {
                     meta0.sm_info.coscheduled_alignment,
                     cfg.workers,
                 ) {
-                    let split = devices[0].ctrl.create_nway_split(
+                    // Verify hardware N-way `%smid` disjointness once, then release the temporary
+                    // N-way split so it does not overlap with arm backends during timed windows.
+                    let mut split = devices[0].ctrl.create_nway_split(
                         &parts,
                         false,
                         meta0.supports_balanced_wq,
@@ -948,7 +943,8 @@ mod live_impl {
                     )?;
                     let verified_sets = devices[0].ctrl.probe_nway_sm_ids(&split, 16, 50_000)?;
                     let nw = verified_sets.len();
-                    nway_split = Some(split);
+                    let _ = split.close();
+                    drop(split);
                     (nw, format!("single_gpu_{nw}way_green_context"))
                 } else {
                     (1, "single_gpu_1way".to_string())
@@ -956,6 +952,11 @@ mod live_impl {
             } else {
                 (1, "single_gpu_1way".to_string())
             }
+        };
+        let extra_bg_workers_dev0 = if multi_gpu {
+            0
+        } else {
+            n_workers.saturating_sub(1)
         };
 
         let job_gpus = devices.len();
@@ -975,17 +976,12 @@ mod live_impl {
             }
         };
 
-        let mut backends_base = Vec::with_capacity(devices.len());
-        let mut backends_static = Vec::with_capacity(devices.len());
-        let mut backends_health = Vec::with_capacity(devices.len());
+        // Share one static-arm backend per GPU across Baseline, StaticSplit, and HealthOnly
+        // (switching profiles cleanly between arms) plus one dedicated backend inside NodeSupervisor.
+        let mut backends_static_arms = Vec::with_capacity(devices.len());
         let mut backends_cw = Vec::with_capacity(devices.len());
         for dev in &devices {
-            backends_base.push(backend_for_device(&dev.ctrl, &telemetry)?);
-            let mut b_st = backend_for_device(&dev.ctrl, &telemetry)?;
-            let last_idx = b_st.profiles().len().saturating_sub(1);
-            b_st.select_profile(last_idx)?;
-            backends_static.push(b_st);
-            backends_health.push(backend_for_device(&dev.ctrl, &telemetry)?);
+            backends_static_arms.push(backend_for_device(&dev.ctrl, &telemetry)?);
             backends_cw.push(backend_for_device(&dev.ctrl, &telemetry)?);
         }
 
@@ -1048,13 +1044,6 @@ mod live_impl {
                 (base_graph, dem)
             };
 
-            let extra_raw_dev0: Vec<u64> = match &nway_split {
-                Some(sp) => (1..sp.partition_count())
-                    .filter_map(|i| sp.stream(i))
-                    .collect(),
-                None => Vec::new(),
-            };
-
             let static_ctx = StaticArmContext {
                 os_host: &os_host,
                 risk_model: &risk_model,
@@ -1067,13 +1056,13 @@ mod live_impl {
             };
 
             // 1. Baseline arm (profile 0 unpartitioned + OSPF + First-Fit unverified)
-            for b in &mut backends_base {
+            for b in &mut backends_static_arms {
                 b.select_profile(0)?;
             }
             let b_agg = run_arm_and_aggregate(
                 &mut devices,
-                &backends_base,
-                &extra_raw_dev0,
+                &backends_static_arms,
+                extra_bg_workers_dev0,
                 &telemetry,
                 cfg.window_s,
                 base_sla_ms,
@@ -1089,10 +1078,14 @@ mod live_impl {
             )?);
 
             // 2. Static Split arm (widest SM split + OSPF + First-Fit unverified)
+            for b in &mut backends_static_arms {
+                let last_idx = b.profiles().len().saturating_sub(1);
+                b.select_profile(last_idx)?;
+            }
             let s_agg = run_arm_and_aggregate(
                 &mut devices,
-                &backends_static,
-                &extra_raw_dev0,
+                &backends_static_arms,
+                extra_bg_workers_dev0,
                 &telemetry,
                 cfg.window_s,
                 base_sla_ms,
@@ -1107,13 +1100,13 @@ mod live_impl {
             )?);
 
             // 3. Health-Only arm (unpartitioned L0 + L2 LP + SoH + SafetyTwin)
-            for b in &mut backends_health {
+            for b in &mut backends_static_arms {
                 b.select_profile(0)?;
             }
             let h_agg = run_arm_and_aggregate(
                 &mut devices,
-                &backends_health,
-                &extra_raw_dev0,
+                &backends_static_arms,
+                extra_bg_workers_dev0,
                 &telemetry,
                 cfg.window_s,
                 base_sla_ms,
@@ -1192,7 +1185,7 @@ mod live_impl {
                 let outs = run_arm_across_devices(
                     &mut devices,
                     &cw_streams,
-                    &extra_raw_dev0,
+                    extra_bg_workers_dev0,
                     &telemetry,
                     sub_s,
                 )?;
@@ -1347,10 +1340,6 @@ mod live_impl {
 
             last_os_host = os_host;
             last_loopback = loopback;
-        }
-
-        if let Some(mut sp) = nway_split {
-            let _ = sp.close();
         }
 
         let baseline = aggregate_live_rounds("static_first_fit_unpartitioned", &base_rounds);

@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use crate::error::{CoreWeirError, Result};
-use crate::silicon::{CudaDeviceMeta, DeviceSmInfo, MAX_GREEN_PARTITIONS};
+use crate::types::{CudaDeviceMeta, DeviceSmInfo, MAX_GREEN_PARTITIONS};
 
 use super::abi::{
     CuAccessPolicyWindow, CuContext, CuDevResource, CuDevResourceDesc, CuDevSmResourceGroupParams,
@@ -58,6 +58,12 @@ impl DriverContext {
             "cuDeviceGet",
         )?;
 
+        let mut prev_ctx: CuContext = std::ptr::null_mut();
+        // SAFETY: Record prior thread context so error paths restore it cleanly before releasing `ctx`.
+        unsafe {
+            let _ = (driver.syms.ctx_get_current)(&mut prev_ctx);
+        }
+
         let mut ctx: CuContext = std::ptr::null_mut();
         // SAFETY: `ctx` receives the retained primary context handle.
         driver.check(
@@ -65,25 +71,35 @@ impl DriverContext {
             "cuDevicePrimaryCtxRetain",
         )?;
 
+        let restore_on_err = if prev_ctx == ctx {
+            std::ptr::null_mut()
+        } else {
+            prev_ctx
+        };
+        let cleanup_on_err = |module: Option<super::abi::CuModule>| {
+            // SAFETY: Unload optional module, unbind/restore prior context, then release primary ctx.
+            unsafe {
+                if let Some(m) = module {
+                    let _ = (driver.syms.module_unload)(m);
+                }
+                let _ = (driver.syms.ctx_set_current)(restore_on_err);
+                let _ = (driver.syms.primary_ctx_release)(cu_device);
+            }
+        };
+
         if let Err(err) = driver.check(
             // SAFETY: Binds retained primary context to current thread.
             unsafe { (driver.syms.ctx_set_current)(ctx) },
             "cuCtxSetCurrent",
         ) {
-            // SAFETY: Release primary context if binding fails.
-            unsafe {
-                let _ = (driver.syms.primary_ctx_release)(cu_device);
-            }
+            cleanup_on_err(None);
             return Err(err);
         }
 
         let module = match load_embedded_module(&driver) {
             Ok(m) => m,
             Err(err) => {
-                // SAFETY: Release primary context if module loading fails.
-                unsafe {
-                    let _ = (driver.syms.primary_ctx_release)(cu_device);
-                }
+                cleanup_on_err(None);
                 return Err(err);
             }
         };
@@ -91,11 +107,7 @@ impl DriverContext {
         let kernels = match resolve_kernels(&driver, module) {
             Ok(k) => k,
             Err(err) => {
-                // SAFETY: Unload module and release context on resolution failure.
-                unsafe {
-                    let _ = (driver.syms.module_unload)(module);
-                    let _ = (driver.syms.primary_ctx_release)(cu_device);
-                }
+                cleanup_on_err(Some(module));
                 return Err(err);
             }
         };
@@ -103,11 +115,7 @@ impl DriverContext {
         let (sm_info, meta) = match query_meta_on_ctx(&driver, device_index, cu_device, ctx) {
             Ok(pair) => pair,
             Err(err) => {
-                // SAFETY: Clean up module and retained primary context on query failure.
-                unsafe {
-                    let _ = (driver.syms.module_unload)(module);
-                    let _ = (driver.syms.primary_ctx_release)(cu_device);
-                }
+                cleanup_on_err(Some(module));
                 return Err(err);
             }
         };
@@ -177,7 +185,8 @@ impl DriverContext {
 
     /// Synchronizes a specific stream handle.
     pub fn stream_synchronize(&self, stream: DriverStreamRef<'_>) -> Result<()> {
-        // SAFETY: `stream` borrows a live `CUstream`.
+        self.make_current()?;
+        // SAFETY: `stream` borrows a live `CUstream` under the bound owning context.
         self.inner.driver.check(
             unsafe { (self.inner.driver.syms.stream_synchronize)(stream.raw()) },
             "cuStreamSynchronize",
@@ -726,11 +735,36 @@ impl DriverContext {
             };
             if rc != CUDA_SUCCESS {
                 cleanup_rem_gctxs(gc, temp_rem_gctxs);
+                if matches!(
+                    rc,
+                    CUDA_ERROR_INVALID_VALUE | CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION
+                ) {
+                    return Err(CoreWeirError::Cuda {
+                        code: -3,
+                        message: format!(
+                            "cuDevSmResourceSplitByCount(nway) rejected partition {i} (req={req_i}, rc={rc})"
+                        ),
+                    });
+                }
                 return Err(format_cu_err(
                     &self.inner.driver.syms,
                     rc,
                     "cuDevSmResourceSplitByCount(nway)",
                 ));
+            }
+            if nb_groups < 1
+                || part_res[i].as_sm().sm_count < req_i
+                || next_rem.as_sm().sm_count == 0
+            {
+                cleanup_rem_gctxs(gc, temp_rem_gctxs);
+                return Err(CoreWeirError::Cuda {
+                    code: -3,
+                    message: format!(
+                        "Iterative N-way split partition {i} failed SM validation (groups={nb_groups}, got={}, req={req_i}, rem={})",
+                        part_res[i].as_sm().sm_count,
+                        next_rem.as_sm().sm_count
+                    ),
+                });
             }
             if i + 1 < k - 1 {
                 let get_gctx_res = match gc.green_ctx_get_dev_resource {
@@ -790,6 +824,17 @@ impl DriverContext {
             } else {
                 remaining = next_rem;
             }
+        }
+        let last_req = min_sms_per_partition[k - 1] as c_uint;
+        if remaining.type_ != CU_DEV_RESOURCE_TYPE_SM || remaining.as_sm().sm_count < last_req {
+            cleanup_rem_gctxs(gc, temp_rem_gctxs);
+            return Err(CoreWeirError::Cuda {
+                code: -3,
+                message: format!(
+                    "Final iterative N-way remainder has {} SMs < requested {last_req}",
+                    remaining.as_sm().sm_count
+                ),
+            });
         }
         part_res[k - 1] = remaining;
         Ok(())
@@ -1430,14 +1475,14 @@ impl DriverContext {
                 message: "Driver does not export cuStreamSetAttribute".to_string(),
             })?;
         self.make_current()?;
-        let attr_val = CuStreamAttrValue {
-            access_policy_window: CuAccessPolicyWindow {
-                base_ptr: base_void,
-                num_bytes: window_bytes,
-                hit_ratio,
-                hit_prop,
-                miss_prop,
-            },
+        // Zero-initialize all 64 bytes of `CUstreamAttrValue` (including tail padding `28..64`).
+        let mut attr_val = CuStreamAttrValue::default();
+        attr_val.access_policy_window = CuAccessPolicyWindow {
+            base_ptr: base_void,
+            num_bytes: window_bytes,
+            hit_ratio,
+            hit_prop,
+            miss_prop,
         };
         // SAFETY: `stream` is live and `attr_val` is a 64-byte `CUstreamAttrValue` union.
         self.inner.driver.check(

@@ -85,4 +85,5 @@ pub mod os_telemetry;
 pub mod roofline;
 pub mod silicon;
 pub mod telemetry;
+pub mod types;
 pub mod xray;

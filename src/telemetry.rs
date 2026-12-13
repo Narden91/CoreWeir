@@ -18,10 +18,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::backend::DeviceCapabilities;
-#[cfg(any(feature = "nvml", target_os = "linux", test))]
-use crate::backend::GpuVendor;
 use crate::error::{CoreWeirError, Result};
+use crate::types::DeviceCapabilities;
+#[cfg(any(feature = "nvml", target_os = "linux", test))]
+use crate::types::GpuVendor;
 #[cfg(all(feature = "nvml", any(feature = "cuda", feature = "driver")))]
 use crate::_internal::pci::normalize_pci_bus_id;
 use crate::nvml::{
@@ -92,7 +92,7 @@ impl NvmlTelemetryProvider {
         }
 
         #[cfg(feature = "cuda")]
-        let cuda_by_pci: std::collections::HashMap<String, crate::silicon::CudaDeviceMeta> = {
+        let cuda_by_pci: std::collections::HashMap<String, crate::types::CudaDeviceMeta> = {
             let mut map = std::collections::HashMap::new();
             if let Ok(cuda_count) = crate::silicon::device_count() {
                 for cuda_idx in 0..cuda_count {
@@ -107,7 +107,7 @@ impl NvmlTelemetryProvider {
         };
 
         #[cfg(all(not(feature = "cuda"), feature = "driver"))]
-        let cuda_by_pci: std::collections::HashMap<String, crate::silicon::CudaDeviceMeta> = {
+        let cuda_by_pci: std::collections::HashMap<String, crate::types::CudaDeviceMeta> = {
             let mut map = std::collections::HashMap::new();
             if let Ok(drv) = crate::cuda_driver::CudaDriver::load() {
                 if let Ok(cuda_count) = drv.device_count() {
@@ -153,7 +153,7 @@ impl NvmlTelemetryProvider {
                 l2_cache_bytes: 0,
                 total_memory_bytes: mon.memory_total_bytes().unwrap_or(0),
                 pci_bus_id: pci_bus_id.clone(),
-                partition_capability: crate::backend::PartitionCapability::None,
+                partition_capability: crate::types::PartitionCapability::None,
                 supports_balanced_wq: false,
                 supports_power_cap: mon.supports_power_cap(),
                 supports_hw_energy: mon.read_energy_mj().ok().flatten().is_some(),
@@ -178,9 +178,9 @@ impl NvmlTelemetryProvider {
                             .max(0.0) as u64;
                     }
                     cap.partition_capability = if meta.supports_green_ctx {
-                        crate::backend::PartitionCapability::HardwareGreenContext
+                        crate::types::PartitionCapability::HardwareGreenContext
                     } else {
-                        crate::backend::PartitionCapability::StreamPriority
+                        crate::types::PartitionCapability::StreamPriority
                     };
                     cap.supports_balanced_wq = meta.supports_green_ctx && meta.supports_balanced_wq;
                 }
@@ -369,7 +369,7 @@ impl AmdSysfsTelemetryProvider {
                 l2_cache_bytes: 0,
                 total_memory_bytes,
                 pci_bus_id,
-                partition_capability: crate::backend::PartitionCapability::None,
+                partition_capability: crate::types::PartitionCapability::None,
                 supports_balanced_wq: false,
                 supports_power_cap: false,
                 supports_hw_energy: false,
@@ -901,7 +901,7 @@ mod tests {
             assert!(caps.compute_capability.is_some());
             assert_ne!(
                 caps.partition_capability,
-                crate::backend::PartitionCapability::None
+                crate::types::PartitionCapability::None
             );
         }
 

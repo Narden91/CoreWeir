@@ -5,6 +5,10 @@
 *.exp
 *.lib
 
+# Python bytecode
+__pycache__/
+*.py[cod]
+
 # Runtime benchmark outputs
 outputs/
 
@@ -17,15 +21,14 @@ outputs/
 *.mp4
 *.mov
 *.log
+python\*
+cuda\*
+webgpu\
 
 # OS metadata
 .DS_Store
 Thumbs.db
 
-# CoreWeir-specific
-charts/*
+# Local-only notes & regenerable graph cache (`graft build`)
 AUDIT.md
-CHANGELOG.md
-
-# graft's local graph cache — regenerable, not committed (run `graft build`).
 /graft/

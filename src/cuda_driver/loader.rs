@@ -9,7 +9,7 @@ use libloading::Library;
 
 use crate::_internal::lib_loader::{load_library_candidates, load_opt_sym, load_sym};
 use crate::error::{CoreWeirError, Result};
-use crate::silicon::{CudaDeviceMeta, DeviceSmInfo};
+use crate::types::{CudaDeviceMeta, DeviceSmInfo};
 
 use super::abi::{
     CuContext, CuDevResource, CuDevResourceDesc, CuDevWorkqueueConfigResource, CuDevice,
@@ -354,10 +354,70 @@ pub(super) struct DriverContextInner {
 unsafe impl Send for DriverContextInner {}
 unsafe impl Sync for DriverContextInner {}
 
+/// Temporarily binds `inner.ctx` on the calling thread and restores the previous
+/// `CUcontext` on drop when different, preventing cleanup/drop paths from silently
+/// switching active devices on multi-GPU host threads.
+pub(super) struct ScopedContextGuard<'a> {
+    inner: &'a DriverContextInner,
+    prev: CuContext,
+    switched: bool,
+}
+
+impl<'a> ScopedContextGuard<'a> {
+    pub(super) fn enter(inner: &'a DriverContextInner) -> (Self, CuResult) {
+        let mut prev: CuContext = std::ptr::null_mut();
+        // SAFETY: Query thread-current CUDA context (may be null on fresh threads).
+        let _ = unsafe { (inner.driver.syms.ctx_get_current)(&mut prev) };
+        if prev == inner.ctx {
+            return (
+                Self {
+                    inner,
+                    prev,
+                    switched: false,
+                },
+                CUDA_SUCCESS,
+            );
+        }
+        // SAFETY: Bind owning primary context on this thread.
+        let rc = unsafe { (inner.driver.syms.ctx_set_current)(inner.ctx) };
+        (
+            Self {
+                inner,
+                prev,
+                switched: rc == CUDA_SUCCESS,
+            },
+            rc,
+        )
+    }
+}
+
+impl Drop for ScopedContextGuard<'_> {
+    fn drop(&mut self) {
+        if self.switched {
+            // SAFETY: Restore previous context (including null) on this thread.
+            unsafe {
+                let _ = (self.inner.driver.syms.ctx_set_current)(self.prev);
+            }
+        }
+    }
+}
+
 impl Drop for DriverContextInner {
     fn drop(&mut self) {
+        let mut prev: CuContext = std::ptr::null_mut();
+        // SAFETY: Capture current context so releasing this primary context never leaves
+        // a dangling context bound or silently clobbers another GPU's context on this thread.
+        unsafe {
+            let _ = (self.driver.syms.ctx_get_current)(&mut prev);
+        }
+        let restore_ctx = if prev == self.ctx {
+            std::ptr::null_mut()
+        } else {
+            prev
+        };
+
         if !self.module.is_null() {
-            // SAFETY: Bind context if possible and unload module once before releasing primary ctx.
+            // SAFETY: Bind owning context and unload module once before releasing primary ctx.
             unsafe {
                 let _ = (self.driver.syms.ctx_set_current)(self.ctx);
                 let _ = (self.driver.syms.module_unload)(self.module);
@@ -365,8 +425,10 @@ impl Drop for DriverContextInner {
             self.module = std::ptr::null_mut();
         }
         if !self.ctx.is_null() {
-            // SAFETY: Release retained primary context once after all child handles have dropped.
+            // SAFETY: Unbind released context (restoring prior context if another GPU was active)
+            // before calling `cuDevicePrimaryCtxRelease`.
             unsafe {
+                let _ = (self.driver.syms.ctx_set_current)(restore_ctx);
                 let _ = (self.driver.syms.primary_ctx_release)(self.cu_device);
             }
             self.ctx = std::ptr::null_mut();

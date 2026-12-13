@@ -191,6 +191,17 @@ pub fn set_device(device_index: i32) -> Result<()> {
     })
 }
 
+/// Releases any cached thread-local CUDA Driver primary contexts held by this thread so
+/// idle processes (such as `coreweir-desktop`) drop primary-context refcounts to 0 and
+/// reclaim GPU VRAM cleanly.
+pub fn release_thread_driver_contexts() {
+    ACTIVE_DRIVER_STATE.with(|cell| {
+        if let Ok(mut state) = cell.try_borrow_mut() {
+            state.contexts.clear();
+        }
+    });
+}
+
 /// Queries the supported `(least_priority, greatest_priority)` stream priority bounds on `device_index`.
 pub fn stream_priority_range(device_index: i32) -> Result<(i32, i32)> {
     with_device_ctx(device_index, |ctx| {
@@ -628,9 +639,14 @@ pub struct SiliconController {
 impl SiliconController {
     /// Initializes CUDA Driver primary context on `device_index` and caches [`DeviceSmInfo`].
     pub fn new(device_index: i32) -> Result<Self> {
-        set_device(device_index)?;
         let drv = with_driver(|d| Ok(Arc::clone(d)))?;
         let ctx = drv.open_context(device_index)?;
+        ctx.make_current()?;
+        ACTIVE_DRIVER_STATE.with(|cell| {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                state.active_device = device_index;
+            }
+        });
         Ok(Self {
             ctx,
             _not_sync: PhantomData,

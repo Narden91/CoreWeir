@@ -13,7 +13,7 @@ use crate::error::{CoreWeirError, Result};
 
 use super::abi::CuStream;
 use super::context::DriverContext;
-use super::loader::{DriverContextInner, NotSync};
+use super::loader::{DriverContextInner, NotSync, ScopedContextGuard};
 use super::wrappers::{u64_to_void_ptr, DriverBuffer, DriverStreamRef};
 
 type CublasHandle = *mut c_void;
@@ -228,6 +228,8 @@ impl DriverCublasGemm {
             "cuCtxSetCurrent(cublas)",
         )?;
 
+        // Re-bind stream and workspace unconditionally; avoids stream-pointer ABA reuse
+        // and partial-failure desync between `cublasSetStream_v2` and `cublasSetWorkspace_v2`.
         // SAFETY: Exclusive `&mut self` protects handle mutation across stream switches.
         let st_stream = unsafe { (self.cublas.syms.set_stream)(self.handle, stream.raw()) };
         if st_stream != CUBLAS_STATUS_SUCCESS {
@@ -237,12 +239,11 @@ impl DriverCublasGemm {
                 "cublasSetStream_v2",
             ));
         }
-
-        // Re-bind workspace after every `cublasSetStream_v2` call (`R4-CUDA-02` invariant).
         if let Some(ws) = &self.workspace {
             let ws_ptr = u64_to_void_ptr(ws.ptr(), "cublasSetWorkspace_v2")?;
             // SAFETY: `ws` holds a live device allocation of `ws.bytes()`.
-            let st_ws = unsafe { (self.cublas.syms.set_workspace)(self.handle, ws_ptr, ws.bytes()) };
+            let st_ws =
+                unsafe { (self.cublas.syms.set_workspace)(self.handle, ws_ptr, ws.bytes()) };
             if st_ws != CUBLAS_STATUS_SUCCESS {
                 return Err(format_cublas_err(
                     &self.cublas.syms,
@@ -293,9 +294,9 @@ impl Drop for DriverCublasGemm {
     fn drop(&mut self) {
         let h = std::mem::replace(&mut self.handle, std::ptr::null_mut());
         if !h.is_null() {
-            // SAFETY: Bind context and destroy cuBLAS handle before workspace buffer drops.
+            let (_ctx_guard, _) = ScopedContextGuard::enter(&self.inner);
+            // SAFETY: Owning context is active; destroy cuBLAS handle before workspace buffer drops.
             unsafe {
-                let _ = (self.inner.driver.syms.ctx_set_current)(self.inner.ctx);
                 let _ = (self.cublas.syms.destroy)(h);
             }
         }
@@ -482,7 +483,16 @@ fn try_load_cublas_candidate(cand: &str) -> std::result::Result<DynamicCublas, S
                 return Err("file not found".to_string());
             }
             if let Some(dir) = path.parent() {
-                for lt_name in ["cublasLt64_13.dll", "cublasLt64_12.dll"] {
+                let is_cuda_12 = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains("_12"));
+                let lt_candidates: &[&str] = if is_cuda_12 {
+                    &["cublasLt64_12.dll", "cublasLt64_13.dll"]
+                } else {
+                    &["cublasLt64_13.dll", "cublasLt64_12.dll"]
+                };
+                for lt_name in lt_candidates {
                     let lt_path = dir.join(lt_name);
                     if lt_path.is_file() {
                         // SAFETY: Preloading sibling `cublasLt64_*.dll` with safe search flags.
@@ -514,7 +524,16 @@ fn try_load_cublas_candidate(cand: &str) -> std::result::Result<DynamicCublas, S
             return Err("file not found".to_string());
         }
         if let Some(dir) = path.parent().filter(|_| path.is_absolute()) {
-            for lt_name in ["libcublasLt.so.13", "libcublasLt.so.12"] {
+            let is_cuda_12 = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains(".so.12"));
+            let lt_candidates: &[&str] = if is_cuda_12 {
+                &["libcublasLt.so.12", "libcublasLt.so.13"]
+            } else {
+                &["libcublasLt.so.13", "libcublasLt.so.12"]
+            };
+            for lt_name in lt_candidates {
                 let lt_path = dir.join(lt_name);
                 if lt_path.is_file() {
                     // SAFETY: Preloading sibling `libcublasLt` if co-located.

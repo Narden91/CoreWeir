@@ -20,7 +20,8 @@ static __device__ __forceinline__ float splitmix_uniform_signed(uint64_t seed, u
 // Device kernels (64-bit grid-stride indexing prevents int32 overflow)
 // ---------------------------------------------------------------------------
 
-extern "C" __global__ void kernel_fill_i32(int32_t* __restrict__ out, int32_t val, int32_t count) {
+extern "C" __global__ __launch_bounds__(256)
+void kernel_fill_i32(int32_t* __restrict__ out, int32_t val, int32_t count) {
     const int64_t idx =
         static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
         static_cast<int64_t>(threadIdx.x);
@@ -153,16 +154,29 @@ void kernel_stream_triad_throttled_vec4(
     const int64_t stride =
         static_cast<int64_t>(blockDim.x) * static_cast<int64_t>(gridDim.x);
     const int64_t n64 = static_cast<int64_t>(n_vec4);
-    const int64_t poll_stride = (check_stride > 0) ? static_cast<int64_t>(check_stride) : 1LL;
-    int64_t iter = 0;
+    const int32_t poll_stride = (check_stride > 0) ? check_stride : 1;
+    const bool enable_poll = (throttle_ns > 0U);
+    int32_t countdown = 0;
 
-    for (int64_t i = idx; i < n64; i += stride, ++iter) {
-        if ((iter % poll_stride) == 0 && throttle_ns > 0U) {
-            if (__ldcg(urgent_active_flag) != 0) {
+    for (int64_t i = idx; i < n64; i += stride) {
+        if (enable_poll) {
+            if (countdown == 0) {
+                // Single lane-0 L2-bypass load + active-warp broadcast cuts flag traffic 32x
+                // while staying sound on sm_70+ when tail iterations have partial active warps.
+                const unsigned int active_mask = __activemask();
+                int32_t active = 0;
+                if ((threadIdx.x & 31) == 0) {
+                    active = __ldcg(urgent_active_flag);
+                }
+                active = __shfl_sync(active_mask, active, 0);
+                if (active != 0) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-                __nanosleep(throttle_ns);
+                    __nanosleep(throttle_ns);
 #endif
+                }
+                countdown = poll_stride;
             }
+            --countdown;
         }
         const float4 va = __ldg(&a[i]);
         const float4 vb = __ldg(&b[i]);
@@ -177,7 +191,7 @@ void kernel_stream_triad_throttled_vec4(
 
 extern "C" __global__ void kernel_set_i32_flag(int32_t* __restrict__ flag, int32_t value) {
     if (blockIdx.x == 0 && threadIdx.x == 0) {
-        *flag = value;
+        atomicExch(flag, value);
         __threadfence();
     }
 }
@@ -206,23 +220,34 @@ void kernel_urgent_reduce(
         acc += v;
     }
 
-    const unsigned int mask = 0xffffffffu;
+    const int lane = threadIdx.x & 31;
+    const int warp_id = threadIdx.x >> 5;
+    const int warp_rem = static_cast<int>(blockDim.x) - (warp_id << 5);
+    const int warp_lanes = (warp_rem < 32) ? warp_rem : 32;
+    const unsigned int warp_mask = __activemask();
     for (int offset = 16; offset > 0; offset >>= 1) {
-        acc += __shfl_down_sync(mask, acc, offset);
+        const float other = __shfl_down_sync(warp_mask, acc, offset);
+        if (lane + offset < warp_lanes) {
+            acc += other;
+        }
     }
 
     __shared__ float warp_sums[8];
-    const int lane = threadIdx.x & 31;
-    const int warp_id = threadIdx.x >> 5;
-    if (lane == 0) {
+    if (lane == 0 && warp_id < 8) {
         warp_sums[warp_id] = acc;
     }
     __syncthreads();
 
     if (warp_id == 0) {
-        float block_sum = (lane < (static_cast<int>(blockDim.x) >> 5)) ? warp_sums[lane] : 0.0f;
+        const int num_warps = ((static_cast<int>(blockDim.x) + 31) >> 5);
+        const int capped_warps = (num_warps < 8) ? num_warps : 8;
+        float block_sum = (lane < capped_warps) ? warp_sums[lane] : 0.0f;
+        const unsigned int w0_mask = __activemask();
         for (int offset = 4; offset > 0; offset >>= 1) {
-            block_sum += __shfl_down_sync(mask, block_sum, offset);
+            const float other = __shfl_down_sync(w0_mask, block_sum, offset);
+            if (lane + offset < warp_lanes) {
+                block_sum += other;
+            }
         }
         if (lane == 0) {
             out[blockIdx.x] = block_sum;
