@@ -63,6 +63,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Warmup iterations on each stream before timed measurement (>= 0)",
     )
     parser.add_argument(
+        "--adaptive-scheduling",
+        action="store_true",
+        help="Defer training when the queue is full and finish deferred steps after decode",
+    )
+    parser.add_argument(
         "--max-ctx",
         type=int,
         default=256,
@@ -1027,6 +1032,7 @@ def run_arm(
     max_ctx: int,
     device: torch.device,
     nvml_monitor: NvmlMonitor,
+    adaptive_scheduling: bool = False,
 ) -> dict[str, Any]:
     k_cache = torch.zeros(
         urgent_model.n_layer, 1, urgent_model.n_head, max_ctx, 64,
@@ -1056,31 +1062,42 @@ def run_arm(
     u_ends = [torch.cuda.Event(enable_timing=True) for _ in range(steps)]
     bg_ring: deque[torch.cuda.Event] = deque()
     bg_ring_depth = 3
+    bg_steps = 0
+    deferred_steps = 0
+    request_latencies_ms = []
 
-    sampler = nvml_monitor.start_window(interval_s=0.025)
-    t0 = time.perf_counter()
-
-    # Pre-queue background training work so SMs are saturated starting at step 0.
-    for _ in range(bg_ring_depth):
+    def enqueue_background() -> None:
+        nonlocal bg_steps
         with torch.cuda.stream(bg_stream):
             bg_step()
             ev = torch.cuda.Event()
             ev.record(bg_stream)
             bg_ring.append(ev)
+        bg_steps += 1
+
+    sampler = nvml_monitor.start_window(interval_s=0.025)
+    t0 = time.perf_counter()
+
+    # Give both schedulers the same initial training backlog.
+    for _ in range(bg_ring_depth):
+        enqueue_background()
 
     early_check_step = 1000 if steps >= 1000 else max(1, steps // 2)
     mem_reserved_early = 0
     mem_reserved_final = 0
 
     for step in range(1, steps + 1):
+        request_start = time.perf_counter()
         if len(bg_ring) >= bg_ring_depth:
-            bg_ring.popleft().synchronize()
-
-        with torch.cuda.stream(bg_stream):
-            bg_step()
-            ev = torch.cuda.Event()
-            ev.record(bg_stream)
-            bg_ring.append(ev)
+            if adaptive_scheduling:
+                if bg_ring[0].query():
+                    bg_ring.popleft()
+            else:
+                bg_ring.popleft().synchronize()
+        if len(bg_ring) < bg_ring_depth:
+            enqueue_background()
+        else:
+            deferred_steps += 1
 
         pos = (step - 1) % max_ctx
         with torch.cuda.stream(urgent_stream):
@@ -1088,10 +1105,16 @@ def run_arm(
             _ = urgent_model.decode_step(token_id, pos_tensors[pos], k_cache, v_cache, pos)
             u_ends[step - 1].record(urgent_stream)
         u_ends[step - 1].synchronize()
+        request_latencies_ms.append((time.perf_counter() - request_start) * 1000)
 
         if step == early_check_step:
             mem_reserved_early = int(torch.cuda.memory_reserved(device))
 
+    # Match the baseline work count and include deferred work in the energy window.
+    for _ in range(deferred_steps):
+        if len(bg_ring) >= bg_ring_depth:
+            bg_ring.popleft().synchronize()
+        enqueue_background()
     # Drain both streams via per-stream events before stopping NVML sampler so tail GPU energy is captured.
     _sync_streams(urgent_stream, bg_stream)
     wall_s = time.perf_counter() - t0
@@ -1109,7 +1132,10 @@ def run_arm(
         "label": label,
         "steps": steps,
         "wall_s": wall_s,
-        "bg_steps_per_s": steps / wall_s,
+        "bg_steps": bg_steps,
+        "deferred_steps": deferred_steps,
+        "bg_steps_per_s": bg_steps / wall_s,
+        "request_p99_ms": _percentile(sorted(request_latencies_ms), 0.99),
         "u_p50_ms": _percentile(latencies_ms, 0.50),
         "u_p95_ms": _percentile(latencies_ms, 0.95),
         "u_p99_ms": _percentile(latencies_ms, 0.99),
@@ -1123,8 +1149,11 @@ def run_arm(
 
 def _format_arm_line(tag: str, res: dict[str, Any], steps: int) -> str:
     return (
-        f"[{tag}] wall={res['wall_s']:.2f}s | bg={res['bg_steps_per_s']:.2f} steps/s | "
-        f"urgent p50={res['u_p50_ms']:.3f} ms p95={res['u_p95_ms']:.3f} ms "
+        f"[{tag}] wall={res['wall_s']:.2f}s | bg={res['bg_steps']} completed, "
+        f"{res['deferred_steps']} deferred ({res['bg_steps_per_s']:.2f} steps/s) | "
+        f"{res['nvml']['energy_j'] / steps:.3f} J/decode at matched training work | "
+        f"request p99={res['request_p99_ms']:.3f} ms | "
+        f"GPU decode p50={res['u_p50_ms']:.3f} ms p95={res['u_p95_ms']:.3f} ms "
         f"p99={res['u_p99_ms']:.3f} ms | "
         f"reserved@{res['early_check_step']}={res['mem_reserved_early'] / (1024**2):.2f} MiB -> "
         f"reserved@{steps}={res['mem_reserved_final'] / (1024**2):.2f} MiB "
@@ -1142,6 +1171,7 @@ def _format_nvml_line(tag: str, nvml_win: dict[str, Any]) -> str:
         f"[NVML {tag}] power={nvml_win['mean_power_w']:.2f}W "
         f"(peak={nvml_win['peak_power_w']:.2f}W, limit={limit_str}) | "
         f"energy={nvml_win['energy_j']:.2f}J ({nvml_win['energy_source']}) | "
+        f"sampled power integral={nvml_win['trap_energy_j']:.2f}J | "
         f"sm_clk={nvml_win['mean_sm_clock_mhz']:.0f} MHz | "
         f"temp={nvml_win['mean_temp_c']:.1f}C (max={nvml_win['max_temp_c']}C, "
         f"slowdown={nvml_win['temp_slowdown_c']}C) | "
@@ -1226,6 +1256,7 @@ def main() -> int:
             max_ctx=args.max_ctx,
             device=device,
             nvml_monitor=nvml_monitor,
+            adaptive_scheduling=args.adaptive_scheduling,
         )
         print(_format_arm_line("SLICE OFF", res_off, args.steps))
         print(_format_nvml_line("SLICE OFF", res_off["nvml"]) + "\n")
@@ -1265,6 +1296,7 @@ def main() -> int:
                 max_ctx=args.max_ctx,
                 device=device,
                 nvml_monitor=nvml_monitor,
+                adaptive_scheduling=args.adaptive_scheduling,
             )
 
         bg_retention_pct = 100.0 * res_on["bg_steps_per_s"] / res_off["bg_steps_per_s"]

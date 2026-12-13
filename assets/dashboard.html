@@ -1732,6 +1732,19 @@
 
           <div class="card grow">
             <div class="panel-head">
+              <h2 class="panel-title">GPU processes</h2>
+              <span class="panel-sub" id="gpu-process-status">Waiting for telemetry</span>
+            </div>
+            <div class="table-wrap">
+              <table aria-label="GPU processes">
+                <thead><tr><th>PID</th><th>Type</th><th>VRAM</th><th>SM activity</th><th>Memory activity</th><th>Encode</th><th>Decode</th></tr></thead>
+                <tbody id="gpu-process-rows"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card grow">
+            <div class="panel-head">
               <h2 class="panel-title">Activity log</h2>
               <div class="toolbar-group">
                 <span class="panel-sub mono" id="event-count">0</span>
@@ -2808,6 +2821,21 @@
 
       function renderTelemetry(frame) {
         if (!frame) return;
+        const processes = frame.processes;
+        $("gpu-process-status").textContent = processes == null
+          ? frame.process_error || "Process telemetry unavailable"
+          : processes.length === 0 ? "No processes reported" : `${processes.length} reported · — unavailable`;
+        const processRows = document.createDocumentFragment();
+        const pct = (value) => value == null ? "—" : `${value}%`;
+        for (const p of processes ?? []) {
+          const row = processRows.appendChild(document.createElement("tr"));
+          const vram = p.used_gpu_memory_bytes == null ? "—" : `${(p.used_gpu_memory_bytes / 1048576).toFixed(1)} MiB`;
+          const kind = p.kind === "ComputeAndGraphics" ? "Compute + graphics" : p.kind;
+          for (const value of [p.pid, kind, vram, pct(p.sm_util_pct), pct(p.mem_util_pct), pct(p.enc_util_pct), pct(p.dec_util_pct)]) {
+            row.insertCell().textContent = value;
+          }
+        }
+        $("gpu-process-rows").replaceChildren(processRows);
         const cap = frame.capabilities;
         const s = frame.snapshot;
 
@@ -3136,6 +3164,8 @@
 
       function connectStream() {
         if (state.es) state.es.close();
+        if (state.smidEs) state.smidEs.close();
+        if (document.hidden) return;
         const es = new EventSource("/api/stream");
         state.es = es;
         es.onopen = () => {
@@ -3164,7 +3194,6 @@
           }
         };
 
-        if (state.smidEs) state.smidEs.close();
         const smidEs = new EventSource("/api/smid");
         state.smidEs = smidEs;
         smidEs.onopen = () => {
@@ -4665,6 +4694,7 @@
       renderChart();
       requestDieRender();
       refreshSnapshotMeta();
+      document.addEventListener("visibilitychange", connectStream);
       connectStream();
     })();
   </script>

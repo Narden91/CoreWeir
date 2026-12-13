@@ -37,7 +37,7 @@ use crate::_internal::http_util::{
 use crate::backend::DeviceCapabilities;
 use crate::error::{CoreWeirError, Result};
 #[cfg(any(feature = "driver", test))]
-use crate::nvml::GpuSnapshot;
+use crate::nvml::{GpuProcessInfo, GpuSnapshot};
 #[cfg(feature = "driver")]
 use crate::telemetry::discover_telemetry;
 #[cfg(any(feature = "driver", test))]
@@ -82,6 +82,15 @@ struct DeviceTelemetryFrame {
     is_power_throttled: bool,
     soh_score: Option<f64>,
     regime_hint: &'static str,
+    #[serde(flatten)]
+    process_reading: ProcessReading,
+}
+
+#[cfg(any(feature = "driver", test))]
+#[derive(Debug, Clone, Serialize)]
+struct ProcessReading {
+    processes: Option<Vec<GpuProcessInfo>>,
+    process_error: Option<String>,
 }
 
 #[cfg(any(feature = "driver", test))]
@@ -297,6 +306,32 @@ struct MonitorState {
     monitored_device_index: i32,
     bench_json_path: PathBuf,
     started_at: Instant,
+    process_cache: Mutex<std::collections::BTreeMap<u32, (Instant, ProcessReading)>>,
+}
+
+#[cfg(any(feature = "driver", test))]
+impl MonitorState {
+    fn read_processes(&self, device: u32) -> ProcessReading {
+        // NVML advances its utilization sampling cursor on each query.
+        let mut cache = self.process_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((sampled_at, reading)) = cache.get(&device) {
+            if sampled_at.elapsed() < Duration::from_millis(self.interval_ms.max(1000)) {
+                return reading.clone();
+            }
+        }
+        let reading = match self.provider.running_processes(device) {
+            Ok(processes) => ProcessReading {
+                processes: Some(processes),
+                process_error: None,
+            },
+            Err(error) => ProcessReading {
+                processes: None,
+                process_error: Some(error.to_string()),
+            },
+        };
+        cache.insert(device, (Instant::now(), reading.clone()));
+        reading
+    }
 }
 
 #[cfg(any(feature = "driver", test))]
@@ -336,6 +371,7 @@ fn build_snapshot_payload(state: &MonitorState) -> Result<MonitorSnapshotPayload
             is_power_throttled,
             soh_score,
             regime_hint,
+            process_reading: state.read_processes(idx),
         });
     }
 
@@ -756,6 +792,7 @@ pub fn serve_monitor_with_cluster(
             monitored_device_index: cfg.device_index,
             bench_json_path: cfg.bench_json_path.clone(),
             started_at: Instant::now(),
+            process_cache: Mutex::default(),
         });
 
         let cluster_status = if state.cluster.is_some() {
@@ -1072,6 +1109,7 @@ mod tests {
             monitored_device_index: 0,
             bench_json_path: PathBuf::from("outputs/nonexistent_bench.json"),
             started_at: Instant::now(),
+            process_cache: Mutex::default(),
         });
 
         // GET /api/smid emits explicit SSE error event when probe is unavailable.
@@ -1143,6 +1181,7 @@ mod tests {
             monitored_device_index: 0,
             bench_json_path: PathBuf::from("outputs/nonexistent_bench.json"),
             started_at: Instant::now(),
+            process_cache: Mutex::default(),
         });
         {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1173,6 +1212,7 @@ mod tests {
             monitored_device_index: 0,
             bench_json_path: PathBuf::from("outputs/nonexistent_bench.json"),
             started_at: Instant::now(),
+            process_cache: Mutex::default(),
         });
         for (path, expected) in [("/api/plan", "\"ok\":\"plan\""), ("/api/hierarchy", "\"ok\":\"hierarchy\"")] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1303,6 +1343,7 @@ mod tests {
             monitored_device_index: 2,
             bench_json_path: PathBuf::from("outputs/nonexistent_bench.json"),
             started_at: Instant::now(),
+            process_cache: Mutex::default(),
         };
         let payload_off = build_snapshot_payload(&state_no_cluster).unwrap();
         assert!(!payload_off.cluster_enabled);
@@ -1319,6 +1360,7 @@ mod tests {
             monitored_device_index: 1,
             bench_json_path: PathBuf::from("outputs/nonexistent_bench.json"),
             started_at: Instant::now(),
+            process_cache: Mutex::default(),
         };
         let payload_on = build_snapshot_payload(&state_with_cluster).unwrap();
         assert!(payload_on.cluster_enabled);
@@ -1375,6 +1417,7 @@ mod tests {
             monitored_device_index: 0,
             bench_json_path: PathBuf::from("outputs/nonexistent_bench.json"),
             started_at: Instant::now(),
+            process_cache: Mutex::default(),
         });
 
         // GET /api/snapshot over loopback returns real hardware telemetry without is_simulated.
@@ -1398,6 +1441,13 @@ mod tests {
             assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
             assert!(!response.contains("is_simulated"));
             assert!(response.contains("\"devices\":["));
+            let (_, body) = response.split_once("\r\n\r\n").unwrap();
+            let payload: serde_json::Value = serde_json::from_str(body).unwrap();
+            let frame = &payload["devices"][0];
+            assert!(
+                (frame["processes"].is_array() && frame["process_error"].is_null())
+                    || (frame["processes"].is_null() && frame["process_error"].is_string())
+            );
         }
 
         let off_frame = smid

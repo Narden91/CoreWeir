@@ -26,3 +26,6 @@ Thumbs.db
 charts/*
 AUDIT.md
 CHANGELOG.md
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/
