@@ -51,6 +51,11 @@ cargo run -p coreweir-cluster -- plan --burst
 cargo run -p coreweir-cluster -- hierarchy --workers 2 --rounds 2 --window-s 0.8
 cargo run -p coreweir-cluster --example hierarchical_control
 cargo run -p coreweir-cluster -- monitor
+
+# Low-RSS CPU-rendered native desktop GPU & SM optimizer (zero idle GPU VRAM)
+cargo run -p coreweir-desktop -- --headless-check --ticks 5 --json
+cargo run -p coreweir-desktop -- --bench-continuity --duration-ms 1200 --json
+cargo run -p coreweir-desktop -- --control-port 7879
 ```
 
 With a CUDA toolkit (`nvcc`) and live NVIDIA GPU:
@@ -88,14 +93,15 @@ CoreWeir separates pure mathematical solvers from live hardware/OS data acquisit
 
 ```mermaid
 flowchart LR
-    L3["L3 Site Policy (impact.rs, hierarchy.rs — NVML-grounded site budget)"] --> L2["L2 Cluster Coordinator (routing.rs, soh.rs, placement.rs, twin.rs — OS NIC/loopback + NVML SoH + Safety-Twin)"]
-    L2 --> L1["L1 Node Supervisor (hierarchy.rs — live NVML/OS + load shedding)"]
-    L1 --> L0["L0 Silicon & Roofline (coreweir: cuda_driver.rs, silicon.rs, controller.rs, roofline.rs, xray.rs)"]
+    L3["L3 Site Policy (impact.rs, hierarchy/, federation.rs — NVML-grounded site budget)"] --> L2["L2 Cluster Coordinator (routing/, soh/, placement.rs, twin.rs — OS NIC/loopback + NVML SoH + Safety-Twin)"]
+    L2 --> L1["L1 Node Supervisor (hierarchy/, monitor_service.rs — live NVML/OS + load shedding)"]
+    L1 --> L0["L0 Silicon & Roofline (coreweir: cuda_driver/, silicon/, controller/, roofline/, xray/)"]
+    L0 --> UI["Native Desktop App (coreweir-desktop: CPU-rendered UI, multi-profile auto-tuner, loopback control bridge)"]
 ```
 
-At L0 (`coreweir`), `CanaryPool` creates a 3-way hardware Green Context split. `RooflineEtaController` tracks clock-normalized latency and SM elasticity per regime epoch on the partitioned profiles. Before each urgent launch, `CbfAdmissionGate` checks queue slack $h(q_t) = \mathrm{SLA} - (q_t + 1)\hat{\tau}(U) \ge 0$ in $O(1)$ host time. When contention rises, the gate moves urgent work to a larger SM partition. `GreenGraphPool` keeps one `CUgraphExec` clone per profile. Replay uses that profile's SM mask.
+At L0 (`coreweir`), `CanaryPool` creates a 3-way hardware Green Context split. `RooflineEtaController` tracks clock-normalized latency and SM elasticity per regime epoch on the partitioned profiles. Before each urgent launch, `CbfAdmissionGate` checks queue slack $h(q_t) = \mathrm{SLA} - (q_t + 1)\hat{\tau}(U) \ge 0$ in $O(1)$ host time. When contention rises, it moves urgent work to a larger SM partition. `GreenGraphPool` keeps one `CUgraphExec` clone per profile. Replay uses that profile's SM mask.
 
-[include/coreweir.h](include/coreweir.h) is the single public ABI header for C, C++, and Python (`cuda/coreweir_cuda.h` forwards to it). [python/coreweir.py](python/coreweir.py) wraps it with zero-dependency `ctypes`. [src/silicon.rs](src/silicon.rs) wraps raw handles in a borrowed `StreamRef<'a>`, a `!Sync` marker, and a sealed `CudaPod` trait. Safe Rust cannot use a closed stream or race a shared cuBLAS handle.
+[include/coreweir.h](include/coreweir.h) is the single public ABI header for C, C++, and Python (`cuda/coreweir_cuda.h` forwards to it). [python/coreweir.py](python/coreweir.py) wraps it with zero-dependency `ctypes`. [src/silicon/mod.rs](src/silicon/mod.rs) wraps raw handles in a borrowed `StreamRef<'a>`, a `!Sync` marker, and a sealed `CudaPod` trait. Safe Rust cannot use a closed stream or race a shared cuBLAS handle. Cross-process MPS and Green Context experiments live in [src/bin/cross_proc_bench.rs](src/bin/cross_proc_bench.rs).
 
 ## Zero-`nvcc` Silicon X-Ray and live SM die map
 
@@ -143,11 +149,17 @@ That writes `outputs/rtx5080_silicon_bench.json` (the path `coreweir monitor` lo
 
 Compare `Unpartitioned (60/60)` with `24 / 36 SMs` on **Compute FMA** and **FP16 Tensor GEMM**. Lower `p99` and higher `SLA%` on the split row is the improvement. **Memory Triad (Control)** stays at `0.0%` SLA: slicing does not split the memory bus. On the recorded RTX 5080 run in the table below, Compute FMA `p99` went from `24.875 ms` to `0.169 ms`, and FP16 GEMM SLA went from `0.1%` to `96.0%`. A new run will not match those numbers exactly.
 
+## Native desktop GPU optimizer (`coreweir-desktop`)
+
+[crates/coreweir-desktop](crates/coreweir-desktop/Cargo.toml) is a `#![forbid(unsafe_code)]`, CPU-rendered (`tiny-skia` + `softbuffer` + `winit`) desktop optimizer that keeps `0 B` of idle GPU VRAM and `< 64 MiB` steady-state RSS. It polls live NVML and basic OS telemetry in fixed-capacity ring buffers, classifies GPU contention with a 5-signal detector (`misuse.rs`), runs laptop-safe `PowerTailorAdvisor` power-cap guidance anchored to the active enforced limit, and sweeps all Green Context SM partitions in a duration-matched bookend check (`--bench-continuity`) to select the highest-$\eta_{\mathrm{CW}}$ slice.
+
+Pass `--control-port <PORT>` (for example `cargo run -p coreweir-desktop -- --control-port 7879`) to start an opt-in loopback-only (`127.0.0.1`) HTTP/JSON bridge (`GET /api/policy`, `POST /api/observe`, `POST /api/admit`) that lets external cooperative workloads report window latency and energy metrics into the live optimizer.
+
 ## In-process PyTorch `ExternalStream` (`python/coreweir.py`)
 
 [python/coreweir.py](python/coreweir.py) binds [include/coreweir.h](include/coreweir.h) with Python `ctypes` and exports `GreenContextSplit.to_pytorch_streams(torch)`. The urgent inference stream and the background training stream run on disjoint SMs in one Python process, on Windows and Linux. Each tenant uses a fixed `torch.cuda.ExternalStream`. PyTorch's stream-keyed `CUDACachingAllocator` then keeps that tenant's blocks on that stream.
 
-Running [python/dual_workload_demo.py](python/dual_workload_demo.py) (`python python/dual_workload_demo.py --steps 10000 --untrained-weights`) on an RTX 5080 Laptop GPU (co-running a 12-layer/12-head/768-dim FP16 GPT-2 KV-cached decode loop alongside a compute-bound FP16 `4096x4096` MLP trainer with `24u/36b` SM slicing):
+[python/dual_workload_demo.py](python/dual_workload_demo.py) supports `--scheduler {blocking,defer,gap-predict}` (rolling-quantile idle-gap predictor with separate host and CUDA-event clocks), `--arrival-trace {closed-loop,periodic,bursty}`, and `--desktop-control-url http://127.0.0.1:7879` to report arm metrics to `coreweir-desktop`. Running `python python/dual_workload_demo.py --steps 10000 --untrained-weights` on an RTX 5080 Laptop GPU (co-running a 12-layer/12-head/768-dim FP16 GPT-2 KV-cached decode loop alongside a compute-bound FP16 `4096x4096` MLP trainer with `24u/36b` SM slicing):
 
 - Urgent GPT-2 decode `p99`: `20.766 ms` (`SLICE OFF`) -> `10.739 ms` (`SLICE ON`)
 - Background FP16 training throughput retained: `97.9%`

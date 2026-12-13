@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod control_bridge;
 pub mod diagnostics;
 pub mod engine;
 pub mod font;

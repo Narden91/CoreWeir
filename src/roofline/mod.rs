@@ -667,4 +667,90 @@ mod tests {
             assert_ne!(dec.action, "probe_unpart");
         }
     }
+
+    #[test]
+    fn cbf_hard_barrier_fires_on_queue_delay_during_dwell_and_damps_bounce_back() {
+        let sla_ms = 1.0;
+        let mut gate = CbfAdmissionGate::new(sla_ms, 3, 2, 0, 0.5, 2)
+            .unwrap()
+            .with_hysteresis(5, 3);
+
+        // Observe healthy fallback latency and trigger SafeReturnSwitch to profile 0 (arming dwell=5).
+        gate.observe_exec(2, 0.20);
+        assert_eq!(gate.evaluate(2, 0, 0.0).action, CbfAction::Hold);
+        let ret = gate.evaluate(2, 0, 0.0);
+        assert_eq!(ret.action, CbfAction::SafeReturnSwitch);
+        assert_eq!(ret.next_idx, 0);
+        assert!(gate.ewma_tau_ms(0).is_none());
+
+        // Immediately after SafeReturnSwitch (dwell active + profile 0 tau None),
+        // queue_delay_ms >= sla_ms must still fire 1-step FallbackSwitch (hard barrier).
+        let hard = gate.evaluate(0, 0, 1.05);
+        assert_eq!(hard.action, CbfAction::FallbackSwitch);
+        assert_eq!(hard.next_idx, 2);
+
+        // Bounce-back backoff doubles required confirmations (2 -> 4) after immediate fallback.
+        for _ in 0..5 {
+            // Drain dwell=5 on fallback profile
+            let _ = gate.evaluate(2, 0, 0.0);
+        }
+        // Now 2 confirmations alone should NOT return (backoff requires 4).
+        assert_eq!(gate.evaluate(2, 0, 0.0).action, CbfAction::Hold);
+        assert_eq!(gate.evaluate(2, 0, 0.0).action, CbfAction::Hold);
+        assert_eq!(gate.evaluate(2, 0, 0.0).action, CbfAction::Hold);
+        assert_eq!(gate.evaluate(2, 0, 0.0).action, CbfAction::SafeReturnSwitch);
+    }
+
+    #[test]
+    fn roofline_empty_latency_windows_do_not_corrupt_dual_or_trim_readonly_laptop_cap() {
+        let profiles = test_profiles();
+        let mut ctrl = RooflineEtaController::new(1.5, RooflineConfig::default()).unwrap();
+
+        // Locked laptop snapshot: enforced power_limit_w=55 W, default=80 W, management=None.
+        let mut laptop_snap = snap_with(
+            62,
+            Some(87),
+            Some(88),
+            Some(22),
+            Some(48.0),
+            Some(55.0),
+            Some(2100),
+            0,
+        );
+        laptop_snap.power_default_limit_w = Some(80.0);
+        laptop_snap.power_management_limit_w = None;
+
+        // First observe a real breach so dual_lambda rises above 0.
+        let breach = [2.2, 2.4, 2.5];
+        let obs_breach = RooflineObservation {
+            latencies_ms: &breach,
+            urgent_ops_completed: 10,
+            bg_progress: 10.0,
+            energy_j: 12.0,
+            duration_s: 0.25,
+            snapshot: &laptop_snap,
+        };
+        let (_, dec0) = ctrl.observe_profiles(&profiles, &obs_breach).unwrap();
+        let lambda_after_breach = dec0.dual_lambda;
+        assert!(lambda_after_breach > 0.0);
+        assert_eq!(
+            dec0.recommended_power_cap_w, None,
+            "locked laptop VBIOS must not receive power cap writes from observe_profiles"
+        );
+
+        // Empty latency windows under active GPU load must NOT decay dual_lambda or trim power cap.
+        let empty_obs = RooflineObservation {
+            latencies_ms: &[],
+            urgent_ops_completed: 0,
+            bg_progress: 10.0,
+            energy_j: 12.0,
+            duration_s: 0.25,
+            snapshot: &laptop_snap,
+        };
+        for _ in 0..4 {
+            let (_, dec) = ctrl.observe_profiles(&profiles, &empty_obs).unwrap();
+            assert!((dec.dual_lambda - lambda_after_breach).abs() < 1e-9);
+            assert_eq!(dec.recommended_power_cap_w, None);
+        }
+    }
 }

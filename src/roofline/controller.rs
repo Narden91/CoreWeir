@@ -503,6 +503,22 @@ impl RooflineEtaController {
         profiles: &[PartitionProfile],
         obs: &RooflineObservation<'_>,
     ) -> Result<(usize, &RooflineDecision)> {
+        // Distinguish writable management limits from read-only enforced laptop limits
+        // (where NVML reports `power_default_limit_w` while `power_management_limit_w` is `None`).
+        let supports_power_cap = self.cfg.max_power_w.is_some()
+            || obs.snapshot.power_management_limit_w.is_some()
+            || (obs.snapshot.power_limit_w.is_some()
+                && obs.snapshot.power_default_limit_w.is_none());
+        self.observe_profiles_with_power_cap(profiles, obs, supports_power_cap)
+    }
+
+    /// Slice-based evaluation with an explicit hardware `supports_power_cap` capability flag.
+    pub fn observe_profiles_with_power_cap(
+        &mut self,
+        profiles: &[PartitionProfile],
+        obs: &RooflineObservation<'_>,
+        supports_power_cap: bool,
+    ) -> Result<(usize, &RooflineDecision)> {
         if profiles.is_empty() {
             return Err(CoreWeirError::Backend(
                 "profiles slice must contain at least one PartitionProfile".to_string(),
@@ -510,8 +526,6 @@ impl RooflineEtaController {
         }
         let prev_idx = self.active_idx.min(profiles.len() - 1);
         self.active_idx = prev_idx;
-        let supports_power_cap =
-            self.cfg.max_power_w.is_some() || obs.snapshot.power_limit_w.is_some();
 
         let t0 = Instant::now();
         let plan = self.decide_core(profiles, obs, supports_power_cap)?;
@@ -710,6 +724,7 @@ impl RooflineEtaController {
         (regime, p95_kcycles)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_profile_stats(
         &mut self,
         prev_idx: usize,
@@ -718,9 +733,15 @@ impl RooflineEtaController {
         bg_rate: f64,
         eta_cw: f64,
         energy_valid: bool,
+        empty_lats: bool,
     ) {
         let a = self.cfg.alpha_ewma;
         let st = &mut self.profile_stats[prev_idx];
+        if empty_lats {
+            // Passive telemetry ticks without latency observations must not increment visit
+            // counts or decay `ewma_bg_rate` toward 0.
+            return;
+        }
         if !st.is_valid_in(self.regime_epoch) {
             st.regime_epoch = self.regime_epoch;
             st.visits = 1;
@@ -772,8 +793,11 @@ impl RooflineEtaController {
     }
 
     fn update_dual_and_blocks(&mut self, regime: WorkloadRegime, p95_ms: f64, empty_lats: bool) {
-        if regime == WorkloadRegime::Idle && empty_lats {
-            self.dual_lambda = (self.dual_lambda * 0.85).clamp(0.0, self.cfg.lambda_max);
+        if empty_lats {
+            if regime == WorkloadRegime::Idle {
+                self.dual_lambda = (self.dual_lambda * 0.85).clamp(0.0, self.cfg.lambda_max);
+            }
+            // Hold `dual_lambda` steady on non-Idle windows that have no latency samples yet.
         } else {
             let rel_err = (p95_ms - self.sla_ms) / self.sla_ms;
             self.dual_lambda =
@@ -808,6 +832,7 @@ impl RooflineEtaController {
         let (eta_cw, energy_valid) = self.compute_eta_cw(obs, sample_hits, prev_idx);
         let (regime, p95_kcycles) = self.classify_and_sync_epoch(cur_profile, p95_ms, obs);
 
+        let empty_lats = obs.latencies_ms.is_empty();
         self.update_profile_stats(
             prev_idx,
             p95_ms,
@@ -815,9 +840,12 @@ impl RooflineEtaController {
             obs.bg_progress / obs.duration_s,
             eta_cw,
             energy_valid,
+            empty_lats,
         );
-        self.resolve_pending_probe(prev_idx, regime, p95_ms);
-        self.update_dual_and_blocks(regime, p95_ms, obs.latencies_ms.is_empty());
+        if !empty_lats {
+            self.resolve_pending_probe(prev_idx, regime, p95_ms);
+        }
+        self.update_dual_and_blocks(regime, p95_ms, empty_lats);
 
         let headroom = obs.snapshot.thermal_headroom_c();
         let low_headroom = headroom.is_some_and(|h| h < self.cfg.min_thermal_headroom_c);
@@ -828,6 +856,7 @@ impl RooflineEtaController {
             obs.snapshot,
             thermal_unsafe,
             supports_power_cap,
+            empty_lats,
         );
 
         let metrics = WindowMetrics {
@@ -861,20 +890,22 @@ impl RooflineEtaController {
             ));
         }
 
-        if let Some(plan) =
-            self.check_unpart_probe(profiles, prev_idx, cur_profile, regime, metrics)
-        {
-            return Ok(plan);
+        if !empty_lats {
+            if let Some(plan) =
+                self.check_unpart_probe(profiles, prev_idx, cur_profile, regime, metrics)
+            {
+                return Ok(plan);
+            }
+
+            if let Some(plan) =
+                self.check_mem_bw_rollback(prev_idx, cur_profile, regime, obs.snapshot, metrics)
+            {
+                return Ok(plan);
+            }
         }
 
-        if let Some(plan) =
-            self.check_mem_bw_rollback(prev_idx, cur_profile, regime, obs.snapshot, metrics)
-        {
-            return Ok(plan);
-        }
-
-        self.update_hysteresis_streaks(p95_ms);
-        let severe_breach = p95_ms > self.sla_ms * self.cfg.severe_breach_mult;
+        self.update_hysteresis_streaks(p95_ms, empty_lats, regime);
+        let severe_breach = !empty_lats && p95_ms > self.sla_ms * self.cfg.severe_breach_mult;
 
         if self.cooldown_left > 0 {
             self.cooldown_left -= 1;
@@ -898,7 +929,9 @@ impl RooflineEtaController {
             }
         }
 
-        if p95_ms <= self.sla_ms && profiles.len() > 1 {
+        if ((!empty_lats && p95_ms <= self.sla_ms) || regime == WorkloadRegime::Idle)
+            && profiles.len() > 1
+        {
             if let Some(plan) =
                 self.select_primal_dual_profile(profiles, prev_idx, cur_profile, regime, metrics)
             {
@@ -1035,7 +1068,19 @@ impl RooflineEtaController {
         None
     }
 
-    fn update_hysteresis_streaks(&mut self, p95_ms: f64) {
+    fn update_hysteresis_streaks(
+        &mut self,
+        p95_ms: f64,
+        empty_lats: bool,
+        regime: WorkloadRegime,
+    ) {
+        if empty_lats {
+            if regime == WorkloadRegime::Idle {
+                self.slack_streak += 1;
+                self.breach_streak = 0;
+            }
+            return;
+        }
         if p95_ms > self.sla_ms {
             self.breach_streak += 1;
             self.slack_streak = 0;
@@ -1090,6 +1135,7 @@ impl RooflineEtaController {
         let mut best_idx = prev_idx;
         let mut best_score = cur_score;
         let mut is_explore = false;
+        let mut unvisited_step_down: Option<usize> = None;
 
         for (idx, prof) in profiles.iter().enumerate() {
             if idx == prev_idx || self.is_profile_blocked(idx, prof, regime) {
@@ -1117,10 +1163,15 @@ impl RooflineEtaController {
                 && idx + 1 == prev_idx
                 && (idx > 0 || regime == WorkloadRegime::Idle)
             {
-                // Reclaim compute units onto an unvisited smaller isolated slice on sustained slack.
-                best_idx = idx;
+                // Record unvisited smaller slice as fallback without skipping higher-scoring visited profiles.
+                unvisited_step_down = Some(idx);
+            }
+        }
+
+        if best_idx == prev_idx {
+            if let Some(down_idx) = unvisited_step_down {
+                best_idx = down_idx;
                 is_explore = false;
-                break;
             }
         }
 
@@ -1248,6 +1299,7 @@ impl RooflineEtaController {
         snapshot: &GpuSnapshot,
         thermal_unsafe: bool,
         supports_power_cap: bool,
+        empty_lats: bool,
     ) -> Option<f64> {
         if !self.cfg.enable_power_cap_advisor || !supports_power_cap {
             return None;
@@ -1255,7 +1307,11 @@ impl RooflineEtaController {
 
         if let Some(lim) = self.cfg.max_power_w {
             self.nominal_power_w = Some(lim.max(self.cfg.min_power_w));
-        } else if let Some(obs_lim) = snapshot.power_limit_w.filter(|w| w.is_finite() && *w > 0.0) {
+        } else if let Some(obs_lim) = snapshot
+            .power_management_limit_w
+            .or(snapshot.power_limit_w)
+            .filter(|w| w.is_finite() && *w > 0.0)
+        {
             self.nominal_power_w = Some(match self.nominal_power_w {
                 Some(prev) => prev.max(obs_lim),
                 None => obs_lim,
@@ -1265,13 +1321,16 @@ impl RooflineEtaController {
         let nom_w = self.nominal_power_w?;
         let min_w = self.cfg.min_power_w.min(nom_w);
 
-        if thermal_unsafe || p95_ms > self.cfg.power_restore_ratio * self.sla_ms {
+        if thermal_unsafe || (!empty_lats && p95_ms > self.cfg.power_restore_ratio * self.sla_ms) {
             self.power_slack_streak = 0;
             self.current_power_cap_w = Some(nom_w);
             return self.current_power_cap_w;
         }
 
-        if p95_ms < self.cfg.power_slack_ratio * self.sla_ms && regime != WorkloadRegime::Idle {
+        if !empty_lats
+            && p95_ms < self.cfg.power_slack_ratio * self.sla_ms
+            && regime != WorkloadRegime::Idle
+        {
             self.power_slack_streak += 1;
             if self.power_slack_streak >= self.cfg.confirm_steps {
                 let base_w = self.current_power_cap_w.unwrap_or(nom_w);

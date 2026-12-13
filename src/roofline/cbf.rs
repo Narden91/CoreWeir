@@ -52,6 +52,9 @@ pub struct CbfAdmissionGate {
     mild_breach_streak: usize,
     ewma_tau_ms: Vec<Option<f64>>,
     safe_return_streak: usize,
+    // Tracks post-return stability to damp rapid fallback/return oscillation.
+    post_return_watch: usize,
+    bounce_backoff_shift: u32,
 }
 
 impl CbfAdmissionGate {
@@ -93,6 +96,8 @@ impl CbfAdmissionGate {
             mild_breach_streak: 0,
             ewma_tau_ms: vec![None; num_profiles],
             safe_return_streak: 0,
+            post_return_watch: 0,
+            bounce_backoff_shift: 0,
         })
     }
 
@@ -186,12 +191,20 @@ impl CbfAdmissionGate {
         q_waiting: usize,
         queue_delay_ms: f64,
     ) -> CbfDecision {
+        // When `current_idx` has not been measured yet (e.g. right after SafeReturnSwitch),
+        // use `fallback_idx`'s observed tau as a conservative lower bound instead of 0.0.
+        let fallback_tau = self
+            .ewma_tau_ms
+            .get(self.fallback_idx)
+            .copied()
+            .flatten()
+            .unwrap_or(0.0);
         let tau = self
             .ewma_tau_ms
             .get(current_idx)
             .copied()
             .flatten()
-            .unwrap_or(0.0);
+            .unwrap_or(fallback_tau);
         let h = self.sla_ms - (q_waiting.saturating_add(1) as f64) * tau;
         let q_delay = if queue_delay_ms.is_finite() {
             queue_delay_ms.max(0.0)
@@ -199,7 +212,8 @@ impl CbfAdmissionGate {
             0.0
         };
         let slack_exceeded = (q_delay + tau) > (self.slack_ratio * self.sla_ms);
-        let hard_violation = h < 0.0;
+        // Honor the 1-step hard barrier contract for both h < 0 and queue_delay_ms >= sla_ms.
+        let hard_violation = h < 0.0 || q_delay >= self.sla_ms;
         let mild_violation = !hard_violation && slack_exceeded;
 
         let in_dwell = self.dwell_remaining > 0;
@@ -212,6 +226,10 @@ impl CbfAdmissionGate {
             if hard_violation {
                 self.mild_breach_streak = 0;
                 self.dwell_remaining = self.min_dwell_evals;
+                if self.post_return_watch > 0 {
+                    self.bounce_backoff_shift = (self.bounce_backoff_shift + 1).min(4);
+                    self.post_return_watch = 0;
+                }
                 return CbfDecision {
                     next_idx: self.fallback_idx,
                     action: CbfAction::FallbackSwitch,
@@ -225,6 +243,10 @@ impl CbfAdmissionGate {
                 if self.mild_breach_streak >= self.mild_breach_confirm && !in_dwell {
                     self.mild_breach_streak = 0;
                     self.dwell_remaining = self.min_dwell_evals;
+                    if self.post_return_watch > 0 {
+                        self.bounce_backoff_shift = (self.bounce_backoff_shift + 1).min(4);
+                        self.post_return_watch = 0;
+                    }
                     return CbfDecision {
                         next_idx: self.fallback_idx,
                         action: CbfAction::FallbackSwitch,
@@ -235,6 +257,12 @@ impl CbfAdmissionGate {
                 }
             } else {
                 self.mild_breach_streak = 0;
+                if self.post_return_watch > 0 {
+                    self.post_return_watch -= 1;
+                    if self.post_return_watch == 0 {
+                        self.bounce_backoff_shift = 0;
+                    }
+                }
             }
             return CbfDecision {
                 next_idx: current_idx,
@@ -253,6 +281,9 @@ impl CbfAdmissionGate {
             .flatten()
             .is_some();
         let h0 = self.sla_ms - tau;
+        let required_confirm = self
+            .return_confirm_steps
+            .saturating_mul(1usize << self.bounce_backoff_shift);
         if !in_dwell
             && has_fallback_obs
             && q_waiting == 0
@@ -260,13 +291,15 @@ impl CbfAdmissionGate {
             && h0 >= self.return_margin_ratio * self.sla_ms
         {
             self.safe_return_streak += 1;
-            if self.safe_return_streak >= self.return_confirm_steps
+            if self.safe_return_streak >= required_confirm
                 && self.return_idx != self.fallback_idx
             {
                 self.safe_return_streak = 0;
                 self.dwell_remaining = self.min_dwell_evals;
+                self.post_return_watch = self.return_confirm_steps.max(2);
                 // Invalidate stale pre-fallback tau on return_idx so the returning profile
-                // measures its fresh post-phase execution latency instead of bouncing back.
+                // measures its fresh post-phase execution latency while evaluate() falls back
+                // conservatively to fallback_tau until the first new observation arrives.
                 if let Some(slot) = self.ewma_tau_ms.get_mut(self.return_idx) {
                     *slot = None;
                 }

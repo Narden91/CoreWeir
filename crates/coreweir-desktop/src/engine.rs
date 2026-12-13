@@ -56,6 +56,11 @@ pub const DECISION_LOG_CAP: usize = 128;
 /// Maximum retained per-tick GPU process entries.
 pub const PROCESS_TABLE_CAP: usize = 64;
 
+#[cfg(feature = "nvml")]
+/// Minimum interval between NVML `running_processes()` queries so NVML's utilization cursor
+/// accumulates real samples instead of flickering to `None` on sub-second polls.
+const PROCESS_QUERY_MIN_INTERVAL: Duration = Duration::from_millis(1_000);
+
 /// Configuration for [`DesktopEngine`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DesktopConfig {
@@ -338,6 +343,15 @@ pub struct SavingsSummary {
     pub app_gpu_vram_bytes: Option<u64>,
     /// Measured GPU VRAM reclaimed (bytes) when lazy CUDA context released after probing/benchmarking.
     pub lazy_cuda_vram_reclaimed_bytes: Option<u64>,
+    /// Number of partitioned SM profiles swept in the latest paired auto-tune run.
+    #[serde(default)]
+    pub profiles_swept: usize,
+    /// Relative discrepancy (%) between NVML hardware energy counter and sampled power integral in the latest sweep.
+    #[serde(default)]
+    pub energy_discrepancy_pct: Option<f64>,
+    /// Memory-bound Triad control `p99` latency (ms) measured during the latest continuity check.
+    #[serde(default)]
+    pub triad_control_p99_ms: Option<f64>,
     /// Latest paired A/B SM optimization savings from a live hardware check.
     pub last_ab: Option<AbSavingsMetrics>,
 }
@@ -572,10 +586,19 @@ struct WorkerShared {
 pub struct CooperativeWorkloadHandle {
     shared: Arc<(Mutex<WorkerShared>, Condvar)>,
     snapshot: Arc<RwLock<DesktopSnapshot>>,
-    _coop_token: Arc<()>,
+    _coop_token: Option<Arc<()>>,
 }
 
 impl CooperativeWorkloadHandle {
+    /// Returns a cloned [`DesktopSnapshot`] from the shared engine state.
+    #[must_use]
+    pub fn snapshot(&self) -> DesktopSnapshot {
+        self.snapshot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Returns the currently active [`PartitionProfile`], if a GPU backend is active.
     #[must_use]
     pub fn active_partition(&self) -> Option<PartitionProfile> {
@@ -744,12 +767,26 @@ impl DesktopEngine {
     }
 
     /// Returns a Tier C [`CooperativeWorkloadHandle`] bound to this engine's worker actor.
+    ///
+    /// While an in-process handle created by this method is alive, lazy CUDA execution handles
+    /// remain resident so in-process streams stay valid.
     #[must_use]
     pub fn cooperative_handle(&self) -> CooperativeWorkloadHandle {
         CooperativeWorkloadHandle {
             shared: Arc::clone(&self.shared),
             snapshot: Arc::clone(&self.snapshot),
-            _coop_token: Arc::clone(&self.coop_token),
+            _coop_token: Some(Arc::clone(&self.coop_token)),
+        }
+    }
+
+    /// Returns a lightweight control-bridge [`CooperativeWorkloadHandle`] for out-of-process HTTP
+    /// clients that does not pin the lazy CUDA context in GPU VRAM while idle.
+    #[must_use]
+    pub fn control_bridge_handle(&self) -> CooperativeWorkloadHandle {
+        CooperativeWorkloadHandle {
+            shared: Arc::clone(&self.shared),
+            snapshot: Arc::clone(&self.snapshot),
+            _coop_token: None,
         }
     }
 
@@ -975,6 +1012,9 @@ struct WorkerRuntime {
     history: RingBuffer<TelemetrySample, TELEMETRY_HISTORY_CAP>,
     decisions: VecDeque<DecisionEntry>,
     processes: Vec<ObservedGpuProcess>,
+    cached_raw_procs: Vec<GpuProcessInfo>,
+    #[cfg(feature = "nvml")]
+    last_process_poll: Option<Instant>,
     pid_name_cache: HashMap<u32, Option<String>>,
     alerts: Vec<MisuseAlert>,
     last_smid_probe: Option<SmidProbeSnapshot>,
@@ -1245,6 +1285,9 @@ impl WorkerRuntime {
             history: RingBuffer::new(),
             decisions: VecDeque::with_capacity(DECISION_LOG_CAP),
             processes: Vec::with_capacity(PROCESS_TABLE_CAP),
+            cached_raw_procs: Vec::with_capacity(PROCESS_TABLE_CAP),
+            #[cfg(feature = "nvml")]
+            last_process_poll: None,
             pid_name_cache: HashMap::with_capacity(PROCESS_TABLE_CAP),
             alerts: Vec::with_capacity(8),
             last_smid_probe: None,
@@ -1563,9 +1606,9 @@ impl WorkerRuntime {
             return;
         }
 
-        // 1. OS telemetry (honest Option when unsupported, zero fabrication).
+        // 1. Lightweight OS telemetry (skipping NIC enumeration unused by desktop UI).
         if let Some(ref os_prov) = self.os_provider {
-            match os_prov.snapshot() {
+            match os_prov.snapshot_basic() {
                 Ok(snap) => {
                     self.proc_rss_bytes = Some(snap.proc_rss_bytes);
                     self.latest_os = Some(snap);
@@ -1578,18 +1621,17 @@ impl WorkerRuntime {
             self.proc_rss_bytes = read_current_proc_rss_bytes().ok();
         }
 
-        // 2. Live NVML telemetry & process table (if available).
-        #[allow(unused_mut)]
-        let mut raw_procs: Vec<GpuProcessInfo> = Vec::new();
+        // 2. Live NVML telemetry & rate-limited process table (NVML advances its utilization
+        //    sampling cursor on every `running_processes()` call, so poll at <= 1 Hz).
         #[cfg(feature = "nvml")]
-        if let Some(ref mon) = self.nvml_monitor {
+        let procs_refreshed = if let Some(ref mon) = self.nvml_monitor {
             match mon.snapshot() {
                 Ok(gpu_snap) => {
                     if self.baseline_power_limit_w.is_none() {
                         self.baseline_power_limit_w = gpu_snap
                             .power_management_limit_w
-                            .or(gpu_snap.power_default_limit_w)
-                            .or(gpu_snap.power_limit_w);
+                            .or(gpu_snap.power_limit_w)
+                            .or(gpu_snap.power_default_limit_w);
                     }
                     self.soh_score = gpu_snap.soh_score();
                     self.thermal_headroom_c = gpu_snap.thermal_headroom_c();
@@ -1601,53 +1643,77 @@ impl WorkerRuntime {
                 }
             }
 
-            if let Ok(procs) = mon.running_processes() {
-                raw_procs = procs;
-            }
-        }
-
-        // Reuse pre-allocated process vector without growing capacity past 64.
-        self.processes.clear();
-        let refresh_names = self.tick_count % 50 == 1;
-        if self.pid_name_cache.len() >= PROCESS_TABLE_CAP {
-            self.pid_name_cache.clear();
-        }
-        for p in raw_procs.iter().take(PROCESS_TABLE_CAP) {
-            let name = if refresh_names || !self.pid_name_cache.contains_key(&p.pid) {
-                let resolved = resolve_process_name(p.pid);
-                self.pid_name_cache.insert(p.pid, resolved.clone());
-                resolved
+            let due_proc_poll = self
+                .last_process_poll
+                .is_none_or(|t| t.elapsed() >= PROCESS_QUERY_MIN_INTERVAL);
+            if due_proc_poll {
+                self.last_process_poll = Some(now);
+                if let Ok(procs) = mon.running_processes() {
+                    self.cached_raw_procs.clear();
+                    self.cached_raw_procs
+                        .extend(procs.into_iter().take(PROCESS_TABLE_CAP));
+                    true
+                } else {
+                    false
+                }
             } else {
-                self.pid_name_cache.get(&p.pid).cloned().flatten()
-            };
-            self.processes.push(ObservedGpuProcess {
-                pid: p.pid,
-                name,
-                kind: p.kind,
-                used_gpu_memory_bytes: p.used_gpu_memory_bytes,
-                sm_util_pct: p.sm_util_pct,
-                mem_util_pct: p.mem_util_pct,
-                enc_util_pct: p.enc_util_pct,
-                dec_util_pct: p.dec_util_pct,
-            });
+                false
+            }
+        } else {
+            false
+        };
+        #[cfg(not(feature = "nvml"))]
+        let procs_refreshed = false;
+
+        // Rebuild resolved process table only when fresh NVML process data arrived (or on first tick).
+        if procs_refreshed || self.tick_count == 1 {
+            self.processes.clear();
+            let refresh_names = self.tick_count % 50 == 1;
+            if self.pid_name_cache.len() >= PROCESS_TABLE_CAP {
+                self.pid_name_cache.clear();
+            }
+            for p in self.cached_raw_procs.iter().take(PROCESS_TABLE_CAP) {
+                let name = if refresh_names || !self.pid_name_cache.contains_key(&p.pid) {
+                    let resolved = resolve_process_name(p.pid);
+                    self.pid_name_cache.insert(p.pid, resolved.clone());
+                    resolved
+                } else {
+                    self.pid_name_cache.get(&p.pid).cloned().flatten()
+                };
+                self.processes.push(ObservedGpuProcess {
+                    pid: p.pid,
+                    name,
+                    kind: p.kind,
+                    used_gpu_memory_bytes: p.used_gpu_memory_bytes,
+                    sm_util_pct: p.sm_util_pct,
+                    mem_util_pct: p.mem_util_pct,
+                    enc_util_pct: p.enc_util_pct,
+                    dec_util_pct: p.dec_util_pct,
+                });
+            }
         }
 
         // 3. ProbeGuard + 5-signal MisuseDetector + Roofline/PowerTailor evaluation.
         let gpu_util_pct = self.latest_gpu.as_ref().and_then(|g| g.gpu_util_pct);
         self.probe_guard
-            .evaluate(gpu_util_pct, &raw_procs, std::process::id());
+            .evaluate(gpu_util_pct, &self.cached_raw_procs, std::process::id());
 
         let active_prof = self.profiles.get(self.active_profile_idx).cloned();
+        let supports_power_cap = self
+            .capabilities
+            .as_ref()
+            .is_some_and(|c| c.supports_power_cap);
         if let Some(ref gpu_snap) = self.latest_gpu {
             self.misuse.evaluate_into(
                 gpu_snap,
                 self.capabilities.as_ref(),
                 active_prof.as_ref(),
-                &raw_procs,
+                &self.cached_raw_procs,
                 &mut self.alerts,
             );
 
-            // Feed passive Roofline step when AutoOptimize + Auto SM choice is active.
+            // Feed passive Roofline step when AutoOptimize is active (empty latencies keep
+            // regime classification current without skewing dual_lambda or trimming power caps).
             if self.mode == OptimizerMode::AutoOptimize && !self.profiles.is_empty() {
                 let energy_j = gpu_snap.power_w.unwrap_or(0.0).max(0.0) * dt_s;
                 let obs = RooflineObservation {
@@ -1658,7 +1724,11 @@ impl WorkerRuntime {
                     duration_s: dt_s,
                     snapshot: gpu_snap,
                 };
-                if let Ok((next_idx, dec)) = self.roofline.observe_profiles(&self.profiles, &obs) {
+                if let Ok((next_idx, dec)) = self.roofline.observe_profiles_with_power_cap(
+                    &self.profiles,
+                    &obs,
+                    supports_power_cap,
+                ) {
                     let rec_cap = dec.recommended_power_cap_w;
                     let dec_regime = dec.regime;
                     let dec_action = dec.action.clone();
@@ -1685,7 +1755,11 @@ impl WorkerRuntime {
                 self.evaluate_power_tailor(rec);
             }
             let self_pid = std::process::id();
-            self.savings.app_gpu_vram_bytes = match raw_procs.iter().find(|p| p.pid == self_pid) {
+            self.savings.app_gpu_vram_bytes = match self
+                .cached_raw_procs
+                .iter()
+                .find(|p| p.pid == self_pid)
+            {
                 Some(p) => p.used_gpu_memory_bytes,
                 None => Some(0),
             };
@@ -1749,7 +1823,15 @@ impl WorkerRuntime {
             duration_s: duration_s.max(1e-4),
             snapshot: snap_ref,
         };
-        let (next_idx, dec) = self.roofline.observe_profiles(&self.profiles, &obs)?;
+        let supports_power_cap = self
+            .capabilities
+            .as_ref()
+            .is_some_and(|c| c.supports_power_cap);
+        let (next_idx, dec) = self.roofline.observe_profiles_with_power_cap(
+            &self.profiles,
+            &obs,
+            supports_power_cap,
+        )?;
         let dec_action = dec.action.clone();
         let dec_reason = dec.reason.clone();
         let dec_regime = dec.regime;
@@ -1833,6 +1915,9 @@ impl WorkerRuntime {
         let Some(ref gpu_snap) = self.latest_gpu else {
             return;
         };
+        let prev_denied = self.power_tailor.permission_denied();
+        let prev_mode = self.power_tailor.mode();
+        let prev_applied = self.applied_power_cap_w;
         #[cfg(feature = "nvml")]
         let advice = {
             let mon_ref = self.nvml_monitor.as_ref();
@@ -1860,12 +1945,31 @@ impl WorkerRuntime {
         self.applied_power_cap_w = advice.applied_watts;
         self.power_tailor_notice = advice.notice.clone();
 
-        if advice.permission_denied {
+        // Log advisory or applied power-cap transitions once on state change (never flood every tick).
+        if advice.permission_denied && !prev_denied {
             self.push_decision(
                 "power_tailor_advisory",
                 advice.reason,
                 advice.target_watts,
             );
+        } else if advice.mode == PowerTailorMode::Advisory
+            && prev_mode != PowerTailorMode::Advisory
+            && !advice.permission_denied
+        {
+            self.push_decision(
+                "power_tailor_advisory",
+                advice.reason,
+                advice.target_watts,
+            );
+        } else if advice.mode == PowerTailorMode::AutoCap {
+            let cap_changed = match (prev_applied, advice.applied_watts) {
+                (Some(old), Some(new)) => (old - new).abs() >= 0.5,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            if cap_changed {
+                self.push_decision("power_tailor_cap", advice.reason, advice.applied_watts);
+            }
         }
     }
 
@@ -2158,7 +2262,6 @@ impl WorkerRuntime {
         let ev_u_end = CudaEvent::new(true)?;
         let bg_events = [CudaEvent::new(false)?, CudaEvent::new(false)?];
 
-        let opt_idx = self.choose_ab_optimized_profile_idx();
         let total_sms = self
             .capabilities
             .as_ref()
@@ -2166,43 +2269,27 @@ impl WorkerRuntime {
         let orig_sla = self.roofline.sla_ms();
         let total_start = Instant::now();
 
-        // 1. Pre-busy minimal `%smid` verification on target Green Context split (<= 50k cycles).
-        let mut smid_disjoint_verified = false;
-        let mut verified_smid_snap: Option<SmidProbeSnapshot> = None;
-        if supports_green_ctx && opt_idx > 0 {
-            if let Some(ref exec) = self.cuda_exec {
-                if let Some(ref pool) = exec.green_pool {
-                    if opt_idx < pool.len() {
-                        if let Ok((u_ref, b_ref)) = pool.stream_refs(opt_idx) {
-                            let blocks = (total_sms as i32).clamp(16, 256);
-                            let u_res =
-                                exec.silicon.probe_sm_ids(u_ref, blocks, MAX_PROBE_SPIN_CYCLES);
-                            let b_res =
-                                exec.silicon.probe_sm_ids(b_ref, blocks, MAX_PROBE_SPIN_CYCLES);
-                            if let (Ok(u_set), Ok(b_set)) = (u_res, b_res) {
-                                let disjoint = !u_set.is_empty()
-                                    && !b_set.is_empty()
-                                    && u_set.is_disjoint(&b_set);
-                                smid_disjoint_verified = disjoint;
-                                verified_smid_snap = Some(SmidProbeSnapshot {
-                                    timestamp_ms: epoch_ms(),
-                                    slice_enabled: pool.pair(opt_idx).is_partitioned,
-                                    urgent_sms_target: pool.pair(opt_idx).urgent_sms,
-                                    total_sms: total_sms as i32,
-                                    urgent_smids: u_set.into_iter().collect(),
-                                    bg_smids: b_set.into_iter().collect(),
-                                    disjoint,
-                                    paused_by_guard: false,
-                                    note: "Paired A/B %smid disjointness verified".to_string(),
-                                });
-                            }
-                        }
-                    }
+        // Candidate partitioned profiles to sweep (all partitioned slices in Auto mode, or selected Fixed).
+        let candidate_indices: Vec<usize> = match self.target_sm_choice {
+            TargetSmChoice::Unpartitioned => Vec::new(),
+            TargetSmChoice::Fixed(_) => {
+                let idx = self.choose_ab_optimized_profile_idx();
+                if idx > 0 && idx < self.profiles.len() {
+                    vec![idx]
+                } else {
+                    Vec::new()
                 }
             }
-        }
+            TargetSmChoice::Auto => self
+                .profiles
+                .iter()
+                .enumerate()
+                .filter(|(i, p)| *i > 0 && p.is_partitioned)
+                .map(|(i, _)| i)
+                .collect(),
+        };
 
-        // 2. Clock-ramp warmup + solo urgent SLA calibration (identical SLA shared by both A/B arms).
+        // 1. Clock-ramp warmup + solo urgent SLA calibration (identical SLA shared by all arms).
         let sla_ms = {
             let exec = self.cuda_exec.as_ref().expect("cuda_exec initialized");
             let (u_ref, b_ref) = if let Some(ref pool) = exec.green_pool {
@@ -2254,31 +2341,54 @@ impl WorkerRuntime {
         };
         let _ = self.roofline.set_sla_ms(sla_ms);
 
-        // 3. Paired A/B arms: Arm 0 = Unpartitioned baseline, Arm 1 = Optimized SM slice.
-        let arm_indices: Vec<usize> = if opt_idx > 0 && opt_idx < self.profiles.len() {
-            vec![0, opt_idx]
+        // 2. Duration-matched drift-balanced bookend sweep:
+        //    unpart_pre (0.5x) -> candidate slices (1.0x each)... -> unpart_post (0.5x).
+        //    Summing the two half-length unpartitioned bookends yields the exact same wall
+        //    duration as each candidate arm while canceling linear thermal/clock drift.
+        let mut arm_plan: Vec<(usize, bool)> = Vec::with_capacity(candidate_indices.len() + 2);
+        if candidate_indices.is_empty() {
+            arm_plan.push((0, false));
         } else {
-            vec![0]
-        };
-        let arm_dur = Duration::from_millis(
-            ((duration_ms * 38) / 100).clamp(160, 2_500),
-        );
+            arm_plan.push((0, true));
+            for &idx in &candidate_indices {
+                arm_plan.push((idx, false));
+            }
+            arm_plan.push((0, true));
+        }
+        let equiv_arms = (1 + candidate_indices.len()) as u64;
+        let full_arm_ms = ((duration_ms * 70) / (100 * equiv_arms)).clamp(60, 1_500);
+        let half_arm_ms = (full_arm_ms / 2).max(35);
 
         let mut all_urgent_lats = Vec::with_capacity(512);
+        let mut baseline_pooled_lats = Vec::with_capacity(256);
+        let mut baseline_elapsed_s_total: f64 = 0.0;
+        let mut baseline_bg_ops_total: u64 = 0;
         let mut urgent_ops: u64 = 0;
         let mut bg_ops: u64 = 0;
         let mut switch_count: usize = 0;
-        let mut profiles_used: Vec<String> = Vec::with_capacity(arm_indices.len());
+        let mut profiles_used: Vec<String> = Vec::with_capacity(arm_plan.len());
         let mut urgent_max_abs_err: f64 = 0.0;
         let mut bg_max_abs_err: f64 = 0.0;
         let mut saw_guard_pause = false;
         let mut spin_probes_during_busy: u64 = 0;
-        let mut arm_inputs: Vec<PairedArmInput> = Vec::with_capacity(arm_indices.len());
+        let mut arm_inputs: Vec<(usize, PairedArmInput)> = Vec::with_capacity(arm_plan.len());
+        let mut energy_discrepancies_pct: Vec<f64> = Vec::with_capacity(arm_plan.len());
+        #[allow(unused_mut)]
+        let mut cached_sweep_procs: Vec<GpuProcessInfo> = Vec::new();
+        #[cfg(feature = "nvml")]
+        let mut queried_sweep_procs = false;
 
-        for (arm_ord, &prof_idx) in arm_indices.iter().enumerate() {
+        for (arm_ord, &(prof_idx, is_half_bookend)) in arm_plan.iter().enumerate() {
+            let this_arm_dur = Duration::from_millis(if is_half_bookend {
+                half_arm_ms
+            } else {
+                full_arm_ms
+            });
             if !self.profiles.is_empty() && self.active_profile_idx != prof_idx {
                 let tag = if arm_ord == 0 {
                     "ab_baseline_select"
+                } else if prof_idx == 0 {
+                    "ab_baseline_bookend"
                 } else {
                     "ab_optimize_switch"
                 };
@@ -2315,8 +2425,9 @@ impl WorkerRuntime {
             let arm_start = Instant::now();
             let mut arm_lats = Vec::with_capacity(256);
             let mut arm_bg_ops: u64 = 0;
+            #[allow(unused_mut)]
             let mut arm_snap = GpuSnapshot::default();
-            let mut arm_procs = Vec::new();
+            #[allow(unused_mut)]
             let mut power_samples_w: Vec<f64> = Vec::with_capacity(8);
             let mut sampled_mid_arm = false;
 
@@ -2347,7 +2458,7 @@ impl WorkerRuntime {
 
                 loop {
                     let elapsed = arm_start.elapsed();
-                    let time_up = elapsed >= arm_dur && !arm_lats.is_empty() && arm_bg_ops > 0;
+                    let time_up = elapsed >= this_arm_dur && !arm_lats.is_empty() && arm_bg_ops > 0;
                     if time_up && !urgent_in_flight {
                         break;
                     }
@@ -2395,7 +2506,7 @@ impl WorkerRuntime {
                         progressed = true;
                     }
 
-                    if !sampled_mid_arm && elapsed >= arm_dur / 2 {
+                    if !sampled_mid_arm && elapsed >= this_arm_dur / 2 {
                         sampled_mid_arm = true;
                         #[cfg(feature = "nvml")]
                         if let Some(ref mon) = self.nvml_monitor {
@@ -2405,8 +2516,11 @@ impl WorkerRuntime {
                                 }
                                 arm_snap = s;
                             }
-                            if let Ok(p) = mon.running_processes() {
-                                arm_procs = p;
+                            if !queried_sweep_procs {
+                                queried_sweep_procs = true;
+                                if let Ok(p) = mon.running_processes() {
+                                    cached_sweep_procs = p;
+                                }
                             }
                         }
                     }
@@ -2451,9 +2565,10 @@ impl WorkerRuntime {
                         arm_snap = s;
                     }
                 }
-                if !sampled_mid_arm {
+                if !queried_sweep_procs {
+                    queried_sweep_procs = true;
                     if let Ok(p) = mon.running_processes() {
-                        arm_procs = p;
+                        cached_sweep_procs = p;
                     }
                 }
             }
@@ -2467,7 +2582,7 @@ impl WorkerRuntime {
             };
             let guard_policy = self.probe_guard.evaluate(
                 effective_gpu_util_pct,
-                &arm_procs,
+                &cached_sweep_procs,
                 std::process::id(),
             );
             if guard_policy == ProbePolicy::PauseBusy
@@ -2506,10 +2621,17 @@ impl WorkerRuntime {
             } else {
                 Some(power_samples_w.iter().sum::<f64>() / power_samples_w.len() as f64)
             };
-            let energy_j = match (energy_start_mj, energy_end_mj) {
+            let sampled_energy_j = mean_power_w.map(|pw| pw * arm_elapsed_s);
+            let hw_energy_j = match (energy_start_mj, energy_end_mj) {
                 (Some(e0), Some(e1)) if e1 > e0 => Some(((e1 - e0) as f64) / 1000.0),
-                _ => mean_power_w.map(|pw| pw * arm_elapsed_s),
+                _ => None,
             };
+            if let (Some(hw), Some(samp)) = (hw_energy_j, sampled_energy_j) {
+                if hw > 1e-6 && samp > 1e-6 {
+                    energy_discrepancies_pct.push(((hw - samp).abs() / hw.max(samp)) * 100.0);
+                }
+            }
+            let energy_j = hw_energy_j.or(sampled_energy_j);
             let power_w_reported = energy_j
                 .map(|ej| ej / arm_elapsed_s)
                 .or(mean_power_w);
@@ -2517,41 +2639,163 @@ impl WorkerRuntime {
             let (arm_p50, _, arm_p99) = quantiles_p50_p95_p99(&arm_lats);
             let sla_hits = arm_lats.iter().filter(|&&ms| ms <= sla_ms).count() as u64;
             let arm_bg_rate = (arm_bg_ops as f64) / arm_elapsed_s;
+            if prof_idx == 0 {
+                baseline_pooled_lats.extend_from_slice(&arm_lats);
+                baseline_elapsed_s_total += arm_elapsed_s;
+                baseline_bg_ops_total = baseline_bg_ops_total.saturating_add(arm_bg_ops);
+            }
 
-            arm_inputs.push(PairedArmInput {
-                profile_label: prof_label,
-                urgent_p50_ms: arm_p50,
-                urgent_p99_ms: arm_p99,
-                urgent_ops: arm_lats.len() as u64,
-                sla_compliant_ops: sla_hits,
-                bg_ops_per_s: arm_bg_rate,
-                power_w: power_w_reported,
-                energy_j,
+            arm_inputs.push((
+                prof_idx,
+                PairedArmInput {
+                    profile_label: prof_label,
+                    urgent_p50_ms: arm_p50,
+                    urgent_p99_ms: arm_p99,
+                    urgent_ops: arm_lats.len() as u64,
+                    sla_compliant_ops: sla_hits,
+                    bg_ops_per_s: arm_bg_rate,
+                    power_w: power_w_reported,
+                    energy_j,
+                },
+            ));
+        }
+
+        // 3. Aggregate duration-matched unpartitioned bookends with exact pooled quantiles
+        //    and pick best partitioned profile by eta_CW / SLA / p99.
+        let baseline_arms: Vec<&PairedArmInput> = arm_inputs
+            .iter()
+            .filter(|(idx, _)| *idx == 0)
+            .map(|(_, arm)| arm)
+            .collect();
+        let combined_baseline = if baseline_arms.len() >= 2 {
+            let total_u: u64 = baseline_arms.iter().map(|a| a.urgent_ops).sum();
+            let total_sla: u64 = baseline_arms.iter().map(|a| a.sla_compliant_ops).sum();
+            let (pooled_p50, _, pooled_p99) = quantiles_p50_p95_p99(&baseline_pooled_lats);
+            let pooled_bg = if baseline_elapsed_s_total > 1e-6 {
+                (baseline_bg_ops_total as f64) / baseline_elapsed_s_total
+            } else {
+                baseline_arms.iter().map(|a| a.bg_ops_per_s).sum::<f64>()
+                    / (baseline_arms.len() as f64)
+            };
+            let energy_vals: Vec<f64> = baseline_arms.iter().filter_map(|a| a.energy_j).collect();
+            let power_vals: Vec<f64> = baseline_arms.iter().filter_map(|a| a.power_w).collect();
+            let mean_power = (!power_vals.is_empty())
+                .then(|| power_vals.iter().sum::<f64>() / (power_vals.len() as f64));
+            // Only sum bookend energy counters when every bookend half-arm reported a valid reading;
+            // otherwise reconstruct duration-matched energy from mean power so missing half-arms
+            // never halve baseline power or inflate baseline eta_CW.
+            let (total_energy, pooled_power) = if energy_vals.len() == baseline_arms.len() {
+                let sum_j: f64 = energy_vals.iter().sum();
+                let p_w = if baseline_elapsed_s_total > 1e-6 {
+                    Some(sum_j / baseline_elapsed_s_total)
+                } else {
+                    mean_power
+                };
+                (Some(sum_j), p_w)
+            } else {
+                let est_j = mean_power
+                    .filter(|_| baseline_elapsed_s_total > 1e-6)
+                    .map(|pw| pw * baseline_elapsed_s_total);
+                (est_j, mean_power)
+            };
+            PairedArmInput {
+                profile_label: baseline_arms[0].profile_label.clone(),
+                urgent_p50_ms: pooled_p50,
+                urgent_p99_ms: pooled_p99,
+                urgent_ops: total_u,
+                sla_compliant_ops: total_sla,
+                bg_ops_per_s: pooled_bg,
+                power_w: pooled_power,
+                energy_j: total_energy,
+            }
+        } else {
+            baseline_arms[0].clone()
+        };
+
+        let best_candidate = arm_inputs
+            .iter()
+            .filter(|(idx, _)| *idx > 0)
+            .max_by(|(_, a), (_, b)| {
+                let eta = |x: &PairedArmInput| -> f64 {
+                    match x.energy_j.filter(|e| e.is_finite() && *e > 1e-6) {
+                        Some(e) => (x.sla_compliant_ops as f64) / e,
+                        None if x.urgent_ops > 0 => {
+                            (x.sla_compliant_ops as f64) / (x.urgent_ops as f64)
+                        }
+                        None => 0.0,
+                    }
+                };
+                let ea = eta(a);
+                let eb = eta(b);
+                if ea > 0.0 || eb > 0.0 {
+                    ea.total_cmp(&eb)
+                        .then_with(|| b.urgent_p99_ms.total_cmp(&a.urgent_p99_ms))
+                        .then_with(|| a.bg_ops_per_s.total_cmp(&b.bg_ops_per_s))
+                } else {
+                    b.urgent_p99_ms
+                        .total_cmp(&a.urgent_p99_ms)
+                        .then_with(|| a.bg_ops_per_s.total_cmp(&b.bg_ops_per_s))
+                }
             });
 
-            if !self.profiles.is_empty() {
-                let obs_energy = energy_j.unwrap_or(0.0);
-                let _ = self.apply_cooperative_observation(
-                    &arm_lats,
-                    arm_lats.len() as u64,
-                    arm_bg_ops as f64,
-                    obs_energy,
-                    arm_elapsed_s,
-                );
+        let winning_opt_idx = best_candidate.map(|(idx, _)| *idx).unwrap_or(0);
+
+        // Verify minimal `%smid` disjointness on the winning Green Context partition (<= 50k cycles,
+        // after streams drained cleanly so `spin_probes_during_busy` stays 0).
+        let mut smid_disjoint_verified = false;
+        let mut verified_smid_snap: Option<SmidProbeSnapshot> = None;
+        if supports_green_ctx && winning_opt_idx > 0 {
+            if let Some(ref exec) = self.cuda_exec {
+                if let Some(ref pool) = exec.green_pool {
+                    if winning_opt_idx < pool.len() {
+                        if let Ok((u_ref, b_ref)) = pool.stream_refs(winning_opt_idx) {
+                            let blocks = (total_sms as i32).clamp(16, 256);
+                            let u_res =
+                                exec.silicon.probe_sm_ids(u_ref, blocks, MAX_PROBE_SPIN_CYCLES);
+                            let b_res =
+                                exec.silicon.probe_sm_ids(b_ref, blocks, MAX_PROBE_SPIN_CYCLES);
+                            if let (Ok(u_set), Ok(b_set)) = (u_res, b_res) {
+                                let disjoint = !u_set.is_empty()
+                                    && !b_set.is_empty()
+                                    && u_set.is_disjoint(&b_set);
+                                smid_disjoint_verified = disjoint;
+                                verified_smid_snap = Some(SmidProbeSnapshot {
+                                    timestamp_ms: epoch_ms(),
+                                    slice_enabled: pool.pair(winning_opt_idx).is_partitioned,
+                                    urgent_sms_target: pool.pair(winning_opt_idx).urgent_sms,
+                                    total_sms: total_sms as i32,
+                                    urgent_smids: u_set.into_iter().collect(),
+                                    bg_smids: b_set.into_iter().collect(),
+                                    disjoint,
+                                    paused_by_guard: false,
+                                    note: format!(
+                                        "Auto-tuned {} %smid disjointness verified ({} slices swept)",
+                                        pool.pair(winning_opt_idx).label,
+                                        candidate_indices.len()
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        // 4. Short streaming Triad CRC pass verifying memory-bound output integrity too.
+        // 4. Short streaming Triad CRC + memory-bound control pass pinned to the winning slice.
+        let mut triad_lats = Vec::with_capacity(64);
         {
-            let cur_idx = self
-                .active_profile_idx
-                .min(self.profiles.len().saturating_sub(1));
+            let triad_idx = winning_opt_idx.min(self.profiles.len().saturating_sub(1));
+            if let Some(ref mut exec) = self.cuda_exec {
+                if let Some(ref mut pb) = exec.prio_backend {
+                    let _ = pb.select_profile(triad_idx);
+                }
+            }
             let triad_dur = Duration::from_millis((duration_ms / 8).clamp(50, 200));
             let triad_start = Instant::now();
             {
                 let exec = self.cuda_exec.as_ref().expect("cuda_exec initialized");
                 let (u_ref, b_ref) = if let Some(ref pool) = exec.green_pool {
-                    pool.stream_refs(cur_idx.min(pool.len().saturating_sub(1)))?
+                    pool.stream_refs(triad_idx.min(pool.len().saturating_sub(1)))?
                 } else if let Some(ref pb) = exec.prio_backend {
                     pb.active_stream_refs()?
                 } else {
@@ -2580,6 +2824,7 @@ impl WorkerRuntime {
                     ev_u_end.record(u_ref)?;
                     ev_u_end.synchronize()?;
                     let ms = f64::from(ev_u_start.elapsed_ms(&ev_u_end)?);
+                    triad_lats.push(ms);
                     all_urgent_lats.push(ms);
                     urgent_ops += 1;
                     exec.silicon.stream_synchronize(b_ref)?;
@@ -2598,34 +2843,41 @@ impl WorkerRuntime {
 
         let _ = self.roofline.set_sla_ms(orig_sla);
 
-        let savings = if arm_inputs.len() >= 2 {
-            let opt_prof = self.profiles.get(opt_idx);
+        self.savings.profiles_swept = candidate_indices.len();
+        self.savings.energy_discrepancy_pct = (!energy_discrepancies_pct.is_empty()).then(|| {
+            energy_discrepancies_pct.iter().sum::<f64>() / (energy_discrepancies_pct.len() as f64)
+        });
+        self.savings.triad_control_p99_ms = (!triad_lats.is_empty()).then(|| {
+            let (_, _, triad_p99) = quantiles_p50_p95_p99(&triad_lats);
+            triad_p99
+        });
+
+        let savings = best_candidate.map(|(opt_idx, opt_arm)| {
+            let opt_prof = self.profiles.get(*opt_idx);
             let u_sms = opt_prof.map_or(0, |p| p.urgent_units);
             let b_sms = opt_prof.map_or(0, |p| p.background_units);
-            Some(AbSavingsMetrics::from_paired_arms(
-                &arm_inputs[0],
-                &arm_inputs[1],
+            AbSavingsMetrics::from_paired_arms(
+                &combined_baseline,
+                opt_arm,
                 sla_ms,
                 u_sms,
                 b_sms,
                 total_sms,
                 smid_disjoint_verified,
                 None,
-            ))
-        } else {
-            None
-        };
+            )
+        });
 
         // Keep the winning optimized SM partition selected on the die map when AutoOptimize
         // confirmed positive tail-latency reduction; otherwise return cleanly to unpartitioned.
         if !self.profiles.is_empty() && matches!(self.target_sm_choice, TargetSmChoice::Auto) {
             let keep_optimized = self.mode == OptimizerMode::AutoOptimize
-                && opt_idx > 0
-                && opt_idx < self.profiles.len()
+                && winning_opt_idx > 0
+                && winning_opt_idx < self.profiles.len()
                 && savings
                     .as_ref()
                     .is_some_and(|s| s.p99_latency_saved_pct > 0.0);
-            let desired_idx = if keep_optimized { opt_idx } else { 0 };
+            let desired_idx = if keep_optimized { winning_opt_idx } else { 0 };
             if self.active_profile_idx != desired_idx {
                 self.select_profile_idx(
                     desired_idx,

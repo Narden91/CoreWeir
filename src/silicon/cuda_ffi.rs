@@ -458,11 +458,28 @@ impl Drop for CudaEvent {
     }
 }
 
-/// RAII device memory buffer allocated via `cudaMalloc` (`Send + !Sync`).
-pub struct CudaBuffer {
+struct CudaBufferAlloc {
     ptr: u64,
     bytes: u64,
     device_index: i32,
+}
+
+impl Drop for CudaBufferAlloc {
+    fn drop(&mut self) {
+        if self.ptr != 0 {
+            // SAFETY: Selects owning device and frees device pointer once when no buffer or captured graph retains it.
+            unsafe {
+                let _ = cw_set_device(self.device_index);
+                let _ = cw_free(self.ptr);
+            }
+            self.ptr = 0;
+        }
+    }
+}
+
+/// RAII device memory buffer allocated via `cudaMalloc` (`Send + !Sync`).
+pub struct CudaBuffer {
+    alloc: std::sync::Arc<CudaBufferAlloc>,
     _not_sync: NotSync,
 }
 
@@ -476,9 +493,11 @@ impl CudaBuffer {
         // SAFETY: `ptr` is a valid output pointer.
         check_cw(unsafe { cw_malloc(bytes, &mut ptr) })?;
         Ok(Self {
-            ptr,
-            bytes,
-            device_index: dev,
+            alloc: std::sync::Arc::new(CudaBufferAlloc {
+                ptr,
+                bytes,
+                device_index: dev,
+            }),
             _not_sync: PhantomData,
         })
     }
@@ -518,84 +537,84 @@ impl CudaBuffer {
 
     /// Raw CUDA device pointer (`uint64_t`).
     pub fn ptr(&self) -> u64 {
-        self.ptr
+        self.alloc.ptr
     }
 
     /// Allocation size in bytes.
     pub fn bytes(&self) -> u64 {
-        self.bytes
+        self.alloc.bytes
     }
 
     /// Device ordinal on which this buffer was allocated.
     pub fn device_index(&self) -> i32 {
-        self.device_index
+        self.alloc.device_index
     }
 
     /// Copies a plain-old-data (`CudaPod`) host slice to the start of this device buffer.
     pub fn copy_from_slice_h2d<T: CudaPod>(&mut self, src: &[T]) -> Result<()> {
         let copy_bytes = std::mem::size_of_val(src) as u64;
-        if copy_bytes > self.bytes {
+        if copy_bytes > self.alloc.bytes {
             return Err(CoreWeirError::Cuda {
                 code: -4,
                 message: format!(
                     "H2D copy of {copy_bytes} bytes exceeds buffer size {} bytes",
-                    self.bytes
+                    self.alloc.bytes
                 ),
             });
         }
-        // SAFETY: Ensures active CUDA device matches buffer owner before H2D copy.
-        check_cw(unsafe { cw_set_device(self.device_index) })?;
-        // SAFETY: `self.ptr` owns at least `copy_bytes` on device and `src` is a valid Pod slice.
-        check_cw(unsafe { cw_memcpy_h2d(self.ptr, src.as_ptr().cast(), copy_bytes) })
+        // SAFETY: Selects owning CUDA device before H2D copy.
+        check_cw(unsafe { cw_set_device(self.alloc.device_index) })?;
+        // SAFETY: `self.alloc.ptr` owns at least `copy_bytes` on device and `src` is a valid Pod slice.
+        check_cw(unsafe { cw_memcpy_h2d(self.alloc.ptr, src.as_ptr().cast(), copy_bytes) })
     }
 
     /// Copies device bytes from the start of this buffer into a plain-old-data (`CudaPod`) `dst`.
     pub fn copy_to_slice_d2h<T: CudaPod>(&self, dst: &mut [T]) -> Result<()> {
         let copy_bytes = std::mem::size_of_val(dst) as u64;
-        if copy_bytes > self.bytes {
+        if copy_bytes > self.alloc.bytes {
             return Err(CoreWeirError::Cuda {
                 code: -4,
                 message: format!(
                     "D2H copy of {copy_bytes} bytes exceeds buffer size {} bytes",
-                    self.bytes
+                    self.alloc.bytes
                 ),
             });
         }
-        // SAFETY: Ensures active CUDA device matches buffer owner before D2H copy.
-        check_cw(unsafe { cw_set_device(self.device_index) })?;
-        // SAFETY: `self.ptr` owns at least `copy_bytes` on device and `dst` is a valid writable `CudaPod` slice.
-        check_cw(unsafe { cw_memcpy_d2h(dst.as_mut_ptr().cast(), self.ptr, copy_bytes) })
+        // SAFETY: Selects owning CUDA device before D2H copy.
+        check_cw(unsafe { cw_set_device(self.alloc.device_index) })?;
+        // SAFETY: `self.alloc.ptr` owns at least `copy_bytes` on device and `dst` is a valid writable `CudaPod` slice.
+        check_cw(unsafe { cw_memcpy_d2h(dst.as_mut_ptr().cast(), self.alloc.ptr, copy_bytes) })
     }
 
     /// Fills `count` `i32` elements with `val` synchronously.
     pub fn memset_i32(&mut self, val: i32, count: i32) -> Result<()> {
-        if count < 0 || (count as u64) * 4 > self.bytes {
+        if count < 0 || (count as u64) * 4 > self.alloc.bytes {
             return Err(CoreWeirError::Cuda {
                 code: -1,
                 message: format!(
                     "memset_i32 count {count} out of range for {} bytes",
-                    self.bytes
+                    self.alloc.bytes
                 ),
             });
         }
-        // SAFETY: Ensures active CUDA device matches buffer owner before memset/launch.
-        check_cw(unsafe { cw_set_device(self.device_index) })?;
-        // SAFETY: `self.ptr` is device-allocated and bounds-checked above.
-        check_cw(unsafe { cw_memset_i32(self.ptr, val, count) })
+        // SAFETY: Selects owning CUDA device before memset/launch.
+        check_cw(unsafe { cw_set_device(self.alloc.device_index) })?;
+        // SAFETY: `self.alloc.ptr` is device-allocated and bounds-checked above.
+        check_cw(unsafe { cw_memset_i32(self.alloc.ptr, val, count) })
     }
 
     /// Deterministic zero-mean bounded `f32` fill in `[-0.5, 0.5]` on `stream`.
     pub fn fill_f32(&mut self, stream: StreamRef<'_>, n: i32, seed: u64) -> Result<()> {
-        if n <= 0 || (n as u64) * 4 > self.bytes {
+        if n <= 0 || (n as u64) * 4 > self.alloc.bytes {
             return Err(CoreWeirError::Cuda {
                 code: -1,
-                message: format!("fill_f32 n={n} out of range for {} bytes", self.bytes),
+                message: format!("fill_f32 n={n} out of range for {} bytes", self.alloc.bytes),
             });
         }
-        // SAFETY: Ensures active CUDA device matches buffer owner.
-        check_cw(unsafe { cw_set_device(self.device_index) })?;
-        // SAFETY: `stream` borrows a live stream and `self.ptr` bounds are checked above.
-        check_cw(unsafe { cw_launch_fill_f32(stream.raw(), self.ptr, n, seed) })
+        // SAFETY: Selects owning CUDA device.
+        check_cw(unsafe { cw_set_device(self.alloc.device_index) })?;
+        // SAFETY: `stream` borrows a live stream and `self.alloc.ptr` bounds are checked above.
+        check_cw(unsafe { cw_launch_fill_f32(stream.raw(), self.alloc.ptr, n, seed) })
     }
 
     /// Deterministic zero-mean bounded `f16` fill in `[-half_range, half_range]` on `stream`.
@@ -606,29 +625,16 @@ impl CudaBuffer {
         seed: u64,
         half_range: f32,
     ) -> Result<()> {
-        if n <= 0 || (n as u64) * 2 > self.bytes {
+        if n <= 0 || (n as u64) * 2 > self.alloc.bytes {
             return Err(CoreWeirError::Cuda {
                 code: -1,
-                message: format!("fill_f16 n={n} out of range for {} bytes", self.bytes),
+                message: format!("fill_f16 n={n} out of range for {} bytes", self.alloc.bytes),
             });
         }
-        // SAFETY: Ensures active CUDA device matches buffer owner.
-        check_cw(unsafe { cw_set_device(self.device_index) })?;
-        // SAFETY: `stream` borrows a live stream and `self.ptr` bounds are checked above.
-        check_cw(unsafe { cw_launch_fill_f16(stream.raw(), self.ptr, n, seed, half_range) })
-    }
-}
-
-impl Drop for CudaBuffer {
-    fn drop(&mut self) {
-        if self.ptr != 0 {
-            // SAFETY: Selects owning device and frees device pointer once on drop.
-            unsafe {
-                let _ = cw_set_device(self.device_index);
-                let _ = cw_free(self.ptr);
-            }
-            self.ptr = 0;
-        }
+        // SAFETY: Selects owning CUDA device.
+        check_cw(unsafe { cw_set_device(self.alloc.device_index) })?;
+        // SAFETY: `stream` borrows a live stream and `self.alloc.ptr` bounds are checked above.
+        check_cw(unsafe { cw_launch_fill_f16(stream.raw(), self.alloc.ptr, n, seed, half_range) })
     }
 }
 
@@ -636,6 +642,7 @@ impl Drop for CudaBuffer {
 pub struct CudaGraphExec {
     handle: u64,
     device_index: i32,
+    retained_buffers: Vec<std::sync::Arc<CudaBufferAlloc>>,
     closed: bool,
     _not_sync: NotSync,
 }
@@ -657,7 +664,7 @@ impl CudaGraphExec {
                 ),
             });
         }
-        // SAFETY: Ensures active CUDA device matches buffer owner before stream capture.
+        // SAFETY: Selects owning CUDA device before stream capture.
         check_cw(unsafe { cw_set_device(smids.device_index()) })?;
         let mut handle = 0u64;
         // SAFETY: `stream` borrows a live CUDA stream, `smids` owns at least `num_blocks * 4`
@@ -675,6 +682,7 @@ impl CudaGraphExec {
         Ok(Self {
             handle,
             device_index: smids.device_index(),
+            retained_buffers: vec![std::sync::Arc::clone(&smids.alloc)],
             closed: false,
             _not_sync: PhantomData,
         })
@@ -698,22 +706,27 @@ impl CudaGraphExec {
                 message: "CudaGraphExec is closed".to_string(),
             });
         }
-        // SAFETY: `self.handle` is a live `CUgraphExec` and `stream` borrows a live CUDA stream.
+        // SAFETY: Selects owning device so `Send` graph handles work on any host thread.
+        check_cw(unsafe { cw_set_device(self.device_index) })?;
+        // SAFETY: `self.handle` is a live `CUgraphExec`, `retained_buffers` keeps captured device memory alive,
+        // and `stream` borrows a live CUDA stream.
         check_cw(unsafe { cw_graph_launch(self.handle, stream.raw()) })
     }
 
-    /// Destroys the underlying `CUgraphExec` handle and zeroes it.
+    /// Destroys the underlying `CUgraphExec` handle, zeroes it, and releases retained buffer refs.
     pub fn close(&mut self) -> Result<()> {
         if self.closed {
             return Ok(());
         }
         self.closed = true;
         let handle = std::mem::replace(&mut self.handle, 0);
-        // SAFETY: Ensures owning device is active and destroys `CUgraphExec` once.
+        // SAFETY: Selects owning device and destroys `CUgraphExec` before freeing captured buffers.
         unsafe {
             let _ = cw_set_device(self.device_index);
         }
-        check_cw(unsafe { cw_graph_exec_destroy(handle) })
+        let res = check_cw(unsafe { cw_graph_exec_destroy(handle) });
+        self.retained_buffers.clear();
+        res
     }
 }
 

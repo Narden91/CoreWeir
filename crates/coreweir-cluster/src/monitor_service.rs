@@ -429,6 +429,43 @@ pub fn evaluate_live_plan(
     })
 }
 
+fn validate_http_topology_path(raw: &str) -> Result<()> {
+    use std::path::Component;
+
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return Err(CoreWeirError::Routing(
+            "HTTP topology_path must be a relative .json path inside the workspace".to_string(),
+        ));
+    }
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        return Err(CoreWeirError::Routing(
+            "HTTP topology_path must have a .json extension".to_string(),
+        ));
+    }
+    for comp in path.components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(CoreWeirError::Routing(
+                    "HTTP topology_path cannot escape the workspace root".to_string(),
+                ));
+            }
+        }
+    }
+    let cwd = std::env::current_dir()?.canonicalize()?;
+    let resolved = cwd.join(path).canonicalize()?;
+    if !resolved.starts_with(&cwd) {
+        return Err(CoreWeirError::Routing(
+            "HTTP topology_path resolves outside the workspace root".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Parses a `POST /api/plan` JSON body and returns a [`MonitorPlanResponse`].
 pub fn handle_plan_request(body: &[u8]) -> Result<MonitorPlanResponse> {
     let req: PlanRequest = if body.is_empty() {
@@ -441,6 +478,9 @@ pub fn handle_plan_request(body: &[u8]) -> Result<MonitorPlanResponse> {
     } else {
         serde_json::from_slice(body)?
     };
+    if let Some(ref p) = req.topology_path {
+        validate_http_topology_path(p)?;
+    }
 
     let eval = evaluate_live_plan(
         req.burst,
@@ -611,5 +651,22 @@ mod tests {
         let err_default = handle_hierarchy_request(b"{}", -2)
             .expect_err("negative default_device_index must be rejected");
         assert!(matches!(err_default, CoreWeirError::Hierarchy(_)));
+    }
+
+    #[test]
+    fn http_plan_rejects_traversal_and_non_json_topology_paths() {
+        for bad in [
+            r#"{"topology_path":"../Cargo.toml"}"#,
+            r#"{"topology_path":"/etc/passwd"}"#,
+            r#"{"topology_path":"C:\\Windows\\win.ini"}"#,
+            r#"{"topology_path":"Cargo.toml"}"#,
+        ] {
+            let err = handle_plan_request(bad.as_bytes())
+                .expect_err("unsafe HTTP topology_path must be rejected");
+            assert!(
+                matches!(err, CoreWeirError::Routing(_)),
+                "expected Routing error for {bad}, got {err:?}"
+            );
+        }
     }
 }

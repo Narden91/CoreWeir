@@ -1,14 +1,21 @@
 //! Shared minimal HTTP/1.1 request parser, response writers, and epoch clock helpers.
 
 use std::fmt;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Parsed HTTP/1.1 request line, query-stripped path, and raw body bytes.
+const MAX_REQUEST_LINE_BYTES: usize = 4096;
+const MAX_HEADER_LINE_BYTES: usize = 8192;
+const MAX_HEADER_COUNT: usize = 64;
+
+/// Parsed HTTP/1.1 request line, security-relevant headers, query-stripped path, and raw body bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpRequest {
     pub method: String,
     pub path: String,
+    pub host: Option<String>,
+    pub origin: Option<String>,
+    pub content_type: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -58,16 +65,35 @@ pub fn epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Parses an HTTP/1.1 request from `reader`, rejecting bodies exceeding `max_body_bytes`
-/// explicitly with [`HttpParseError::BodyTooLarge`] instead of silently truncating.
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    label: &str,
+) -> std::result::Result<Option<String>, HttpParseError> {
+    let mut buf = Vec::with_capacity(max_bytes.min(256));
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    let n = limited.read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(HttpParseError::Malformed(format!(
+            "{label} exceeds maximum length of {max_bytes} bytes"
+        )));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| HttpParseError::Malformed(format!("non-UTF-8 {label}")))
+}
+
+/// Parses an HTTP/1.1 request from `reader`, bounding header line length, header count,
+/// and body size (`max_body_bytes`) explicitly instead of silently truncating.
 pub fn parse_http_request<R: BufRead>(
     reader: &mut R,
     max_body_bytes: usize,
 ) -> std::result::Result<HttpRequest, HttpParseError> {
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
-        return Err(HttpParseError::Malformed("empty HTTP request".to_string()));
-    }
+    let request_line = read_line_bounded(reader, MAX_REQUEST_LINE_BYTES, "request line")?
+        .ok_or_else(|| HttpParseError::Malformed("empty HTTP request".to_string()))?;
     let mut parts = request_line.split_whitespace();
     let method = parts
         .next()
@@ -83,19 +109,30 @@ pub fn parse_http_request<R: BufRead>(
         .to_string();
 
     let mut content_length: usize = 0;
+    let mut host: Option<String> = None;
+    let mut origin: Option<String> = None;
+    let mut content_type: Option<String> = None;
+    let mut header_count: usize = 0;
+
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
+        let Some(line) = read_line_bounded(reader, MAX_HEADER_LINE_BYTES, "header line")? else {
             break;
-        }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             break;
         }
+        header_count += 1;
+        if header_count > MAX_HEADER_COUNT {
+            return Err(HttpParseError::Malformed(format!(
+                "too many HTTP headers (>{MAX_HEADER_COUNT})"
+            )));
+        }
         if let Some((k, v)) = trimmed.split_once(':') {
+            let val = v.trim();
             if k.eq_ignore_ascii_case("content-length") {
-                let len = v.trim().parse::<usize>().map_err(|_| {
-                    HttpParseError::Malformed(format!("invalid Content-Length '{}'", v.trim()))
+                let len = val.parse::<usize>().map_err(|_| {
+                    HttpParseError::Malformed(format!("invalid Content-Length '{val}'"))
                 })?;
                 if len > max_body_bytes {
                     return Err(HttpParseError::BodyTooLarge {
@@ -104,6 +141,12 @@ pub fn parse_http_request<R: BufRead>(
                     });
                 }
                 content_length = len;
+            } else if k.eq_ignore_ascii_case("host") {
+                host = Some(val.to_string());
+            } else if k.eq_ignore_ascii_case("origin") {
+                origin = Some(val.to_string());
+            } else if k.eq_ignore_ascii_case("content-type") {
+                content_type = Some(val.to_string());
             }
         }
     }
@@ -112,7 +155,94 @@ pub fn parse_http_request<R: BufRead>(
     if content_length > 0 {
         reader.read_exact(&mut body)?;
     }
-    Ok(HttpRequest { method, path, body })
+    Ok(HttpRequest {
+        method,
+        path,
+        host,
+        origin,
+        content_type,
+        body,
+    })
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'@' | b'/' | b'\\' | b'?' | b'#'))
+    {
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if addr != "::1" {
+            return false;
+        }
+        return after.is_empty() || after.strip_prefix(':').is_some_and(is_valid_port);
+    }
+    let (host_only, port_opt) = match trimmed.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (trimmed, None),
+    };
+    if let Some(port) = port_opt {
+        if !is_valid_port(port) {
+            return false;
+        }
+    }
+    host_only.eq_ignore_ascii_case("localhost") || host_only == "127.0.0.1"
+}
+
+fn extract_origin_host(origin: &str) -> Option<&str> {
+    let rest = origin
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| origin.trim().strip_prefix("https://"))?;
+    let authority = rest.split('/').next()?;
+    if authority.is_empty() {
+        None
+    } else {
+        Some(authority)
+    }
+}
+
+/// Rejects cross-origin browser CSRF against local loopback `POST` routes.
+///
+/// Direct local clients (`curl`, Rust tests) that omit `Origin` are allowed on loopback hosts;
+/// browser requests carrying `Origin` must originate from loopback, match `Host` when present,
+/// and use `application/json` if `Content-Type` is sent.
+pub fn validate_same_origin_post(req: &HttpRequest) -> std::result::Result<(), &'static str> {
+    if let Some(ref h) = req.host {
+        if !is_loopback_host(h) {
+            return Err("Rejected non-loopback Host header on mutating POST route");
+        }
+    }
+    if let Some(ref origin) = req.origin {
+        let Some(origin_auth) = extract_origin_host(origin) else {
+            return Err("Rejected malformed Origin header on mutating POST route");
+        };
+        if !is_loopback_host(origin_auth) {
+            return Err("Rejected cross-origin POST request");
+        }
+        if let Some(ref host) = req.host {
+            if !origin_auth.eq_ignore_ascii_case(host.trim()) {
+                return Err("Rejected Origin/Host mismatch on mutating POST route");
+            }
+        }
+        if let Some(ref ct) = req.content_type {
+            let mime = ct.split(';').next().unwrap_or("").trim();
+            if !mime.eq_ignore_ascii_case("application/json") {
+                return Err("Browser POST requests must use Content-Type: application/json");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Writes an HTTP/1.1 response with `Content-Type`, `Content-Length`, `extra_headers`,
@@ -220,5 +350,65 @@ mod tests {
         assert!(text.contains("Content-Type: application/json; charset=utf-8\r\n"));
         assert!(text.contains("X-Content-Type-Options: nosniff\r\n"));
         assert!(text.ends_with(r#"{"error":"too big"}"#));
+    }
+
+    #[test]
+    fn parse_http_request_bounds_header_line_and_count_and_checks_same_origin() {
+        let huge_line = format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(MAX_REQUEST_LINE_BYTES + 16));
+        let mut cursor = Cursor::new(huge_line.as_bytes());
+        assert!(matches!(
+            parse_http_request(&mut cursor, 1024),
+            Err(HttpParseError::Malformed(_))
+        ));
+
+        let mut many_headers = String::from("GET / HTTP/1.1\r\n");
+        for i in 0..=MAX_HEADER_COUNT {
+            many_headers.push_str(&format!("X-H-{i}: v\r\n"));
+        }
+        many_headers.push_str("\r\n");
+        let mut cursor = Cursor::new(many_headers.as_bytes());
+        assert!(matches!(
+            parse_http_request(&mut cursor, 1024),
+            Err(HttpParseError::Malformed(_))
+        ));
+
+        let csrf = b"POST /api/slice HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nOrigin: https://evil.example\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}";
+        let mut cursor = Cursor::new(&csrf[..]);
+        let req = parse_http_request(&mut cursor, 1024).expect("parses CSRF request");
+        assert!(validate_same_origin_post(&req).is_err());
+
+        let same_origin_text = b"POST /api/slice HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nOrigin: http://127.0.0.1:7878\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}";
+        let mut cursor = Cursor::new(&same_origin_text[..]);
+        let req = parse_http_request(&mut cursor, 1024).expect("parses text/plain request");
+        assert!(validate_same_origin_post(&req).is_err());
+
+        let ok_browser = b"POST /api/slice HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nOrigin: http://127.0.0.1:7878\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 2\r\n\r\n{}";
+        let mut cursor = Cursor::new(&ok_browser[..]);
+        let req = parse_http_request(&mut cursor, 1024).expect("parses browser JSON request");
+        assert!(validate_same_origin_post(&req).is_ok());
+
+        let ok_cli = b"POST /api/slice HTTP/1.1\r\nHost: localhost:7878\r\nContent-Length: 2\r\n\r\n{}";
+        let mut cursor = Cursor::new(&ok_cli[..]);
+        let req = parse_http_request(&mut cursor, 1024).expect("parses CLI request");
+        assert!(validate_same_origin_post(&req).is_ok());
+
+        for spoofed in [
+            "POST /api/slice HTTP/1.1\r\nHost: 127.0.0.1:7878@evil.example\r\nContent-Length: 2\r\n\r\n{}",
+            "POST /api/slice HTTP/1.1\r\nHost: [::1]evil.example\r\nContent-Length: 2\r\n\r\n{}",
+            "POST /api/slice HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nOrigin: http://127.0.0.1:7878@evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+            "POST /api/slice HTTP/1.1\r\nHost: [::1]:7878\r\nOrigin: http://[::1]evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+        ] {
+            let mut cursor = Cursor::new(spoofed.as_bytes());
+            let req = parse_http_request(&mut cursor, 1024).expect("parses spoofed request");
+            assert!(
+                validate_same_origin_post(&req).is_err(),
+                "expected spoofed authority to be rejected: {spoofed}"
+            );
+        }
+
+        let ok_ipv6 = b"POST /api/slice HTTP/1.1\r\nHost: [::1]:7878\r\nOrigin: http://[::1]:7878\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        let mut cursor = Cursor::new(&ok_ipv6[..]);
+        let req = parse_http_request(&mut cursor, 1024).expect("parses IPv6 loopback request");
+        assert!(validate_same_origin_post(&req).is_ok());
     }
 }

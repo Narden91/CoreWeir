@@ -716,11 +716,17 @@ impl SoftwareRenderer {
                     }
                 }
                 2 => {
-                    match gpu.and_then(|g| g.power_w) {
-                        Some(w) => {
+                    match (
+                        gpu.and_then(|g| g.power_w),
+                        gpu.and_then(|g| g.power_limit_w),
+                    ) {
+                        (Some(w), Some(lim)) => {
+                            let _ = write!(&mut self.frame_text_buf, "{w:.1}/{lim:.0}W");
+                        }
+                        (Some(w), None) => {
                             let _ = write!(&mut self.frame_text_buf, "{w:.1} W");
                         }
-                        None => {
+                        (None, _) => {
                             let _ = write!(&mut self.frame_text_buf, "N/A");
                         }
                     }
@@ -735,7 +741,11 @@ impl SoftwareRenderer {
                     }
                     match snapshot.thermal_headroom_c {
                         Some(h) => {
-                            let _ = write!(&mut self.aux_text_buf, "Headroom {h:.1} C");
+                            if gpu.is_some_and(|g| g.is_power_throttled()) {
+                                let _ = write!(&mut self.aux_text_buf, "Headroom {h:.1} C · PwrCap");
+                            } else {
+                                let _ = write!(&mut self.aux_text_buf, "Headroom {h:.1} C");
+                            }
                         }
                         None => {
                             let _ = write!(&mut self.aux_text_buf, "Headroom N/A");

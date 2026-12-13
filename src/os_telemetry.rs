@@ -125,6 +125,16 @@ impl OsTelemetryProvider {
 
     /// Captures a live [`OsHostSnapshot`] with host CPU, RAM, process RSS/CPU, and active NICs.
     pub fn snapshot(&self) -> Result<OsHostSnapshot> {
+        self.snapshot_inner(true)
+    }
+
+    /// Captures a lightweight [`OsHostSnapshot`] with host CPU, RAM, and process RSS/CPU,
+    /// skipping OS network adapter enumeration (returns empty `nics`).
+    pub fn snapshot_basic(&self) -> Result<OsHostSnapshot> {
+        self.snapshot_inner(false)
+    }
+
+    fn snapshot_inner(&self, include_nics: bool) -> Result<OsHostSnapshot> {
         let now = Instant::now();
         let logical_cpus = platform::read_logical_cpus()?;
         let (ram_total_bytes, ram_avail_bytes) = platform::read_ram_bytes()?;
@@ -135,7 +145,11 @@ impl OsTelemetryProvider {
             0.0
         };
         let proc_rss_bytes = platform::read_proc_rss_bytes()?;
-        let nics = platform::read_active_nics()?;
+        let nics = if include_nics {
+            platform::read_active_nics()?
+        } else {
+            Vec::new()
+        };
 
         let (host_idle, host_total) = platform::read_host_cpu_ticks()?;
         let proc_cpu = platform::read_proc_cpu_ticks()?;
@@ -623,11 +637,11 @@ mod platform {
         let _guard = MibTableGuard(raw_table);
 
         // SAFETY: `raw_table` is non-null and initialized by `GetIfTable2`.
-        let num_entries = unsafe { (*raw_table).num_entries } as usize;
-        // SAFETY: `Table` has `num_entries` contiguous `MibIfRow2` entries.
-        let rows = unsafe {
-            std::slice::from_raw_parts((*raw_table).table.as_ptr(), num_entries)
-        };
+        // Use `addr_of!` so we never form a `&[MibIfRow2; 1]` reference that shrinks provenance past index 0.
+        let num_entries = unsafe { std::ptr::addr_of!((*raw_table).num_entries).read() } as usize;
+        let table_ptr = unsafe { std::ptr::addr_of!((*raw_table).table) }.cast::<MibIfRow2>();
+        // SAFETY: `table_ptr` points to `num_entries` contiguous `MibIfRow2` entries allocated by `GetIfTable2`.
+        let rows = unsafe { std::slice::from_raw_parts(table_ptr, num_entries) };
 
         let mut nics = Vec::new();
         for row in rows {

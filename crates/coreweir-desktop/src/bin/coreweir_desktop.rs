@@ -88,6 +88,10 @@ struct Cli {
     #[arg(long)]
     with_active_workload: bool,
 
+    /// Optional loopback port (`127.0.0.1:<PORT>`) for external cooperative workloads (`GET /api/policy`, `POST /api/observe`, `POST /api/admit`).
+    #[arg(long, value_name = "PORT")]
+    control_port: Option<u16>,
+
     /// Emit machine-readable JSON output.
     #[arg(long)]
     json: bool,
@@ -408,6 +412,7 @@ fn run_gui_or_smoke(cli: &Cli) -> ExitCode {
         smoke_window_ms: cli.smoke_window_ms,
         with_active_workload: cli.with_active_workload,
         render_png_on_exit: None,
+        control_port: cli.control_port,
         json: cli.json,
     };
 
@@ -461,6 +466,7 @@ fn run_gui_or_smoke(cli: &Cli) -> ExitCode {
 fn run_gui_or_smoke(cli: &Cli) -> ExitCode {
     let _ = cli.smoke_window_ms;
     let _ = cli.with_active_workload;
+    let _ = cli.control_port;
     eprintln!(
         "GUI mode is disabled because `coreweir-desktop` was compiled without the `gui` feature. \
          Rebuild with default features or `--features gui`, or pass `--headless-check` / `--render-png` / `--bench-continuity`."

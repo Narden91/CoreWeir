@@ -1,9 +1,9 @@
 //! Live NVIDIA NVML dynamic library bindings and RAII [`NvmlMonitor`].
 
 use std::collections::HashMap;
-use std::ffi::{c_char, c_uint, c_ulonglong, c_void, CStr};
+use std::ffi::{c_char, c_int, c_longlong, c_uint, c_ulong, c_ulonglong, c_void, CStr};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use libloading::Library;
 
@@ -23,7 +23,14 @@ const NVML_ERROR_INSUFFICIENT_SIZE: c_uint = 7;
 const NVML_ERROR_FUNCTION_NOT_FOUND: c_uint = 13;
 
 const MAX_PROCESS_QUERY_ENTRIES: usize = 64;
+const MAX_PROCESS_UTIL_SAMPLES: usize = 4096;
 const NVML_SYSTEM_VERSION_BUFFER_SIZE: usize = 80;
+
+const NVML_FI_DEV_POWER_INSTANT: c_uint = 186;
+const NVML_VALUE_TYPE_DOUBLE: c_uint = 0;
+const NVML_VALUE_TYPE_UNSIGNED_INT: c_uint = 1;
+const NVML_VALUE_TYPE_UNSIGNED_LONG: c_uint = 2;
+const NVML_VALUE_TYPE_UNSIGNED_LONG_LONG: c_uint = 3;
 
 const NVML_TEMPERATURE_GPU: c_uint = 0;
 const NVML_TEMPERATURE_THRESHOLD_SHUTDOWN: c_uint = 0;
@@ -93,10 +100,41 @@ struct NvmlProcessUtilizationSample {
     dec_util: c_uint,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone)]
+union NvmlValue {
+    d_val: f64,
+    si_val: c_int,
+    ui_val: c_uint,
+    ul_val: c_ulong,
+    ull_val: c_ulonglong,
+    sll_val: c_longlong,
+}
+
+impl Default for NvmlValue {
+    fn default() -> Self {
+        Self { ull_val: 0 }
+    }
+}
+
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+struct NvmlFieldValue {
+    field_id: c_uint,
+    scope_id: c_uint,
+    timestamp: c_longlong,
+    latency_usec: c_longlong,
+    value_type: c_uint,
+    nvml_return: NvmlReturn,
+    value: NvmlValue,
+}
+
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<NvmlProcessInfoV1>() == 16);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<NvmlProcessInfoV2>() == 24);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<NvmlFieldValue>() == 40);
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -169,6 +207,8 @@ type FnDeviceGetProcessUtilization = unsafe extern "C" fn(
 ) -> NvmlReturn;
 type FnSystemGetVersion = unsafe extern "C" fn(*mut c_char, c_uint) -> NvmlReturn;
 type FnDeviceGetComputeMode = unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> NvmlReturn;
+type FnDeviceGetFieldValues =
+    unsafe extern "C" fn(NvmlDevice, c_int, *mut NvmlFieldValue) -> NvmlReturn;
 
 #[derive(Copy, Clone)]
 enum ProcessQuerySym {
@@ -230,6 +270,7 @@ struct NvmlSymbols {
     system_get_driver_version: Option<FnSystemGetVersion>,
     system_get_nvml_version: Option<FnSystemGetVersion>,
     get_compute_mode: Option<FnDeviceGetComputeMode>,
+    get_field_values: Option<FnDeviceGetFieldValues>,
 }
 
 /// Thread-safe RAII NVML reader for a single NVIDIA GPU via `nvml.dll` or `libnvidia-ml.so.1`.
@@ -474,6 +515,7 @@ impl NvmlMonitor {
                 system_get_driver_version: load_opt_sym(&lib, b"nvmlSystemGetDriverVersion\0"),
                 system_get_nvml_version: load_opt_sym(&lib, b"nvmlSystemGetNVMLVersion\0"),
                 get_compute_mode: load_opt_sym(&lib, b"nvmlDeviceGetComputeMode\0"),
+                get_field_values: load_opt_sym(&lib, b"nvmlDeviceGetFieldValues\0"),
             }
         };
 
@@ -945,6 +987,35 @@ impl NvmlMonitor {
         )))
     }
 
+    fn read_instant_power_w(&self) -> Option<f64> {
+        let f = self.syms.get_field_values?;
+        let mut fv = NvmlFieldValue {
+            field_id: NVML_FI_DEV_POWER_INSTANT,
+            scope_id: 0, // GPU-only scope
+            ..NvmlFieldValue::default()
+        };
+        // SAFETY: `self.device` is valid and `fv` is a 1-element writable `nvmlFieldValue_t`.
+        let rc = unsafe { f(self.device, 1, &mut fv) };
+        if rc != NVML_SUCCESS || fv.nvml_return != NVML_SUCCESS {
+            return None;
+        }
+        // SAFETY: Reading union field matching NVML's reported `value_type`.
+        let mw = unsafe {
+            match fv.value_type {
+                NVML_VALUE_TYPE_UNSIGNED_INT => f64::from(fv.value.ui_val),
+                NVML_VALUE_TYPE_UNSIGNED_LONG => fv.value.ul_val as f64,
+                NVML_VALUE_TYPE_UNSIGNED_LONG_LONG => fv.value.ull_val as f64,
+                NVML_VALUE_TYPE_DOUBLE => fv.value.d_val,
+                _ => return None,
+            }
+        };
+        if mw.is_finite() && mw > 0.0 {
+            Some(mw / 1000.0)
+        } else {
+            None
+        }
+    }
+
     fn query_process_utilization(&self) -> HashMap<u32, RawProcessUtil> {
         let mut out = HashMap::new();
         let Some(f) = self.syms.get_process_utilization else {
@@ -957,7 +1028,24 @@ impl NvmlMonitor {
             .unwrap_or_else(|e| e.into_inner());
         let last_seen = *cursor;
 
+        // Per `nvml.h`, query required sample count with NULL buffer first so large driver rings
+        // never permanently wedge at a fixed small buffer size.
         let mut cap = 16usize;
+        let mut probe_count: c_uint = 0;
+        // SAFETY: NULL `utilization` with `probe_count == 0` queries required buffer capacity.
+        let rc_probe = unsafe { f(self.device, std::ptr::null_mut(), &mut probe_count, last_seen) };
+        if rc_probe == NVML_ERROR_INSUFFICIENT_SIZE && probe_count > 0 {
+            cap = (probe_count as usize).min(MAX_PROCESS_UTIL_SAMPLES);
+        } else if matches!(
+            rc_probe,
+            NVML_ERROR_NOT_FOUND
+                | NVML_ERROR_NOT_SUPPORTED
+                | NVML_ERROR_NO_PERMISSION
+                | NVML_ERROR_FUNCTION_NOT_FOUND
+        ) {
+            return out;
+        }
+
         for _ in 0..4 {
             let mut buf = vec![NvmlProcessUtilizationSample::default(); cap];
             let mut count: c_uint = cap as c_uint;
@@ -988,19 +1076,15 @@ impl NvmlMonitor {
             } else if rc == NVML_ERROR_INSUFFICIENT_SIZE {
                 let needed = (count as usize)
                     .max(cap.saturating_mul(2))
-                    .min(MAX_PROCESS_QUERY_ENTRIES);
+                    .min(MAX_PROCESS_UTIL_SAMPLES);
                 if needed <= cap {
+                    // Advance cursor past an overflowing initial backlog so subsequent polls recover.
+                    if let Ok(dur) = SystemTime::now().duration_since(UNIX_EPOCH) {
+                        *cursor = (*cursor).max(dur.as_micros() as u64);
+                    }
                     return out;
                 }
                 cap = needed;
-            } else if matches!(
-                rc,
-                NVML_ERROR_NOT_FOUND
-                    | NVML_ERROR_NOT_SUPPORTED
-                    | NVML_ERROR_NO_PERMISSION
-                    | NVML_ERROR_FUNCTION_NOT_FOUND
-            ) {
-                return out;
             } else {
                 return out;
             }
@@ -1074,14 +1158,23 @@ impl NvmlMonitor {
 
     /// Captures a single live NVML [`GpuSnapshot`].
     pub fn snapshot(&self) -> Result<GpuSnapshot> {
-        let mut pwr_mw: c_uint = 0;
-        // SAFETY: Valid NVML device handle and output pointer.
-        let rc_pwr = unsafe { (self.syms.get_power_usage)(self.device, &mut pwr_mw) };
-        let power_w = self.classify_field_rc(
-            "nvmlDeviceGetPowerUsage",
-            rc_pwr,
-            f64::from(pwr_mw) / 1000.0,
-        )?;
+        // Read instantaneous power (preferred over 1-second sliding average on Ampere+/Ada/Blackwell),
+        // hardware energy counter, and sample timestamp together to avoid multi-ioctl skew.
+        let power_w = match self.read_instant_power_w() {
+            Some(w) => Some(w),
+            None => {
+                let mut pwr_mw: c_uint = 0;
+                // SAFETY: Valid NVML device handle and output pointer.
+                let rc_pwr = unsafe { (self.syms.get_power_usage)(self.device, &mut pwr_mw) };
+                self.classify_field_rc(
+                    "nvmlDeviceGetPowerUsage",
+                    rc_pwr,
+                    f64::from(pwr_mw) / 1000.0,
+                )?
+            }
+        };
+        let energy_mj = self.read_energy_mj()?;
+        let timestamp_s = self.origin.elapsed().as_secs_f64();
 
         let mgmt_mw = self.read_power_mw_opt(
             "nvmlDeviceGetPowerManagementLimit",
@@ -1250,13 +1343,12 @@ impl NvmlMonitor {
             None
         };
 
-        let energy_mj = self.read_energy_mj()?;
         let throttle_labels = throttle_mask
             .map(decode_throttle_reasons)
             .unwrap_or_default();
 
         Ok(GpuSnapshot {
-            timestamp_s: self.origin.elapsed().as_secs_f64(),
+            timestamp_s,
             power_w,
             power_limit_w,
             power_management_limit_w,

@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(any(feature = "driver", test))]
 use crate::_internal::http_util::{
-    epoch_ms, parse_http_request, write_http_response, write_json_error,
+    epoch_ms, parse_http_request, validate_same_origin_post, write_http_response, write_json_error,
     write_json_error_with_headers, HttpParseError,
 };
 
@@ -47,6 +47,8 @@ use crate::telemetry::TelemetryProvider;
 const DASHBOARD_HTML: &str = include_str!("../assets/dashboard.html");
 #[cfg(any(feature = "driver", test))]
 const MAX_BODY_BYTES: usize = 64 * 1024;
+#[cfg(feature = "driver")]
+const MAX_CONCURRENT_HTTP_CLIENTS: usize = 64;
 
 /// Configuration for [`serve_monitor`].
 #[derive(Debug, Clone)]
@@ -313,10 +315,14 @@ struct MonitorState {
 impl MonitorState {
     fn read_processes(&self, device: u32) -> ProcessReading {
         // NVML advances its utilization sampling cursor on each query.
-        let mut cache = self.process_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((sampled_at, reading)) = cache.get(&device) {
-            if sampled_at.elapsed() < Duration::from_millis(self.interval_ms.max(1000)) {
-                return reading.clone();
+        // Release the cache mutex before performing the blocking NVML ioctl.
+        let min_age = Duration::from_millis(self.interval_ms.max(1000));
+        {
+            let cache = self.process_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((sampled_at, reading)) = cache.get(&device) {
+                if sampled_at.elapsed() < min_age {
+                    return reading.clone();
+                }
             }
         }
         let reading = match self.provider.running_processes(device) {
@@ -329,6 +335,7 @@ impl MonitorState {
                 process_error: Some(error.to_string()),
             },
         };
+        let mut cache = self.process_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.insert(device, (Instant::now(), reading.clone()));
         reading
     }
@@ -429,6 +436,13 @@ fn handle_client(mut stream: TcpStream, state: Arc<MonitorState>) {
             Err(_) => return,
         }
     };
+
+    if req.method == "POST" {
+        if let Err(reason) = validate_same_origin_post(&req) {
+            write_json_error(&mut stream, "403 Forbidden", reason);
+            return;
+        }
+    }
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => {
@@ -560,7 +574,8 @@ fn handle_client(mut stream: TcpStream, state: Arc<MonitorState>) {
             let parsed: std::result::Result<PowerCapRequest, _> = serde_json::from_slice(&req.body);
             match parsed {
                 Ok(cap_req) => {
-                    let dev_idx = cap_req.device_index.unwrap_or(0);
+                    let default_dev = state.monitored_device_index.max(0) as u32;
+                    let dev_idx = cap_req.device_index.unwrap_or(default_dev);
                     if !cap_req.watts.is_finite() || cap_req.watts <= 0.0 {
                         write_json_error(
                             &mut stream,
@@ -817,11 +832,39 @@ pub fn serve_monitor_with_cluster(
         }
         println!("Press Ctrl+C to stop.");
 
+        struct ActiveClientGuard(Arc<AtomicUsize>);
+        impl Drop for ActiveClientGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let active_clients = Arc::new(AtomicUsize::new(0));
+
         for incoming in listener.incoming() {
             match incoming {
-                Ok(stream) => {
+                Ok(mut stream) => {
+                    let prev = active_clients.fetch_add(1, Ordering::AcqRel);
+                    if prev >= MAX_CONCURRENT_HTTP_CLIENTS {
+                        active_clients.fetch_sub(1, Ordering::AcqRel);
+                        write_json_error(
+                            &mut stream,
+                            "503 Service Unavailable",
+                            "Too many concurrent monitor connections",
+                        );
+                        continue;
+                    }
                     let st = Arc::clone(&state);
-                    thread::spawn(move || handle_client(stream, st));
+                    let guard = ActiveClientGuard(Arc::clone(&active_clients));
+                    if thread::Builder::new()
+                        .name("coreweir-http".to_string())
+                        .spawn(move || {
+                            let _client_guard = guard;
+                            handle_client(stream, st);
+                        })
+                        .is_err()
+                    {
+                        // Guard drops automatically here and decrements `active_clients`.
+                    }
                 }
                 Err(err) => {
                     eprintln!("Monitor accept error: {err}");

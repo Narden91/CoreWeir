@@ -748,3 +748,267 @@ fn active_workload_sm_optimization_preserves_continuity_and_crc() {
     assert!(report.probe_paused_during_busy);
     assert_eq!(report.spin_probes_during_busy, 0);
 }
+
+#[test]
+fn idle_browsers_do_not_false_alert_and_laptop_power_tailor_anchors_enforced_limit() {
+    let caps = DeviceCapabilities {
+        device_index: 0,
+        name: "NVIDIA GeForce RTX 5080 Laptop GPU".to_string(),
+        vendor: GpuVendor::Nvidia,
+        compute_capability: Some("12.0".to_string()),
+        total_compute_units: 60,
+        min_partition_size: 8,
+        partition_alignment: 8,
+        l2_cache_bytes: 48 * 1024 * 1024,
+        total_memory_bytes: 16 * 1024 * 1024 * 1024,
+        pci_bus_id: Some("00000000:01:00.0".to_string()),
+        partition_capability: PartitionCapability::HardwareGreenContext,
+        supports_balanced_wq: true,
+        supports_power_cap: false,
+        supports_hw_energy: true,
+        power_bounds_w: Some((5.0, 130.0)),
+        power_default_limit_w: Some(80.0),
+    };
+    let unpart = PartitionProfile {
+        index: 0,
+        label: "unpartitioned".to_string(),
+        compute_units_per_class: vec![60, 60],
+        urgent_units: 60,
+        background_units: 60,
+        is_partitioned: false,
+        capability: PartitionCapability::HardwareGreenContext,
+        urgent_stream: 0,
+        background_stream: 0,
+    };
+    let sliced = PartitionProfile {
+        index: 1,
+        label: "green_16u_44b".to_string(),
+        compute_units_per_class: vec![16, 44],
+        urgent_units: 16,
+        background_units: 44,
+        is_partitioned: true,
+        capability: PartitionCapability::HardwareGreenContext,
+        urgent_stream: 0,
+        background_stream: 0,
+    };
+
+    // 1. Two idle browser C+G processes at 2% GPU util must NOT trigger contention alert.
+    let idle_snap = GpuSnapshot {
+        gpu_util_pct: Some(2),
+        mem_util_pct: Some(3),
+        temp_c: Some(47),
+        temp_slowdown_c: Some(87),
+        power_w: Some(14.5),
+        power_limit_w: Some(55.0),
+        power_default_limit_w: Some(80.0),
+        ..GpuSnapshot::default()
+    };
+    let idle_browsers = vec![
+        GpuProcessInfo {
+            pid: 4040,
+            kind: GpuProcessKind::ComputeAndGraphics,
+            used_gpu_memory_bytes: None,
+            sm_util_pct: None,
+            mem_util_pct: None,
+            enc_util_pct: None,
+            dec_util_pct: None,
+        },
+        GpuProcessInfo {
+            pid: 16468,
+            kind: GpuProcessKind::ComputeAndGraphics,
+            used_gpu_memory_bytes: None,
+            sm_util_pct: None,
+            mem_util_pct: None,
+            enc_util_pct: None,
+            dec_util_pct: None,
+        },
+    ];
+    let mut detector = MisuseDetector::new();
+    let idle_alerts = detector.evaluate(&idle_snap, Some(&caps), Some(&unpart), &idle_browsers);
+    assert!(
+        !idle_alerts
+            .iter()
+            .any(|a| a.kind == MisuseKind::UnisolatedMultiProcessContention),
+        "idle browser processes must not false-trigger contention: {idle_alerts:?}"
+    );
+
+    // 2. Active external compute processes still trigger contention even when internal slice is active.
+    let active_procs = vec![
+        GpuProcessInfo {
+            pid: 2001,
+            kind: GpuProcessKind::Compute,
+            used_gpu_memory_bytes: Some(512 * 1024 * 1024),
+            sm_util_pct: Some(45),
+            mem_util_pct: Some(10),
+            enc_util_pct: None,
+            dec_util_pct: None,
+        },
+        GpuProcessInfo {
+            pid: 2002,
+            kind: GpuProcessKind::Compute,
+            used_gpu_memory_bytes: Some(512 * 1024 * 1024),
+            sm_util_pct: Some(40),
+            mem_util_pct: Some(15),
+            enc_util_pct: None,
+            dec_util_pct: None,
+        },
+    ];
+    let active_alerts = detector.evaluate(&idle_snap, Some(&caps), Some(&sliced), &active_procs);
+    assert!(
+        active_alerts
+            .iter()
+            .any(|a| a.kind == MisuseKind::UnisolatedMultiProcessContention),
+        "active multi-process external contention must remain visible under internal slicing"
+    );
+
+    // 3. Laptop PowerTailor must anchor on enforced 55 W (< 80 W default) and never recommend > 55 W.
+    let warm_laptop = GpuSnapshot {
+        temp_c: Some(81),
+        temp_slowdown_c: Some(87),
+        power_limit_w: Some(55.0),
+        power_default_limit_w: Some(80.0),
+        gpu_util_pct: Some(80),
+        mem_util_pct: Some(25),
+        ..GpuSnapshot::default()
+    };
+    let target = PowerTailorAdvisor::compute_bounded_target_w(Some(&caps), &warm_laptop, None)
+        .expect("bounded target");
+    assert!(
+        target <= 55.0 * 0.90 + 1e-6,
+        "expected thermal trim below enforced 55 W (<= 49.5 W), got {target:.2} W"
+    );
+
+    // 3b. Writable desktop AutoCap must NOT exponentially ratchet (0.90^k) when NVML reflects
+    //     a previously written lower `power_management_limit_w`, and must recover to default once cool.
+    let desktop_caps = DeviceCapabilities {
+        supports_power_cap: true,
+        power_bounds_w: Some((100.0, 300.0)),
+        power_default_limit_w: Some(200.0),
+        ..caps.clone()
+    };
+    let warm_after_cap = GpuSnapshot {
+        temp_c: Some(81),
+        temp_slowdown_c: Some(87),
+        power_management_limit_w: Some(180.0),
+        power_limit_w: Some(180.0),
+        power_default_limit_w: Some(200.0),
+        gpu_util_pct: Some(85),
+        mem_util_pct: Some(30),
+        ..GpuSnapshot::default()
+    };
+    let stable_target =
+        PowerTailorAdvisor::compute_bounded_target_w(Some(&desktop_caps), &warm_after_cap, None)
+            .expect("writable bounded target");
+    assert!(
+        (stable_target - 180.0).abs() < 1e-6,
+        "writable AutoCap must stay anchored at 0.90*default (180 W) without ratcheting, got {stable_target:.2} W"
+    );
+    let cooled_after_cap = GpuSnapshot {
+        temp_c: Some(60),
+        temp_slowdown_c: Some(87),
+        power_management_limit_w: Some(180.0),
+        power_limit_w: Some(180.0),
+        power_default_limit_w: Some(200.0),
+        gpu_util_pct: Some(85),
+        mem_util_pct: Some(30),
+        ..GpuSnapshot::default()
+    };
+    let recovered_target =
+        PowerTailorAdvisor::compute_bounded_target_w(Some(&desktop_caps), &cooled_after_cap, None)
+            .expect("recovered target");
+    assert!(
+        (recovered_target - 200.0).abs() < 1e-6,
+        "writable AutoCap must recover to default 200 W once cooled, got {recovered_target:.2} W"
+    );
+
+    // 4. Repeated ticks with PowerTailor enabled must not flood the decision log.
+    let mut engine = DesktopEngine::new(DesktopConfig {
+        power_tailor_enabled: true,
+        ..DesktopConfig::default()
+    });
+    for _ in 0..20 {
+        engine.tick();
+    }
+    let snap = engine.snapshot();
+    let advisory_entries = snap
+        .decisions
+        .iter()
+        .filter(|d| d.action == "power_tailor_advisory")
+        .count();
+    assert!(
+        advisory_entries <= 1,
+        "power_tailor_advisory flooded decision log: {advisory_entries} entries"
+    );
+}
+
+#[test]
+fn loopback_control_bridge_serves_policy_observes_admits_and_blocks_csrf() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    use coreweir_desktop::control_bridge::{
+        BridgeAdmitResponse, BridgePolicyResponse, DesktopControlBridge,
+    };
+
+    let mut engine = DesktopEngine::new(DesktopConfig::default());
+    engine.tick();
+    let bridge = DesktopControlBridge::start(0, engine.control_bridge_handle())
+        .expect("start loopback desktop control bridge");
+    let addr = bridge.local_addr();
+    assert!(addr.ip().is_loopback());
+
+    let send_raw = |raw: &[u8]| -> String {
+        let mut s = TcpStream::connect(addr).expect("connect bridge");
+        s.write_all(raw).expect("write request");
+        let mut out = String::new();
+        s.read_to_string(&mut out).expect("read response");
+        out
+    };
+
+    // 1. GET /api/policy returns live optimizer state.
+    let policy_resp = send_raw(b"GET /api/policy HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(policy_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+    let (_, body) = policy_resp.split_once("\r\n\r\n").expect("http split");
+    let pol: BridgePolicyResponse = serde_json::from_str(body).expect("valid policy json");
+    assert_eq!(pol.connected_workloads, 0);
+
+    // 2. Cross-origin browser POST is rejected with 403 Forbidden.
+    let csrf_body = r#"{"q_waiting":1,"queue_delay_ms":0.5}"#;
+    let csrf_req = format!(
+        "POST /api/admit HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.example\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{csrf_body}",
+        addr.port(),
+        csrf_body.len()
+    );
+    let csrf_resp = send_raw(csrf_req.as_bytes());
+    assert!(
+        csrf_resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "expected 403 CSRF rejection, got: {csrf_resp}"
+    );
+
+    // 3. Local POST /api/observe updates connected_workloads and returns live policy.
+    let obs_body = r#"{"workload_id":"pytest_demo","latencies_ms":[0.5,0.6,0.7],"urgent_ops_completed":3,"bg_progress":10.0,"energy_j":4.0,"duration_s":0.2}"#;
+    let obs_req = format!(
+        "POST /api/observe HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{obs_body}",
+        addr.port(),
+        obs_body.len()
+    );
+    let obs_resp = send_raw(obs_req.as_bytes());
+    assert!(obs_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+    let (_, obs_json) = obs_resp.split_once("\r\n\r\n").expect("http split");
+    let pol_after: BridgePolicyResponse = serde_json::from_str(obs_json).expect("policy json");
+    assert_eq!(pol_after.connected_workloads, 1);
+
+    // 4. Local POST /api/admit returns valid admission JSON.
+    let admit_body = r#"{"q_waiting":2,"queue_delay_ms":0.4}"#;
+    let admit_req = format!(
+        "POST /api/admit HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{admit_body}",
+        addr.port(),
+        admit_body.len()
+    );
+    let admit_resp = send_raw(admit_req.as_bytes());
+    assert!(admit_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+    let (_, admit_json) = admit_resp.split_once("\r\n\r\n").expect("http split");
+    let _: BridgeAdmitResponse = serde_json::from_str(admit_json).expect("admit json");
+
+    drop(bridge);
+}

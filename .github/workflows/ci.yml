@@ -72,5 +72,8 @@ jobs:
       - name: CLI smoke check — coreweir-cluster hierarchy --help
         run: cargo run -p coreweir-cluster -- hierarchy --help
 
+      - name: CLI smoke check — coreweir-desktop --headless-check
+        run: cargo run -p coreweir-desktop -- --headless-check --ticks 5 --json
+
       - name: Example compile check — hierarchical_control
         run: cargo check -p coreweir-cluster --examples

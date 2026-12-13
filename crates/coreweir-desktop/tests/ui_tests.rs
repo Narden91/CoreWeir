@@ -255,6 +255,9 @@ fn sample_available_snapshot() -> DesktopSnapshot {
             active_cap_seconds: 100.8,
             app_gpu_vram_bytes: Some(0),
             lazy_cuda_vram_reclaimed_bytes: Some(184 * 1024 * 1024),
+            profiles_swept: 3,
+            energy_discrepancy_pct: Some(2.4),
+            triad_control_p99_ms: Some(0.68),
             last_ab: Some(AbSavingsMetrics {
                 baseline_profile: "unpartitioned".to_string(),
                 optimized_profile: "green_16u_44b".to_string(),

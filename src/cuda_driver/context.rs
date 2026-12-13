@@ -1587,7 +1587,11 @@ impl DriverContext {
             ));
         }
 
-        Ok(DriverGraphExec::new(Arc::clone(&self.inner), graph_exec))
+        Ok(DriverGraphExec::new_with_buffers(
+            Arc::clone(&self.inner),
+            graph_exec,
+            vec![smids.retain_alloc()],
+        ))
     }
 
     /// Launches `kernel_urgent_reduce` on `stream`.

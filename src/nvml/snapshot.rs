@@ -352,6 +352,10 @@ pub struct EnergyWindow {
     /// Honest energy source identifier (`"nvml_hardware_counter"`,
     /// `"nvml_power_trapezoid"`, or `"amd_sysfs_trapezoid"`).
     pub energy_source: String,
+    /// Relative percentage discrepancy `|hw - trap| / max(hw, trap) * 100` when both hardware
+    /// counter and trapezoidal power integral are available and positive (`None` otherwise).
+    #[serde(default)]
+    pub energy_discrepancy_pct: Option<f64>,
 }
 
 fn format_energy_source(source_prefix: &str, use_counter: bool) -> String {
@@ -401,6 +405,7 @@ fn compute_energy_window_inner(
             samples: 0,
             power_samples: 0,
             energy_source: format_energy_source(source_prefix, false),
+            energy_discrepancy_pct: None,
         };
     }
 
@@ -488,7 +493,7 @@ fn compute_energy_window_inner(
     let bound_w = max_power_bound_w
         .filter(|w| w.is_finite() && *w > 0.0)
         .unwrap_or(0.0);
-    let max_plausible_power_w = bound_w.max(max_limit_w).max(peak_power_w).max(1000.0);
+    let max_plausible_power_w = bound_w.max(max_limit_w).max(peak_power_w).max(250.0);
     let plausibility_cap_j = max_plausible_power_w * dur * 2.0;
 
     let (hw_energy_j, hw_energy_valid) = match (start_energy_mj, end_energy_mj) {
@@ -515,6 +520,12 @@ fn compute_energy_window_inner(
         trap_j
     };
     let energy_source = format_energy_source(source_prefix, use_counter);
+    let energy_discrepancy_pct = match (hw_energy_j, trap_j) {
+        (Some(hw), trap) if hw > 1e-6 && trap > 1e-6 => {
+            Some(((hw - trap).abs() / hw.max(trap)) * 100.0)
+        }
+        _ => None,
+    };
 
     EnergyWindow {
         duration_s: dur,
@@ -534,6 +545,7 @@ fn compute_energy_window_inner(
         samples: samples.len(),
         power_samples,
         energy_source,
+        energy_discrepancy_pct,
     }
 }
 

@@ -254,25 +254,53 @@ impl MisuseDetector {
             });
         }
 
-        // 5. Unisolated multi-process contention (>= 2 active GPU processes while unpartitioned).
-        let is_unpartitioned = active_profile.is_none_or(|p| !p.is_partitioned);
-        if is_unpartitioned && processes.len() >= 2 {
-            let pids: Vec<u32> = processes.iter().map(|p| p.pid).collect();
+        // 5. Unisolated multi-process contention (>= 2 active GPU processes contending).
+        // Ignore idle Graphics / ComputeAndGraphics desktop compositor or browser processes
+        // when the GPU is idle so we do not emit false warnings at 0% load.
+        let agg_gpu_util = snap.gpu_util_pct.unwrap_or(0);
+        let active_procs: Vec<&GpuProcessInfo> = processes
+            .iter()
+            .filter(|p| {
+                p.kind == GpuProcessKind::Compute
+                    || p.sm_util_pct.is_some_and(|u| u > 5)
+                    || p.mem_util_pct.is_some_and(|u| u > 5)
+            })
+            .collect();
+        let contended_procs: &[GpuProcessInfo] = if active_procs.len() >= 2 {
+            processes
+        } else if agg_gpu_util >= 15 && processes.len() >= 2 {
+            // Under Windows WDDM, per-process utilization may be unavailable even during real load.
+            processes
+        } else {
+            &[]
+        };
+
+        if contended_procs.len() >= 2 {
+            let pids: Vec<u32> = if active_procs.len() >= 2 {
+                active_procs.iter().map(|p| p.pid).collect()
+            } else {
+                contended_procs.iter().map(|p| p.pid).collect()
+            };
             let pid_text = pids
                 .iter()
                 .map(|p| p.to_string())
                 .collect::<Vec<_>>()
                 .join(", ");
+            let partitioned_note = if active_profile.is_some_and(|p| p.is_partitioned) {
+                " (in-process Green Context does not isolate external OS processes)"
+            } else {
+                " unpartitioned"
+            };
             out.push(MisuseAlert {
                 kind: MisuseKind::UnisolatedMultiProcessContention,
                 severity: MisuseSeverity::Warning,
                 title: "Unisolated multi-process GPU contention".to_string(),
                 detail: format!(
-                    "{} GPU processes active unpartitioned (PIDs: [{pid_text}])",
+                    "{} active GPU processes{partitioned_note} (PIDs: [{pid_text}])",
                     pids.len()
                 ),
                 recommendation:
-                    "Route cooperative workloads through CoreWeir `ExternalStream` / `coreweir` library API (or Linux CUDA MPS) to isolate SM slices."
+                    "Route cooperative workloads through CoreWeir `ExternalStream` / loopback bridge (or Linux CUDA MPS) to isolate SM slices."
                         .to_string(),
                 pids,
             });
@@ -474,22 +502,47 @@ impl PowerTailorAdvisor {
             return None;
         }
 
-        let nominal_w = caps
+        // Anchor on the fixed hardware default limit when management power limits are writable so
+        // repeated `AutoCap` writes cannot ratchet the cap down (`0.90^k`). On read-only laptop
+        // VBIOSes where `power_management_limit_w` is `None` (e.g. 55 W enforced vs 80 W default),
+        // anchor on `min(default_w, enforced_limit_w)` so advisories stay below the active ceiling.
+        let default_w = caps
             .and_then(|c| c.power_default_limit_w)
             .or(snap.power_default_limit_w)
-            .or(snap.power_limit_w)
-            .unwrap_or(max_w)
-            .clamp(min_w, max_w);
+            .filter(|w| w.is_finite() && *w > 0.0);
+        let readonly_enforced_w = if snap.power_management_limit_w.is_none() {
+            snap.power_limit_w.filter(|w| w.is_finite() && *w > 0.0)
+        } else {
+            None
+        };
+        let nominal_w = match (default_w, readonly_enforced_w) {
+            (Some(def), Some(enf)) => def.min(enf),
+            (Some(def), None) => def,
+            (None, Some(enf)) => enf,
+            (None, None) => snap
+                .power_management_limit_w
+                .or(snap.power_limit_w)
+                .filter(|w| w.is_finite() && *w > 0.0)
+                .unwrap_or(max_w),
+        }
+        .clamp(min_w, max_w);
 
         let mut candidate = roofline_rec_w
             .filter(|w| w.is_finite() && *w > 0.0)
             .unwrap_or(nominal_w);
 
-        // Apply protective thermal trim when headroom tightens below 12 C.
+        // Apply protective thermal trim when headroom tightens below 14 C.
         if snap.is_thermal_throttled() || snap.thermal_headroom_c().is_some_and(|h| h < 8.0) {
             candidate = candidate.min(nominal_w * 0.90);
         } else if snap.thermal_headroom_c().is_some_and(|h| h < 14.0) {
             candidate = candidate.min(nominal_w * 0.95);
+        } else if roofline_rec_w.is_none()
+            && snap.mem_util_pct.is_some_and(|m| m >= 55)
+            && snap.gpu_util_pct.is_some_and(|g| (15..75).contains(&g))
+        {
+            // Memory-bandwidth-bound load with spare core headroom: trim core board power slightly
+            // to improve Joules/op without starving GDDR7 channels.
+            candidate = candidate.min(nominal_w * 0.92);
         }
 
         Some(candidate.clamp(min_w, max_w))

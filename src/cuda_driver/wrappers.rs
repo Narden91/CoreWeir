@@ -115,6 +115,11 @@ impl DriverStream {
         if self.handle.is_null() {
             return Ok(());
         }
+        // SAFETY: Bind owning CUDA context so `Send` streams work on any host thread.
+        self.inner.driver.check(
+            unsafe { (self.inner.driver.syms.ctx_set_current)(self.inner.ctx) },
+            "cuCtxSetCurrent",
+        )?;
         // SAFETY: `self.handle` is a live owned `CUstream`.
         self.inner.driver.check(
             unsafe { (self.inner.driver.syms.stream_synchronize)(self.handle) },
@@ -128,9 +133,11 @@ impl DriverStream {
         if h.is_null() {
             return Ok(());
         }
-        // SAFETY: Synchronizes before destroying stream once.
+        // SAFETY: Bind owning CUDA context before synchronizing and destroying stream once.
+        let r_ctx = unsafe { (self.inner.driver.syms.ctx_set_current)(self.inner.ctx) };
         let r_sync = unsafe { (self.inner.driver.syms.stream_synchronize)(h) };
         let r_dest = unsafe { (self.inner.driver.syms.stream_destroy)(h) };
+        self.inner.driver.check(r_ctx, "cuCtxSetCurrent")?;
         self.inner.driver.check(r_sync, "cuStreamSynchronize")?;
         self.inner.driver.check(r_dest, "cuStreamDestroy_v2")
     }
@@ -168,6 +175,11 @@ impl DriverEvent {
 
     /// Records this event onto `stream`.
     pub fn record(&self, stream: DriverStreamRef<'_>) -> Result<()> {
+        // SAFETY: Bind owning context for `Send` event safety across threads.
+        self.inner.driver.check(
+            unsafe { (self.inner.driver.syms.ctx_set_current)(self.inner.ctx) },
+            "cuCtxSetCurrent",
+        )?;
         // SAFETY: `self.handle` and `stream.raw()` are live CUDA handles.
         self.inner.driver.check(
             unsafe { (self.inner.driver.syms.event_record)(self.handle, stream.raw()) },
@@ -177,6 +189,11 @@ impl DriverEvent {
 
     /// Non-blocking completion check (`Ok(true)` when completed).
     pub fn query(&self) -> Result<bool> {
+        // SAFETY: Bind owning context for `Send` event safety across threads.
+        self.inner.driver.check(
+            unsafe { (self.inner.driver.syms.ctx_set_current)(self.inner.ctx) },
+            "cuCtxSetCurrent",
+        )?;
         // SAFETY: `self.handle` is a live CUDA event.
         let rc = unsafe { (self.inner.driver.syms.event_query)(self.handle) };
         if rc == CUDA_SUCCESS {
@@ -190,6 +207,11 @@ impl DriverEvent {
 
     /// Blocks until this event completes.
     pub fn synchronize(&self) -> Result<()> {
+        // SAFETY: Bind owning context for `Send` event safety across threads.
+        self.inner.driver.check(
+            unsafe { (self.inner.driver.syms.ctx_set_current)(self.inner.ctx) },
+            "cuCtxSetCurrent",
+        )?;
         // SAFETY: `self.handle` is a live CUDA event.
         self.inner.driver.check(
             unsafe { (self.inner.driver.syms.event_synchronize)(self.handle) },
@@ -199,6 +221,11 @@ impl DriverEvent {
 
     /// Computes elapsed GPU milliseconds between `self` (start) and `end`.
     pub fn elapsed_ms(&self, end: &DriverEvent) -> Result<f32> {
+        // SAFETY: Bind owning context for `Send` event safety across threads.
+        self.inner.driver.check(
+            unsafe { (self.inner.driver.syms.ctx_set_current)(self.inner.ctx) },
+            "cuCtxSetCurrent",
+        )?;
         let mut ms = 0.0f32;
         // SAFETY: Both events are live timing-enabled CUDA events.
         self.inner.driver.check(
@@ -215,9 +242,35 @@ impl Drop for DriverEvent {
     fn drop(&mut self) {
         let h = std::mem::replace(&mut self.handle, std::ptr::null_mut());
         if !h.is_null() {
-            // SAFETY: Destroys event once on drop.
+            // SAFETY: Bind owning context and destroy event once on drop.
             unsafe {
+                let _ = (self.inner.driver.syms.ctx_set_current)(self.inner.ctx);
                 let _ = (self.inner.driver.syms.event_destroy)(h);
+            }
+        }
+    }
+}
+
+/// Ref-counted device allocation backing [`DriverBuffer`] and retained by captured [`DriverGraphExec`].
+pub(super) struct DriverBufferAlloc {
+    inner: Arc<DriverContextInner>,
+    ptr: CuDevicePtr,
+    bytes: usize,
+}
+
+// SAFETY: Device memory handle is freed once when the final `Arc` reference drops.
+unsafe impl Send for DriverBufferAlloc {}
+// SAFETY: Shared references only read immutable `ptr`/`bytes`/`inner`; mutation stays gated by `&mut DriverBuffer`.
+unsafe impl Sync for DriverBufferAlloc {}
+
+impl Drop for DriverBufferAlloc {
+    fn drop(&mut self) {
+        let ptr = std::mem::replace(&mut self.ptr, 0);
+        if ptr != 0 {
+            // SAFETY: Bind context and free device pointer once when no buffer or captured graph retains it.
+            unsafe {
+                let _ = (self.inner.driver.syms.ctx_set_current)(self.inner.ctx);
+                let _ = (self.inner.driver.syms.mem_free)(ptr);
             }
         }
     }
@@ -225,9 +278,7 @@ impl Drop for DriverEvent {
 
 /// RAII CUDA driver device buffer (`Send + !Sync`).
 pub struct DriverBuffer {
-    inner: Arc<DriverContextInner>,
-    ptr: CuDevicePtr,
-    bytes: usize,
+    alloc: Arc<DriverBufferAlloc>,
     _not_sync: NotSync,
 }
 
@@ -241,56 +292,64 @@ impl DriverBuffer {
         bytes: usize,
     ) -> Self {
         Self {
-            inner,
-            ptr,
-            bytes,
+            alloc: Arc::new(DriverBufferAlloc { inner, ptr, bytes }),
             _not_sync: PhantomData,
         }
     }
 
+    pub(super) fn retain_alloc(&self) -> Arc<DriverBufferAlloc> {
+        Arc::clone(&self.alloc)
+    }
+
     /// Raw device pointer (`CUdeviceptr`).
     pub fn ptr(&self) -> CuDevicePtr {
-        self.ptr
+        self.alloc.ptr
     }
 
     /// Allocation size in bytes.
     pub fn bytes(&self) -> usize {
-        self.bytes
+        self.alloc.bytes
     }
 
     /// CUDA device ordinal on which this buffer was allocated.
     pub fn device_index(&self) -> i32 {
-        self.inner.device_index
+        self.alloc.inner.device_index
     }
 
     /// Sets `count` 32-bit words to `val` and synchronizes the default stream.
     pub fn memset_i32(&mut self, val: i32, count: i32) -> Result<()> {
-        if count < 0 || (count as usize) * 4 > self.bytes {
+        if count < 0 || (count as usize) * 4 > self.alloc.bytes {
             return Err(CoreWeirError::Cuda {
                 code: -1,
                 message: format!(
                     "memset_i32 count={count} out of range for {} bytes",
-                    self.bytes
+                    self.alloc.bytes
                 ),
             });
         }
         if count == 0 {
             return Ok(());
         }
-        // SAFETY: Ensure owning context is active before memset.
-        self.inner.driver.check(
-            unsafe { (self.inner.driver.syms.ctx_set_current)(self.inner.ctx) },
+        // SAFETY: Bind owning context before memset.
+        self.alloc.inner.driver.check(
+            unsafe { (self.alloc.inner.driver.syms.ctx_set_current)(self.alloc.inner.ctx) },
             "cuCtxSetCurrent",
         )?;
-        // SAFETY: `self.ptr` owns at least `count * 4` bytes on device.
-        self.inner.driver.check(
-            unsafe { (self.inner.driver.syms.memset_d32)(self.ptr, val as c_uint, count as usize) },
+        // SAFETY: `self.alloc.ptr` owns at least `count * 4` bytes on device.
+        self.alloc.inner.driver.check(
+            unsafe {
+                (self.alloc.inner.driver.syms.memset_d32)(
+                    self.alloc.ptr,
+                    val as c_uint,
+                    count as usize,
+                )
+            },
             "cuMemsetD32_v2",
         )?;
         // Synchronize legacy default stream so non-blocking stream probes never race with memset.
         // SAFETY: Null stream synchronizes default-stream memset.
-        self.inner.driver.check(
-            unsafe { (self.inner.driver.syms.stream_synchronize)(std::ptr::null_mut()) },
+        self.alloc.inner.driver.check(
+            unsafe { (self.alloc.inner.driver.syms.stream_synchronize)(std::ptr::null_mut()) },
             "cuStreamSynchronize(null)",
         )
     }
@@ -298,24 +357,28 @@ impl DriverBuffer {
     /// Copies a host slice (`CudaPod`) to device memory.
     pub fn copy_from_slice_h2d<T: CudaPod>(&mut self, src: &[T]) -> Result<()> {
         let copy_bytes = std::mem::size_of_val(src);
-        if copy_bytes > self.bytes {
+        if copy_bytes > self.alloc.bytes {
             return Err(CoreWeirError::Cuda {
                 code: -4,
-                message: format!("H2D copy {copy_bytes} > buffer {}", self.bytes),
+                message: format!("H2D copy {copy_bytes} > buffer {}", self.alloc.bytes),
             });
         }
         if copy_bytes == 0 {
             return Ok(());
         }
         // SAFETY: Bind owning context before transfer.
-        self.inner.driver.check(
-            unsafe { (self.inner.driver.syms.ctx_set_current)(self.inner.ctx) },
+        self.alloc.inner.driver.check(
+            unsafe { (self.alloc.inner.driver.syms.ctx_set_current)(self.alloc.inner.ctx) },
             "cuCtxSetCurrent",
         )?;
         // SAFETY: Valid host slice and device allocation.
-        self.inner.driver.check(
+        self.alloc.inner.driver.check(
             unsafe {
-                (self.inner.driver.syms.memcpy_htod)(self.ptr, src.as_ptr().cast(), copy_bytes)
+                (self.alloc.inner.driver.syms.memcpy_htod)(
+                    self.alloc.ptr,
+                    src.as_ptr().cast(),
+                    copy_bytes,
+                )
             },
             "cuMemcpyHtoD_v2",
         )
@@ -324,40 +387,31 @@ impl DriverBuffer {
     /// Copies device memory into a host slice (`CudaPod`).
     pub fn copy_to_slice_d2h<T: CudaPod>(&self, dst: &mut [T]) -> Result<()> {
         let copy_bytes = std::mem::size_of_val(dst);
-        if copy_bytes > self.bytes {
+        if copy_bytes > self.alloc.bytes {
             return Err(CoreWeirError::Cuda {
                 code: -4,
-                message: format!("D2H copy {copy_bytes} > buffer {}", self.bytes),
+                message: format!("D2H copy {copy_bytes} > buffer {}", self.alloc.bytes),
             });
         }
         if copy_bytes == 0 {
             return Ok(());
         }
         // SAFETY: Bind owning context before transfer.
-        self.inner.driver.check(
-            unsafe { (self.inner.driver.syms.ctx_set_current)(self.inner.ctx) },
+        self.alloc.inner.driver.check(
+            unsafe { (self.alloc.inner.driver.syms.ctx_set_current)(self.alloc.inner.ctx) },
             "cuCtxSetCurrent",
         )?;
         // SAFETY: Valid host slice and device allocation.
-        self.inner.driver.check(
+        self.alloc.inner.driver.check(
             unsafe {
-                (self.inner.driver.syms.memcpy_dtoh)(dst.as_mut_ptr().cast(), self.ptr, copy_bytes)
+                (self.alloc.inner.driver.syms.memcpy_dtoh)(
+                    dst.as_mut_ptr().cast(),
+                    self.alloc.ptr,
+                    copy_bytes,
+                )
             },
             "cuMemcpyDtoH_v2",
         )
-    }
-}
-
-impl Drop for DriverBuffer {
-    fn drop(&mut self) {
-        let ptr = std::mem::replace(&mut self.ptr, 0);
-        if ptr != 0 {
-            // SAFETY: Bind context and free device pointer once on drop.
-            unsafe {
-                let _ = (self.inner.driver.syms.ctx_set_current)(self.inner.ctx);
-                let _ = (self.inner.driver.syms.mem_free)(ptr);
-            }
-        }
     }
 }
 
@@ -467,8 +521,12 @@ impl DriverGreenSplit {
             }
         };
 
-        // SAFETY: Synchronize before destroying streams & Green Contexts.
+        // SAFETY: Bind owning context and synchronize before destroying streams & Green Contexts.
         unsafe {
+            record(
+                (self.inner.driver.syms.ctx_set_current)(self.inner.ctx),
+                "cuCtxSetCurrent",
+            );
             if !s_u.is_null() {
                 record(
                     (self.inner.driver.syms.stream_synchronize)(s_u),
@@ -616,8 +674,12 @@ impl DriverGreenNwaySplit {
             }
         };
 
-        // SAFETY: Synchronize all partition streams before destroying streams & Green Contexts.
+        // SAFETY: Bind owning context and synchronize all partition streams before destroying streams & Green Contexts.
         unsafe {
+            record(
+                (self.inner.driver.syms.ctx_set_current)(self.inner.ctx),
+                "cuCtxSetCurrent",
+            );
             for &raw_s in &streams {
                 if raw_s != 0 {
                     let s = u64_to_cu_stream_unchecked(raw_s);
@@ -662,6 +724,8 @@ impl Drop for DriverGreenNwaySplit {
 pub struct DriverGraphExec {
     inner: Arc<DriverContextInner>,
     handle: CuGraphExec,
+    // Keep captured device buffers allocated until the executable graph is destroyed.
+    retained_buffers: Vec<Arc<DriverBufferAlloc>>,
     closed: bool,
     _not_sync: NotSync,
 }
@@ -670,10 +734,15 @@ pub struct DriverGraphExec {
 unsafe impl Send for DriverGraphExec {}
 
 impl DriverGraphExec {
-    pub(super) fn new(inner: Arc<DriverContextInner>, handle: CuGraphExec) -> Self {
+    pub(super) fn new_with_buffers(
+        inner: Arc<DriverContextInner>,
+        handle: CuGraphExec,
+        retained_buffers: Vec<Arc<DriverBufferAlloc>>,
+    ) -> Self {
         Self {
             inner,
             handle,
+            retained_buffers,
             closed: false,
             _not_sync: PhantomData,
         }
@@ -707,14 +776,20 @@ impl DriverGraphExec {
                 code: -5,
                 message: "Driver does not export CUDA Graph API symbols".to_string(),
             })?;
-        // SAFETY: `self.handle` is a live `CUgraphExec` and `stream` borrows a live `CUstream`.
+        // SAFETY: Bind owning context for `Send` graph safety across threads.
+        self.inner.driver.check(
+            unsafe { (self.inner.driver.syms.ctx_set_current)(self.inner.ctx) },
+            "cuCtxSetCurrent",
+        )?;
+        // SAFETY: `self.handle` is a live `CUgraphExec`, `retained_buffers` keeps captured device pointers valid,
+        // and `stream` borrows a live `CUstream`.
         self.inner.driver.check(
             unsafe { (g.graph_launch)(self.handle, stream.raw()) },
             "cuGraphLaunch",
         )
     }
 
-    /// Destroys the underlying `CUgraphExec` handle and zeroes it.
+    /// Destroys the underlying `CUgraphExec` handle, zeroes it, and releases retained buffer refs.
     pub fn close(&mut self) -> Result<()> {
         if self.closed {
             return Ok(());
@@ -722,6 +797,7 @@ impl DriverGraphExec {
         self.closed = true;
         let handle = std::mem::replace(&mut self.handle, std::ptr::null_mut());
         if handle.is_null() {
+            self.retained_buffers.clear();
             return Ok(());
         }
         let g = self
@@ -734,14 +810,16 @@ impl DriverGraphExec {
                 code: -5,
                 message: "Driver does not export CUDA Graph API symbols".to_string(),
             })?;
-        // SAFETY: Bind owning context and destroy `CUgraphExec` once.
+        // SAFETY: Bind owning context and destroy `CUgraphExec` before releasing captured buffer allocations.
         unsafe {
             let _ = (self.inner.driver.syms.ctx_set_current)(self.inner.ctx);
         }
-        self.inner.driver.check(
+        let res = self.inner.driver.check(
             unsafe { (g.graph_exec_destroy)(handle) },
             "cuGraphExecDestroy",
-        )
+        );
+        self.retained_buffers.clear();
+        res
     }
 }
 

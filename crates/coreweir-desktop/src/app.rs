@@ -25,6 +25,7 @@ use coreweir::_internal::stats::quantiles_p50_p95_p99;
 use coreweir::error::Result as CoreResult;
 use coreweir::os_telemetry::read_current_proc_rss_bytes;
 
+use crate::control_bridge::DesktopControlBridge;
 use crate::engine::{
     ContinuityReport, DesktopConfig, DesktopEngine, DesktopSnapshot, GpuAvailability,
     OptimizerMode, TargetSmChoice,
@@ -81,6 +82,8 @@ pub struct AppLaunchConfig {
     pub with_active_workload: bool,
     /// Optional PNG path written from the final rendered window frame before exit.
     pub render_png_on_exit: Option<PathBuf>,
+    /// Optional loopback port (`127.0.0.1:<port>`) for the cooperative workload optimizer bridge.
+    pub control_port: Option<u16>,
     /// Emit machine-readable JSON (used by `--smoke-window-ms --json`).
     pub json: bool,
 }
@@ -145,14 +148,30 @@ pub fn run_desktop_app(
     let mut engine = DesktopEngine::new(config.desktop.clone());
     engine.start_background_loop();
 
+    let control_bridge = if let Some(port) = config.control_port {
+        let bridge = DesktopControlBridge::start(port, engine.control_bridge_handle())
+            .map_err(|e| DesktopAppError::EventLoop(e.to_string()))?;
+        if !config.json {
+            eprintln!(
+                "CoreWeir Desktop cooperative bridge listening on http://{}",
+                bridge.local_addr()
+            );
+        }
+        Some(bridge)
+    } else {
+        None
+    };
+
     let is_smoke = config.smoke_window_ms.is_some();
     let mut app = DesktopApp::new(config, engine);
 
     if let Err(err) = event_loop.run_app(&mut app) {
+        drop(control_bridge);
         app.shutdown_engine();
         return Err(map_event_loop_error(err));
     }
 
+    drop(control_bridge);
     app.shutdown_engine();
     if let Some(err) = app.exit_error.take() {
         return Err(err);
@@ -840,7 +859,12 @@ impl ApplicationHandler for DesktopApp {
 
         if let Some(deadline) = self.smoke_deadline {
             let continuity_done = self.integrity_rx.is_none();
-            let grace_deadline = deadline + Duration::from_millis(800);
+            let grace_ms = if self.config.with_active_workload {
+                2_500
+            } else {
+                800
+            };
+            let grace_deadline = deadline + Duration::from_millis(grace_ms);
             if now >= deadline && self.frames_rendered >= 2 && (continuity_done || now >= grace_deadline)
             {
                 self.rss_steady_bytes = read_current_proc_rss_bytes().ok();

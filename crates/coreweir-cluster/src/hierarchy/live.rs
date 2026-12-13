@@ -309,6 +309,7 @@ mod live_impl {
         u_n: i32,
         u_blocks: i32,
         bg_fma: CudaBuffer,
+        extra_bg_fma: Vec<CudaBuffer>,
         bg_fma_n: i32,
         bg_fma_blocks: i32,
     }
@@ -335,9 +336,29 @@ mod live_impl {
                 u_n,
                 u_blocks,
                 bg_fma,
+                extra_bg_fma: Vec::new(),
                 bg_fma_n,
                 bg_fma_blocks,
             })
+        }
+
+        fn ensure_extra_worker_buffers(
+            &mut self,
+            ctrl: &SiliconController,
+            count: usize,
+        ) -> Result<()> {
+            if self.extra_bg_fma.len() >= count {
+                return Ok(());
+            }
+            ctrl.bind_device()?;
+            let init_stream = CudaStream::new()?;
+            while self.extra_bg_fma.len() < count {
+                let seed = 9100 + self.extra_bg_fma.len() as u64;
+                let mut buf = CudaBuffer::alloc_f32(self.bg_fma_n as usize)?;
+                buf.fill_f32(init_stream.stream_ref(), self.bg_fma_n, seed)?;
+                self.extra_bg_fma.push(buf);
+            }
+            ctrl.stream_synchronize(init_stream.stream_ref())
         }
     }
 
@@ -440,6 +461,7 @@ mod live_impl {
         window_s: f64,
     ) -> Result<(Vec<f64>, u64, f64, f64, f64)> {
         ctrl.bind_device()?;
+        bufs.ensure_extra_worker_buffers(ctrl, streams.extra_workers.len())?;
 
         // Warmup 2 urgent + 1 bg launch before opening sampler window.
         for _ in 0..2 {
@@ -471,6 +493,14 @@ mod live_impl {
 
         let ev_s = CudaEvent::new(true)?;
         let ev_e = CudaEvent::new(true)?;
+        // Cap in-flight background launches per stream so work stays bounded inside `target_dur`.
+        let bg_events = [CudaEvent::new(false)?, CudaEvent::new(false)?];
+        let mut bg_in_flight = [false, false];
+        let mut extra_events = Vec::with_capacity(streams.extra_workers.len());
+        for _ in streams.extra_workers {
+            extra_events.push(CudaEvent::new(false)?);
+        }
+        let mut extra_in_flight = vec![false; streams.extra_workers.len()];
         let target_dur = Duration::from_secs_f64(window_s);
         let t_start = Instant::now();
 
@@ -479,25 +509,40 @@ mod live_impl {
         let mut step_idx = 0usize;
 
         while t_start.elapsed() < target_dur {
-            ctrl.launch_fma_compute(
-                streams.bg,
-                &mut bufs.bg_fma,
-                bufs.bg_fma_n,
-                320,
-                bufs.bg_fma_blocks,
-            )?;
-            bg_launches += 1;
+            for (slot, ev) in bg_events.iter().enumerate() {
+                let ready = !bg_in_flight[slot] || ev.query()?;
+                if ready {
+                    ctrl.launch_fma_compute(
+                        streams.bg,
+                        &mut bufs.bg_fma,
+                        bufs.bg_fma_n,
+                        320,
+                        bufs.bg_fma_blocks,
+                    )?;
+                    ev.record(streams.bg)?;
+                    bg_in_flight[slot] = true;
+                    bg_launches += 1;
+                    break;
+                }
+            }
 
             if !streams.extra_workers.is_empty() {
-                let ws = streams.extra_workers[step_idx % streams.extra_workers.len()];
-                ctrl.launch_fma_compute(
-                    ws,
-                    &mut bufs.bg_fma,
-                    bufs.bg_fma_n,
-                    160,
-                    (bufs.bg_fma_blocks / 2).max(8),
-                )?;
-                bg_launches += 1;
+                let w_idx = step_idx % streams.extra_workers.len();
+                let ws = streams.extra_workers[w_idx];
+                let ready = !extra_in_flight[w_idx] || extra_events[w_idx].query()?;
+                if ready {
+                    // Each extra worker writes to its own dedicated buffer (no cross-stream write-write race).
+                    ctrl.launch_fma_compute(
+                        ws,
+                        &mut bufs.extra_bg_fma[w_idx],
+                        bufs.bg_fma_n,
+                        160,
+                        (bufs.bg_fma_blocks / 2).max(8),
+                    )?;
+                    extra_events[w_idx].record(ws)?;
+                    extra_in_flight[w_idx] = true;
+                    bg_launches += 1;
+                }
             }
 
             ev_s.record(streams.urgent)?;

@@ -3767,9 +3767,13 @@
             <td class="num">${a.thermal_failover_events}</td>
           </tr>`).join("");
 
-          const bgDrop = 100 * (1 - r.coreweir.bg_shortfall / Math.max(r.ablation_static_split.bg_shortfall, 1));
+          const bgShortfallText = r.ablation_static_split.bg_shortfall <= 0 && r.coreweir.bg_shortfall <= 0
+            ? "0 background shortfall (matched)"
+            : r.ablation_static_split.bg_shortfall > 0
+              ? `${(100 * (1 - r.coreweir.bg_shortfall / r.ablation_static_split.bg_shortfall)).toFixed(0)}% less background shortfall`
+              : `+${r.coreweir.bg_shortfall.toFixed(1)} background shortfall`;
           $("hier-summary-note").textContent =
-            `CoreWeir vs Baseline: +${r.eta_cw_gain_pct.toFixed(1)}% goodput/J [${r.eta_cw_gain_pct_ci95[0].toFixed(1)}%, ${r.eta_cw_gain_pct_ci95[1].toFixed(1)}%], +${r.sla_gain_pct_pts.toFixed(1)} pp SLA, -${(100 * r.effective_time_loss_reduction).toFixed(2)} pp effective loss · vs Static Split: ${r.eta_cw_vs_static_split_pct >= 0 ? "+" : ""}${r.eta_cw_vs_static_split_pct.toFixed(1)}% urgent goodput/J, ${bgDrop.toFixed(0)}% less background shortfall, and ${r.coreweir.unsafe_plans_executed} unsafe plans.`;
+            `CoreWeir vs Baseline: +${r.eta_cw_gain_pct.toFixed(1)}% goodput/J [${r.eta_cw_gain_pct_ci95[0].toFixed(1)}%, ${r.eta_cw_gain_pct_ci95[1].toFixed(1)}%], +${r.sla_gain_pct_pts.toFixed(1)} pp SLA, -${(100 * r.effective_time_loss_reduction).toFixed(2)} pp effective loss · vs Static Split: ${r.eta_cw_vs_static_split_pct >= 0 ? "+" : ""}${r.eta_cw_vs_static_split_pct.toFixed(1)}% urgent goodput/J, ${bgShortfallText}, and ${r.coreweir.unsafe_plans_executed} unsafe plans.`;
           showToast(`4-tier ablation complete (${r.config.n_workers} workers × ${r.config.rounds} rounds).`, "ok");
           pushEvent(`Live 4-tier ablation complete (${r.config.n_workers} workers × ${r.config.rounds} rounds)`, "ok");
         } catch (err) {

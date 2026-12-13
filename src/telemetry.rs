@@ -751,13 +751,20 @@ impl GenericPowerSampler {
         }
 
         let s_end = self.provider.snapshot(self.device_index)?;
-        let duration_s = self.start_instant.elapsed().as_secs_f64().max(1e-6);
+        let wall_duration_s = self.start_instant.elapsed().as_secs_f64().max(1e-6);
 
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(err) = guard.first_error.take() {
             return Err(err);
         }
         guard.samples.push(s_end);
+        let duration_s = guard
+            .samples
+            .last()
+            .zip(guard.samples.first())
+            .map(|(b, a)| b.timestamp_s - a.timestamp_s)
+            .filter(|dt| dt.is_finite() && *dt > 1e-6)
+            .unwrap_or(wall_duration_s);
 
         let max_bound_w = self
             .provider

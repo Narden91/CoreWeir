@@ -18,11 +18,15 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import struct
 import sys
 import threading
 import time
 from typing import Any, Optional
+import urllib.error
+import urllib.parse
+import urllib.request
 import warnings
 
 
@@ -63,9 +67,38 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Warmup iterations on each stream before timed measurement (>= 0)",
     )
     parser.add_argument(
+        "--scheduler",
+        choices=("blocking", "defer", "gap-predict"),
+        default=None,
+        help=(
+            "Background training admission policy: "
+            "'blocking' (fixed ring backpressure), "
+            "'defer' (non-blocking poll, drain tail), or "
+            "'gap-predict' (rolling-quantile idle-gap predictor)"
+        ),
+    )
+    parser.add_argument(
         "--adaptive-scheduling",
         action="store_true",
-        help="Defer training when the queue is full and finish deferred steps after decode",
+        help="Deprecated alias for --scheduler defer",
+    )
+    parser.add_argument(
+        "--arrival-trace",
+        choices=("closed-loop", "periodic", "bursty"),
+        default="closed-loop",
+        help="Urgent decode arrival schedule (use periodic or bursty to evaluate gap-predict)",
+    )
+    parser.add_argument(
+        "--arrival-period-ms",
+        type=float,
+        default=15.0,
+        help="Mean inter-arrival period in milliseconds for periodic/bursty arrival traces (> 0)",
+    )
+    parser.add_argument(
+        "--desktop-control-url",
+        type=str,
+        default=None,
+        help="Optional loopback URL of coreweir-desktop --control-port bridge (e.g. http://127.0.0.1:7879)",
     )
     parser.add_argument(
         "--max-ctx",
@@ -105,7 +138,217 @@ def _validate_args(
         parser.error("--max-ctx must be >= 1")
     if args.bg_batch < 1:
         parser.error("--bg-batch must be >= 1")
+    if not math.isfinite(args.arrival_period_ms) or args.arrival_period_ms <= 0.0:
+        parser.error("--arrival-period-ms must be finite and > 0")
+    if args.adaptive_scheduling and args.scheduler not in (None, "defer"):
+        parser.error("--adaptive-scheduling conflicts with --scheduler " + str(args.scheduler))
+    if args.scheduler is None:
+        args.scheduler = "defer" if args.adaptive_scheduling else "blocking"
+    if args.desktop_control_url is not None:
+        parsed = urllib.parse.urlparse(args.desktop_control_url)
+        if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+            parser.error(
+                "--desktop-control-url must be a loopback http:// URL "
+                "(127.0.0.1, localhost, or ::1)"
+            )
     return args
+
+
+def _percentile(sorted_vals: list[float], q: float) -> float:
+    """Linear-interpolated quantile over a pre-sorted list (q in [0.0, 1.0]), matching Rust percentile_sorted."""
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    q_clamped = max(0.0, min(1.0, float(q)))
+    pos = q_clamped * (len(sorted_vals) - 1)
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    if hi == lo:
+        return float(sorted_vals[lo])
+    frac = pos - lo
+    return float(sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo]))
+
+
+def _build_arrival_gaps_ms(
+    steps: int, trace: str, period_ms: float, seed: int = 7
+) -> Optional[list[float]]:
+    """Returns deterministic per-step inter-arrival gaps (ms), or None for closed-loop."""
+    if trace == "closed-loop":
+        return None
+    if trace == "periodic":
+        return [float(period_ms)] * steps
+    if trace == "bursty":
+        rng = random.Random(seed)
+        # Alternating 4-step tight bursts and 1 quiet gap whose mean equals `period_ms`.
+        burst_gap = period_ms * 0.35
+        quiet_gap = period_ms * 3.60
+        gaps: list[float] = []
+        for idx in range(steps):
+            base = quiet_gap if (idx % 5 == 4) else burst_gap
+            jitter = rng.uniform(0.90, 1.10)
+            gaps.append(max(0.1, base * jitter))
+        return gaps
+    raise ValueError(f"Unsupported arrival trace: {trace}")
+
+
+class GapPredictor:
+    """Rolling-quantile Usable GPU Gap Predictor with strict host vs. CUDA-event clock separation.
+
+    Host-clock idle gaps (`observe_idle_gap_ms`) are compared only against CUDA-event
+    background step durations (`observe_bg_duration_ms`) plus an adaptive safety margin.
+    Timestamps from different clock domains are never subtracted from each other.
+    """
+
+    def __init__(
+        self,
+        window: int = 48,
+        min_samples: int = 4,
+        gap_quantile: float = 0.10,
+        bg_quantile: float = 0.90,
+        base_margin_ms: float = 0.5,
+    ) -> None:
+        self._gaps_ms: deque[float] = deque(maxlen=max(8, int(window)))
+        self._bg_ms: deque[float] = deque(maxlen=max(8, int(window)))
+        self._recent_outcomes: deque[bool] = deque(maxlen=32)
+        self._min_samples = max(1, int(min_samples))
+        self._gap_q = float(gap_quantile)
+        self._bg_q = float(bg_quantile)
+        self._base_margin_ms = max(0.0, float(base_margin_ms))
+        self.admits: int = 0
+        self.defers: int = 0
+        self.hits: int = 0
+        self.misses: int = 0
+        self._miss_streak: int = 0
+
+    def observe_idle_gap_ms(self, gap_ms: float) -> None:
+        if math.isfinite(gap_ms) and gap_ms >= 0.0:
+            self._gaps_ms.append(float(gap_ms))
+
+    def observe_bg_duration_ms(self, dur_ms: float) -> None:
+        if math.isfinite(dur_ms) and dur_ms > 0.0:
+            self._bg_ms.append(float(dur_ms))
+
+    def record_outcome(self, finished_before_next_urgent: bool) -> None:
+        self._recent_outcomes.append(bool(finished_before_next_urgent))
+        if finished_before_next_urgent:
+            self.hits += 1
+            self._miss_streak = 0
+        else:
+            self.misses += 1
+            self._miss_streak = min(self._miss_streak + 1, 6)
+
+    def predicted_gap_ms(self) -> Optional[float]:
+        if len(self._gaps_ms) < self._min_samples:
+            return None
+        return _percentile(sorted(self._gaps_ms), self._gap_q)
+
+    def predicted_bg_ms(self) -> Optional[float]:
+        if len(self._bg_ms) < self._min_samples:
+            return None
+        return _percentile(sorted(self._bg_ms), self._bg_q)
+
+    def _safety_multiplier(self) -> float:
+        miss_rate = (
+            sum(1 for ok in self._recent_outcomes if not ok) / len(self._recent_outcomes)
+            if self._recent_outcomes
+            else 0.0
+        )
+        mult = 1.0
+        if miss_rate > 0.15:
+            mult += min(2.0, (miss_rate - 0.15) * 4.0)
+        if self._miss_streak > 0:
+            mult += 0.25 * min(self._miss_streak, 4)
+        return mult
+
+    def should_admit(self, in_flight: int, max_depth: int) -> bool:
+        if in_flight >= max_depth:
+            self.defers += 1
+            return False
+
+        pred_gap = self.predicted_gap_ms()
+        pred_bg = self.predicted_bg_ms()
+        if pred_gap is None or pred_bg is None:
+            # Conservative calibration warmup: allow at most 1 background step in flight.
+            if in_flight == 0:
+                self.admits += 1
+                return True
+            self.defers += 1
+            return False
+
+        mult = self._safety_multiplier()
+        estimated_need_ms = (in_flight + 1) * pred_bg * mult + self._base_margin_ms
+        if estimated_need_ms <= pred_gap:
+            self.admits += 1
+            return True
+        self.defers += 1
+        return False
+
+
+class _DesktopBridgeClient:
+    """Zero-dependency loopback HTTP client for `coreweir-desktop --control-port`."""
+
+    def __init__(self, base_url: str, workload_id: str, timeout_s: float = 0.5) -> None:
+        self._base = base_url.rstrip("/")
+        self._workload_id = workload_id
+        self._timeout_s = max(0.05, float(timeout_s))
+        # Bypass OS/env HTTP proxies for loopback bridge traffic.
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._warned = False
+
+    def _warn_once(self, op: str, exc: Exception) -> None:
+        if not self._warned:
+            self._warned = True
+            print(
+                f"[desktop-bridge] {op} failed ({exc}); continuing offline",
+                file=sys.stderr,
+            )
+
+    def fetch_policy(self) -> Optional[dict[str, Any]]:
+        req = urllib.request.Request(f"{self._base}/api/policy", method="GET")
+        try:
+            with self._opener.open(req, timeout=self._timeout_s) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            self._warn_once("GET /api/policy", exc)
+            return None
+
+    def report_observation(
+        self,
+        latencies_ms: list[float],
+        urgent_ops_completed: int,
+        bg_progress: float,
+        energy_j: float,
+        duration_s: float,
+    ) -> Optional[dict[str, Any]]:
+        max_samples = 512
+        if len(latencies_ms) > max_samples:
+            step = len(latencies_ms) / max_samples
+            sampled = [float(latencies_ms[int(i * step)]) for i in range(max_samples)]
+        else:
+            sampled = [float(x) for x in latencies_ms]
+        payload = json.dumps(
+            {
+                "workload_id": self._workload_id,
+                "latencies_ms": sampled,
+                "urgent_ops_completed": int(urgent_ops_completed),
+                "bg_progress": float(bg_progress),
+                "energy_j": max(0.0, float(energy_j)),
+                "duration_s": max(1e-6, float(duration_s)),
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self._base}/api/observe",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with self._opener.open(req, timeout=self._timeout_s) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            self._warn_once("POST /api/observe", exc)
+            return None
 
 
 # Handle --help and argument validation before importing PyTorch (~13s cold start).
@@ -138,7 +381,7 @@ _SAFETENSORS_DTYPES = {
     "F32": torch.float32,
 }
 
-# NVML constants matching src/nvml.rs
+# NVML constants matching src/nvml/live.rs
 _NVML_SUCCESS = 0
 _NVML_ERROR_NOT_SUPPORTED = 3
 _NVML_ERROR_NO_PERMISSION = 4
@@ -150,6 +393,39 @@ _NVML_CLOCK_SM = 1
 _NVML_CLOCK_MEM = 2
 _NVML_THERMAL_THROTTLE_MASK = 0x20 | 0x40
 _NVML_POWER_THROTTLE_MASK = 0x04 | 0x80
+_NVML_FI_DEV_POWER_INSTANT = 186
+_NVML_VALUE_TYPE_DOUBLE = 0
+_NVML_VALUE_TYPE_UNSIGNED_INT = 1
+_NVML_VALUE_TYPE_UNSIGNED_LONG = 2
+_NVML_VALUE_TYPE_UNSIGNED_LONG_LONG = 3
+
+
+class _NvmlValue(ctypes.Union):
+    _fields_ = [
+        ("dVal", ctypes.c_double),
+        ("uiVal", ctypes.c_uint32),
+        ("ulVal", ctypes.c_ulong),
+        ("ullVal", ctypes.c_uint64),
+        ("sllVal", ctypes.c_int64),
+        ("siVal", ctypes.c_int32),
+    ]
+
+
+class _NvmlFieldValue(ctypes.Structure):
+    _fields_ = [
+        ("fieldId", ctypes.c_uint32),
+        ("scopeId", ctypes.c_uint32),
+        ("timestamp", ctypes.c_int64),
+        ("latencyUsec", ctypes.c_int64),
+        ("valueType", ctypes.c_uint32),
+        ("nvmlReturn", ctypes.c_uint32),
+        ("value", _NvmlValue),
+    ]
+
+
+assert ctypes.sizeof(_NvmlFieldValue) == 40, (
+    f"_NvmlFieldValue ABI size mismatch: expected 40, got {ctypes.sizeof(_NvmlFieldValue)}"
+)
 
 
 class _NvmlPciInfo(ctypes.Structure):
@@ -364,6 +640,15 @@ class NvmlMonitor:
             ]
             self._fn_total_energy.restype = ctypes.c_uint32
 
+        self._fn_field_values = getattr(lib, "nvmlDeviceGetFieldValues", None)
+        if self._fn_field_values is not None:
+            self._fn_field_values.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.POINTER(_NvmlFieldValue),
+            ]
+            self._fn_field_values.restype = ctypes.c_uint32
+
     def _err_str(self, rc: int) -> str:
         if self._fn_err_str is not None:
             raw = self._fn_err_str(ctypes.c_uint32(rc))
@@ -487,13 +772,28 @@ class NvmlMonitor:
         )
         return self._classify_optional(label, rc, int(raw.value))
 
-    def snapshot(self) -> _NvmlSnapshot:
-        pwr_mw = ctypes.c_uint32(0)
-        rc_pwr = self._lib.nvmlDeviceGetPowerUsage(self._device, ctypes.byref(pwr_mw))
-        power_w = self._classify_optional(
-            "nvmlDeviceGetPowerUsage", rc_pwr, pwr_mw.value / 1000.0
-        )
+    def _read_instant_power_w(self) -> Optional[float]:
+        if self._fn_field_values is None:
+            return None
+        fv = _NvmlFieldValue()
+        fv.fieldId = _NVML_FI_DEV_POWER_INSTANT
+        fv.scopeId = 0
+        rc = self._fn_field_values(self._device, 1, ctypes.byref(fv))
+        if rc != _NVML_SUCCESS or fv.nvmlReturn != _NVML_SUCCESS:
+            return None
+        if fv.valueType == _NVML_VALUE_TYPE_UNSIGNED_INT:
+            mw = float(fv.value.uiVal)
+        elif fv.valueType == _NVML_VALUE_TYPE_UNSIGNED_LONG:
+            mw = float(fv.value.ulVal)
+        elif fv.valueType == _NVML_VALUE_TYPE_UNSIGNED_LONG_LONG:
+            mw = float(fv.value.ullVal)
+        elif fv.valueType == _NVML_VALUE_TYPE_DOUBLE:
+            mw = float(fv.value.dVal)
+        else:
+            return None
+        return (mw / 1000.0) if (math.isfinite(mw) and mw > 0.0) else None
 
+    def snapshot(self) -> _NvmlSnapshot:
         power_limit_w, power_limit_source = self._read_power_limit_w()
 
         temp_raw = ctypes.c_uint32(0)
@@ -513,6 +813,16 @@ class NvmlMonitor:
             rc_th = self._fn_throttle(self._device, ctypes.byref(reasons))
             throttle_mask = self._classify_optional(
                 "nvmlDeviceGetCurrentClocksEventReasons", rc_th, int(reasons.value)
+            )
+
+        # Read instantaneous power, hardware energy counter, and timestamp together
+        # so trapezoidal and counter windows stay aligned.
+        power_w = self._read_instant_power_w()
+        if power_w is None:
+            pwr_mw = ctypes.c_uint32(0)
+            rc_pwr = self._lib.nvmlDeviceGetPowerUsage(self._device, ctypes.byref(pwr_mw))
+            power_w = self._classify_optional(
+                "nvmlDeviceGetPowerUsage", rc_pwr, pwr_mw.value / 1000.0
             )
 
         energy_mj: Optional[int] = None
@@ -572,7 +882,6 @@ class _NvmlWindowSampler:
         self._lock = threading.Lock()
         self._first_error: Optional[Exception] = None
 
-        self._start_wall = time.perf_counter()
         s0 = monitor.snapshot()
         self._start_energy_mj = s0.energy_mj
         self._samples: list[_NvmlSnapshot] = [s0]
@@ -597,13 +906,15 @@ class _NvmlWindowSampler:
         self._thread.join()
 
         s_end = self._monitor.snapshot()
-        duration_s = max(1e-6, time.perf_counter() - self._start_wall)
 
         with self._lock:
             if self._first_error is not None:
                 raise self._first_error
             samples = list(self._samples)
         samples.append(s_end)
+        # Align duration_s strictly to the first and final snapshot timestamps so
+        # hw_energy_j / duration_s and trap_energy_j span the exact same interval.
+        duration_s = max(1e-6, samples[-1].timestamp_s - samples[0].timestamp_s)
 
         trap_j = 0.0
         temp_dt_sum = 0.0
@@ -680,7 +991,7 @@ class _NvmlWindowSampler:
             / n_samples
         )
 
-        max_plausible_power_w = max(max_bounds_w, max_limit_w, peak_power_w, 1000.0)
+        max_plausible_power_w = max(max_bounds_w, max_limit_w, peak_power_w, 250.0)
         plausibility_cap_j = max_plausible_power_w * duration_s * 2.0
 
         hw_energy_j: Optional[float] = None
@@ -699,6 +1010,12 @@ class _NvmlWindowSampler:
                 f"No valid NVML power or hardware energy readings collected in window (samples={n_samples})"
             )
 
+        energy_discrepancy_pct: Optional[float] = None
+        if hw_energy_valid and hw_energy_j is not None and trap_j > 1e-6:
+            energy_discrepancy_pct = (
+                abs(hw_energy_j - trap_j) / max(hw_energy_j, trap_j)
+            ) * 100.0
+
         use_counter = hw_energy_valid and (duration_s >= 1.0 or power_samples == 0)
         energy_j = hw_energy_j if (use_counter and hw_energy_j is not None) else trap_j
         energy_source = (
@@ -711,6 +1028,7 @@ class _NvmlWindowSampler:
             "hw_energy_j": hw_energy_j,
             "hw_energy_valid": hw_energy_valid,
             "trap_energy_j": trap_j,
+            "energy_discrepancy_pct": energy_discrepancy_pct,
             "energy_source": energy_source,
             "mean_power_w": energy_j / duration_s,
             "peak_power_w": peak_power_w,
@@ -1002,22 +1320,6 @@ def verify_corunning_smid_compliance(
     return u_smids, b_smids
 
 
-def _percentile(sorted_vals: list[float], q: float) -> float:
-    """Linear-interpolated quantile over a pre-sorted list (q in [0.0, 1.0]), matching Rust percentile_sorted."""
-    if not sorted_vals:
-        return 0.0
-    if len(sorted_vals) == 1:
-        return float(sorted_vals[0])
-    q_clamped = max(0.0, min(1.0, float(q)))
-    pos = q_clamped * (len(sorted_vals) - 1)
-    lo = math.floor(pos)
-    hi = math.ceil(pos)
-    if hi == lo:
-        return float(sorted_vals[lo])
-    frac = pos - lo
-    return float(sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo]))
-
-
 def run_arm(
     label: str,
     urgent_model: GPT2Decoder,
@@ -1033,7 +1335,11 @@ def run_arm(
     device: torch.device,
     nvml_monitor: NvmlMonitor,
     adaptive_scheduling: bool = False,
+    scheduler: Optional[str] = None,
+    arrival_trace: str = "closed-loop",
+    arrival_period_ms: float = 15.0,
 ) -> dict[str, Any]:
+    active_scheduler = scheduler or ("defer" if adaptive_scheduling else "blocking")
     k_cache = torch.zeros(
         urgent_model.n_layer, 1, urgent_model.n_head, max_ctx, 64,
         device=device, dtype=torch.float16,
@@ -1060,63 +1366,128 @@ def run_arm(
 
     u_starts = [torch.cuda.Event(enable_timing=True) for _ in range(steps)]
     u_ends = [torch.cuda.Event(enable_timing=True) for _ in range(steps)]
-    bg_ring: deque[torch.cuda.Event] = deque()
+    # Store paired (start_ev, end_ev) when gap-predict needs CUDA-event background durations.
+    track_bg_timing = active_scheduler == "gap-predict"
+    bg_ring: deque[tuple[Optional[torch.cuda.Event], torch.cuda.Event]] = deque()
     bg_ring_depth = 3
     bg_steps = 0
+    in_window_bg_steps = 0
     deferred_steps = 0
-    request_latencies_ms = []
+    request_latencies_ms: list[float] = []
+    bg_sync_wait_ms: list[float] = []
+    predictor = GapPredictor() if track_bg_timing else None
+    arrival_gaps_ms = _build_arrival_gaps_ms(steps, arrival_trace, arrival_period_ms)
 
-    def enqueue_background() -> None:
-        nonlocal bg_steps
+    def enqueue_background(in_window: bool) -> None:
+        nonlocal bg_steps, in_window_bg_steps
         with torch.cuda.stream(bg_stream):
+            s_ev = torch.cuda.Event(enable_timing=True) if track_bg_timing else None
+            e_ev = torch.cuda.Event(enable_timing=track_bg_timing)
+            if s_ev is not None:
+                s_ev.record(bg_stream)
             bg_step()
-            ev = torch.cuda.Event()
-            ev.record(bg_stream)
-            bg_ring.append(ev)
+            e_ev.record(bg_stream)
+            bg_ring.append((s_ev, e_ev))
         bg_steps += 1
+        if in_window:
+            in_window_bg_steps += 1
+
+    def reap_completed_bg() -> int:
+        reaped = 0
+        while bg_ring and bg_ring[0][1].query():
+            s_ev, e_ev = bg_ring.popleft()
+            reaped += 1
+            if predictor is not None and s_ev is not None:
+                predictor.observe_bg_duration_ms(float(s_ev.elapsed_time(e_ev)))
+        return reaped
 
     sampler = nvml_monitor.start_window(interval_s=0.025)
     t0 = time.perf_counter()
 
-    # Give both schedulers the same initial training backlog.
-    for _ in range(bg_ring_depth):
-        enqueue_background()
+    # Give blocking/defer the initial ring backlog; gap-predict starts clean before step 1
+    # and accounts for the same total target training work (`steps + bg_ring_depth`).
+    initial_backlog = 0 if active_scheduler == "gap-predict" else bg_ring_depth
+    deferred_steps = bg_ring_depth - initial_backlog
+    for _ in range(initial_backlog):
+        enqueue_background(in_window=True)
 
     early_check_step = 1000 if steps >= 1000 else max(1, steps // 2)
     mem_reserved_early = 0
     mem_reserved_final = 0
+    prev_decode_end_t = time.perf_counter()
+    next_arrival_t = prev_decode_end_t
+    last_step_admitted_bg = False
 
     for step in range(1, steps + 1):
-        request_start = time.perf_counter()
-        if len(bg_ring) >= bg_ring_depth:
-            if adaptive_scheduling:
-                if bg_ring[0].query():
-                    bg_ring.popleft()
-            else:
-                bg_ring.popleft().synchronize()
-        if len(bg_ring) < bg_ring_depth:
-            enqueue_background()
+        if arrival_gaps_ms is not None:
+            next_arrival_t += arrival_gaps_ms[step - 1] / 1000.0
+            sleep_s = next_arrival_t - time.perf_counter()
+            if sleep_s > 0.0005:
+                time.sleep(sleep_s)
+            arrival_t = time.perf_counter()
         else:
-            deferred_steps += 1
+            arrival_t = time.perf_counter()
 
+        idle_gap_ms = max(0.0, (arrival_t - prev_decode_end_t) * 1000.0)
+
+        # Keep background queue sync wait strictly separate from urgent decode wall time.
+        sync_t0 = time.perf_counter()
+        if active_scheduler == "blocking":
+            if len(bg_ring) >= bg_ring_depth:
+                _, oldest_end = bg_ring.popleft()
+                oldest_end.synchronize()
+            enqueue_background(in_window=True)
+        elif active_scheduler == "defer":
+            if len(bg_ring) >= bg_ring_depth and bg_ring[0][1].query():
+                bg_ring.popleft()
+            if len(bg_ring) < bg_ring_depth:
+                enqueue_background(in_window=True)
+            else:
+                deferred_steps += 1
+        else:
+            assert predictor is not None
+            reap_completed_bg()
+            if last_step_admitted_bg:
+                predictor.record_outcome(len(bg_ring) == 0)
+            if step > 1:
+                predictor.observe_idle_gap_ms(idle_gap_ms)
+        bg_sync_wait_ms.append((time.perf_counter() - sync_t0) * 1000.0)
+
+        decode_wall_start = time.perf_counter()
         pos = (step - 1) % max_ctx
         with torch.cuda.stream(urgent_stream):
             u_starts[step - 1].record(urgent_stream)
             _ = urgent_model.decode_step(token_id, pos_tensors[pos], k_cache, v_cache, pos)
             u_ends[step - 1].record(urgent_stream)
         u_ends[step - 1].synchronize()
-        request_latencies_ms.append((time.perf_counter() - request_start) * 1000)
+        prev_decode_end_t = time.perf_counter()
+        request_latencies_ms.append((prev_decode_end_t - decode_wall_start) * 1000.0)
+
+        # In gap-predict mode, admit background work right AFTER decode finishes so it
+        # executes inside the predicted idle gap before the next urgent request arrives.
+        if active_scheduler == "gap-predict":
+            assert predictor is not None
+            reap_completed_bg()
+            if predictor.should_admit(len(bg_ring), bg_ring_depth):
+                enqueue_background(in_window=True)
+                last_step_admitted_bg = True
+            else:
+                deferred_steps += 1
+                last_step_admitted_bg = False
 
         if step == early_check_step:
             mem_reserved_early = int(torch.cuda.memory_reserved(device))
 
     # Match the baseline work count and include deferred work in the energy window.
+    tail_t0 = time.perf_counter()
     for _ in range(deferred_steps):
         if len(bg_ring) >= bg_ring_depth:
-            bg_ring.popleft().synchronize()
-        enqueue_background()
+            _, oldest_end = bg_ring.popleft()
+            oldest_end.synchronize()
+        enqueue_background(in_window=False)
     # Drain both streams via per-stream events before stopping NVML sampler so tail GPU energy is captured.
     _sync_streams(urgent_stream, bg_stream)
+    tail_drain_s = time.perf_counter() - tail_t0
     wall_s = time.perf_counter() - t0
     nvml_window = sampler.stop()
     mem_reserved_final = int(torch.cuda.memory_reserved(device))
@@ -1130,12 +1501,21 @@ def run_arm(
 
     return {
         "label": label,
+        "scheduler": active_scheduler,
+        "arrival_trace": arrival_trace,
         "steps": steps,
         "wall_s": wall_s,
+        "tail_drain_s": tail_drain_s,
         "bg_steps": bg_steps,
+        "in_window_bg_steps": in_window_bg_steps,
         "deferred_steps": deferred_steps,
-        "bg_steps_per_s": bg_steps / wall_s,
+        "bg_steps_per_s": bg_steps / max(1e-6, wall_s),
         "request_p99_ms": _percentile(sorted(request_latencies_ms), 0.99),
+        "bg_sync_wait_p99_ms": _percentile(sorted(bg_sync_wait_ms), 0.99),
+        "gap_admits": predictor.admits if predictor is not None else 0,
+        "gap_hits": predictor.hits if predictor is not None else 0,
+        "gap_misses": predictor.misses if predictor is not None else 0,
+        "u_latencies_ms": latencies_ms,
         "u_p50_ms": _percentile(latencies_ms, 0.50),
         "u_p95_ms": _percentile(latencies_ms, 0.95),
         "u_p99_ms": _percentile(latencies_ms, 0.99),
@@ -1148,11 +1528,17 @@ def run_arm(
 
 
 def _format_arm_line(tag: str, res: dict[str, Any], steps: int) -> str:
+    gap_suffix = (
+        f" | gap admits={res['gap_admits']} hits={res['gap_hits']} misses={res['gap_misses']}"
+        if res["scheduler"] == "gap-predict"
+        else ""
+    )
     return (
-        f"[{tag}] wall={res['wall_s']:.2f}s | bg={res['bg_steps']} completed, "
-        f"{res['deferred_steps']} deferred ({res['bg_steps_per_s']:.2f} steps/s) | "
-        f"{res['nvml']['energy_j'] / steps:.3f} J/decode at matched training work | "
-        f"request p99={res['request_p99_ms']:.3f} ms | "
+        f"[{tag}] wall={res['wall_s']:.2f}s (tail={res['tail_drain_s']:.2f}s) | "
+        f"bg={res['bg_steps']} total ({res['in_window_bg_steps']} in-window, "
+        f"{res['deferred_steps']} deferred, {res['bg_steps_per_s']:.2f} steps/s){gap_suffix} | "
+        f"{res['nvml']['energy_j'] / steps:.3f} J/decode | "
+        f"decode wall p99={res['request_p99_ms']:.3f} ms (bg sync wait p99={res['bg_sync_wait_p99_ms']:.3f} ms) | "
         f"GPU decode p50={res['u_p50_ms']:.3f} ms p95={res['u_p95_ms']:.3f} ms "
         f"p99={res['u_p99_ms']:.3f} ms | "
         f"reserved@{res['early_check_step']}={res['mem_reserved_early'] / (1024**2):.2f} MiB -> "
@@ -1167,11 +1553,13 @@ def _format_nvml_line(tag: str, nvml_win: dict[str, Any]) -> str:
         if nvml_win["power_limit_w"] is not None
         else "N/A"
     )
+    disc = nvml_win.get("energy_discrepancy_pct")
+    disc_str = f" (diff={disc:.1f}%)" if disc is not None else ""
     return (
         f"[NVML {tag}] power={nvml_win['mean_power_w']:.2f}W "
         f"(peak={nvml_win['peak_power_w']:.2f}W, limit={limit_str}) | "
         f"energy={nvml_win['energy_j']:.2f}J ({nvml_win['energy_source']}) | "
-        f"sampled power integral={nvml_win['trap_energy_j']:.2f}J | "
+        f"sampled power integral={nvml_win['trap_energy_j']:.2f}J{disc_str} | "
         f"sm_clk={nvml_win['mean_sm_clock_mhz']:.0f} MHz | "
         f"temp={nvml_win['mean_temp_c']:.1f}C (max={nvml_win['max_temp_c']}C, "
         f"slowdown={nvml_win['temp_slowdown_c']}C) | "
@@ -1212,9 +1600,19 @@ def main() -> int:
     )
     torch.manual_seed(7)
     bg_model = BackgroundTrainer(width=4096).to(device=device, dtype=torch.float16)
+    # Snapshot initial weights so SLICE OFF and SLICE ON start from bit-identical state.
+    bg_init_state = {k: v.detach().clone() for k, v in bg_model.state_dict().items()}
     bg_opt = torch.optim.SGD(bg_model.parameters(), lr=1e-4)
     bx = torch.randn(args.bg_batch, 4096, device=device, dtype=torch.float16)
     by = torch.randn(args.bg_batch, 4096, device=device, dtype=torch.float16)
+    bridge = (
+        _DesktopBridgeClient(
+            args.desktop_control_url,
+            workload_id=f"pytorch-dual-pid-{os.getpid()}",
+        )
+        if args.desktop_control_url
+        else None
+    )
 
     with NvmlMonitor(args.device, caps["pci_bus_id"]) as nvml_monitor:
         print("=== CoreWeir PyTorch Dual-Workload Demo ===")
@@ -1225,7 +1623,19 @@ def main() -> int:
         )
         print(f"Urgent model: GPT-2 12L/12H/768D KV-cache FP16 [{weight_source}]")
         print(f"Background model: FP16 4096x4096 MLP training (batch={args.bg_batch}, SGD)")
-        print(f"Steps per arm: {args.steps}, target urgent SMs: {args.urgent_sms}\n")
+        print(
+            f"Steps per arm: {args.steps}, target urgent SMs: {args.urgent_sms}, "
+            f"scheduler: {args.scheduler}, arrival_trace: {args.arrival_trace}\n"
+        )
+        if bridge is not None:
+            init_pol = bridge.fetch_policy()
+            if init_pol is not None:
+                ap = init_pol.get("active_profile") or {}
+                print(
+                    f"[desktop-bridge] Connected -> mode={init_pol.get('mode')}, "
+                    f"active_profile={ap.get('label', 'none')}, "
+                    f"workloads={init_pol.get('connected_workloads', 0)}\n"
+                )
 
         # Arm A: SLICE OFF — two standard PyTorch streams created once and never swapped.
         off_urgent = torch.cuda.Stream(device=args.device)
@@ -1256,10 +1666,30 @@ def main() -> int:
             max_ctx=args.max_ctx,
             device=device,
             nvml_monitor=nvml_monitor,
-            adaptive_scheduling=args.adaptive_scheduling,
+            scheduler=args.scheduler,
+            arrival_trace=args.arrival_trace,
+            arrival_period_ms=args.arrival_period_ms,
         )
         print(_format_arm_line("SLICE OFF", res_off, args.steps))
         print(_format_nvml_line("SLICE OFF", res_off["nvml"]) + "\n")
+        if bridge is not None:
+            pol = bridge.report_observation(
+                res_off["u_latencies_ms"],
+                args.steps,
+                float(res_off["bg_steps"]),
+                float(res_off["nvml"]["energy_j"]),
+                float(res_off["wall_s"]),
+            )
+            if pol is not None:
+                ap = pol.get("active_profile") or {}
+                print(
+                    f"[desktop-bridge] SLICE OFF reported -> mode={pol.get('mode')}, "
+                    f"active_profile={ap.get('label', 'none')}, regime={pol.get('regime')}\n"
+                )
+
+        # Restore identical initial background weights and optimizer before Arm B.
+        bg_model.load_state_dict(bg_init_state)
+        bg_opt = torch.optim.SGD(bg_model.parameters(), lr=1e-4)
 
         # Arm B: SLICE ON — fixed Green Context ExternalStreams created once and never swapped.
         with coreweir.GreenContextSplit(
@@ -1296,11 +1726,36 @@ def main() -> int:
                 max_ctx=args.max_ctx,
                 device=device,
                 nvml_monitor=nvml_monitor,
-                adaptive_scheduling=args.adaptive_scheduling,
+                scheduler=args.scheduler,
+                arrival_trace=args.arrival_trace,
+                arrival_period_ms=args.arrival_period_ms,
             )
 
-        bg_retention_pct = 100.0 * res_on["bg_steps_per_s"] / res_off["bg_steps_per_s"]
-        p99_speedup = res_off["u_p99_ms"] / res_on["u_p99_ms"]
+        if bridge is not None:
+            pol = bridge.report_observation(
+                res_on["u_latencies_ms"],
+                args.steps,
+                float(res_on["bg_steps"]),
+                float(res_on["nvml"]["energy_j"]),
+                float(res_on["wall_s"]),
+            )
+            if pol is not None:
+                ap = pol.get("active_profile") or {}
+                print(
+                    f"[desktop-bridge] SLICE ON reported -> mode={pol.get('mode')}, "
+                    f"active_profile={ap.get('label', 'none')}, regime={pol.get('regime')}"
+                )
+
+        bg_retention_pct = (
+            100.0 * res_on["bg_steps_per_s"] / res_off["bg_steps_per_s"]
+            if res_off["bg_steps_per_s"] > 1e-9
+            else 0.0
+        )
+        p99_speedup = (
+            res_off["u_p99_ms"] / res_on["u_p99_ms"]
+            if res_on["u_p99_ms"] > 1e-9
+            else float("nan")
+        )
         print(_format_arm_line("SLICE ON ", res_on, args.steps))
         print(_format_nvml_line("SLICE ON ", res_on["nvml"]) + "\n")
         print("=== Summary ===")
